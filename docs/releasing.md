@@ -11,7 +11,7 @@
 建议使用 Node.js 24 及 Python 3.9 或以上。按[测试清单](testing.md)配置本地开发环境。在 Windows 上可将 `python3` 换成 `python`。
 
 ```sh
-node --test test/managed.test.mjs test/vm.test.mjs
+npm test
 python3 -B scripts/package.py
 cd dist
 sha256sum -c SHA256SUMS

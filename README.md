@@ -6,7 +6,7 @@
 
 在 Linux 上用 DeepSeek Harness 开发，把需要原生 Windows 的构建和测试交给另一台机器。你可以留在同一个 dsh 对话里，把程序传过去，在 Windows 上运行，再把测试报告取回来。
 
-> **v0.2.0-beta.1 · 实验性预发布**
+> **开发版 0.2.0-beta.3 · 实验性插件**
 >
 > 适合在专用 Windows 测试机或可还原的虚拟机上试用。自动隧道还没有完成真实 Linux 到 Windows 的端到端验证。项目按需维护，暂不承诺持续更新、性能优化或长期兼容。
 
@@ -26,7 +26,20 @@
 
 ## 安装
 
-在 [GitHub Releases](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1) 下载下面两个文件和 `SHA256SUMS`。GitHub 自动生成的 Source code 压缩包适合查看源码。安装插件请选带版本号的 TGZ。
+### 从当前源码安装
+
+在 Linux 上使用运行 dsh Web 的同一账户和 `DSH_HOME`，进入含有本项目 `package.json` 的目录。以下命令会将源码目录链接到 Web profile，请保留该目录。
+
+```sh
+dsh plugin --profile web add "$PWD"
+dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
+```
+
+本次修订应输出 `0.2.0-beta.3`。重启对应的 dsh Web 服务，强制刷新网页。左侧栏的 **RustDesk 连接** 应在 **自动化任务** 下方。若未显示，参阅[安装检查](docs/setup.md#检查侧栏入口)。如果使用单独下载的新版 TGZ，将第一条命令中的 `"$PWD"` 换成该 TGZ 的绝对路径。
+
+### 已发布的 beta.1
+
+旧标签 `v0.2.0-beta.1` 的入口叫「Windows 主机」，位于侧栏底部。需要新位置时请使用上面的源码或新版 TGZ。已部署的 Windows 运行器可继续使用。首次部署可从 [GitHub Releases](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1) 下载以下附件和 `SHA256SUMS`。
 
 | 文件 | 放在哪里 |
 | --- | --- |
@@ -40,11 +53,7 @@ sha256sum -c SHA256SUMS
 dsh plugin --profile web add ./dsh-rustdesk-use-0.2.0-beta.1.tgz
 ```
 
-能从本机 Git 读取仓库时，也可按 GitHub 标签安装插件。私有仓库需要已授权的账户，认证遇到问题时建议登录 GitHub 下载 TGZ。Windows 端仍需部署一次。
-
-```sh
-dsh plugin --profile web add github:ulooln/dsh-rustdesk-use#v0.2.0-beta.1
-```
+## 连接测试机
 
 1. 按 [部署指南](docs/setup.md) 配好 Windows 普通测试账户、OpenSSH 公钥、运行器和 Linux 交换目录。
 2. 打开一个 dsh 对话，选择左侧栏 **RustDesk 连接 → 添加主机**。核对服务器与高级设置，输入设备 ID 和密码后点击 **连接**。
@@ -64,7 +73,7 @@ dsh plugin --profile web add github:ulooln/dsh-rustdesk-use#v0.2.0-beta.1
 - **自动模式**支持 Linux x64 和 ARM64。首次使用从 GitHub 下载并校验第三方 [rdcli v0.2.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.2.0)。设备密码通过子进程环境变量传入。公共服务器可能要求已登录的 RustDesk 账户。
 - **手动模式**使用 RustDesk 客户端建立 TCP 隧道。只保存主机设置，展开「手动隧道」即可使用已有映射，无需给插件输入设备密码。
 - **文件和任务**每次传输一个文件，最大 64 MiB。命令默认超时 120 秒，上限 900 秒。每路输出保留末尾 24 KiB。需要完整输出时，请写文件后下载。
-- **适用范围**声明的 dsh 版本下限是 `0.2.2-rc.5`。目前只在这一版的隔离 Web 环境验证过侧栏和配置接口。未逐版测试新版 dsh。插件和运行器要求 Node.js 22 或更新，开发验证使用 Node.js 24。
+- **适用范围**声明的 dsh 版本下限是 `0.2.2-rc.5`。使用隔离 Web 环境检查过 `0.2.2-rc.5` 和 `0.3.0-rc.3`，定制分支仍需实机确认。插件和运行器要求 Node.js 22 或更新，开发验证使用 Node.js 24。
 
 远端 PowerShell 继承 Windows 账户权限。请勿连接存有生产凭据的机器。了解 [密码和输出的处理方式](SECURITY.md) 以及 [外部依赖](THIRD_PARTY.md)。
 

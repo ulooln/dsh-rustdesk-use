@@ -25,6 +25,8 @@ window.__ModuleLoader__.load({
 .rdvm .dot{display:inline-block;flex:none;width:7px;height:7px;background:currentColor;border-radius:50%}
 .rdvm .panel{background:var(--vm-surface);color:inherit;border:1px solid var(--vm-line);padding:0;margin:auto;width:min(680px,94vw);max-width:94vw;max-height:92vh;border-radius:16px;box-shadow:0 20px 85px #08172e33;overflow:auto;text-align:left;font:inherit}
 .rdvm .panel::backdrop{background:#0b182e42}
+.rdvm.inline{width:100%;height:100%;overflow:auto;padding:24px 12px}
+.rdvm.inline .panel{width:100%;max-width:680px;max-height:none;box-shadow:none}
 .rdvm .top,.rdvm .bar,.rdvm .line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .rdvm .top{padding:14px 18px 14px 22px;border-bottom:1px solid var(--vm-line);gap:12px}
 .rdvm .top strong{font-size:16px;font-weight:650}
@@ -201,6 +203,10 @@ window.__ModuleLoader__.load({
         return () => setLink(null)
       }, [active, setLink])
       useEffect(() => {
+        if (!layout) {
+          void run('list')
+          return
+        }
         // Native navigation selects a main panel. Keep the previous view behind our dialog.
         let previous = null
         function syncPanel() {
@@ -257,12 +263,12 @@ window.__ModuleLoader__.load({
             button('确认移除', () => run('remove', { host: { name: t.name } }), { className: 'warn', disabled: !!busy }))
             : box('line', button('移除主机', () => setRemoving(true), { className: 'plain warn', disabled: !!busy })))
       }
-      return box('rdvm',
-        h('dialog', { ref: dialog, className: 'panel', 'aria-label': 'RustDesk 连接',
+      return box(layout ? 'rdvm' : 'rdvm inline',
+        h(layout ? 'dialog' : 'section', { ref: dialog, className: 'panel', 'aria-label': 'RustDesk 连接',
           onClose: () => { clearPassword(); setNote(null); setRemoving(false); setDraft(null) } },
           box('top', box('badge', monitor(21)), h('strong', null, 'RustDesk 连接'),
             box('signal push ' + signal, indicator, active?.lastError ? '需检查连接' : active ? '已验证 · ' + active.name : '未连接'),
-            button('✕', () => dialog.current.close(), { className: 'plain', 'aria-label': '关闭' })),
+            layout && button('✕', () => dialog.current.close(), { className: 'plain', 'aria-label': '关闭' })),
           box('grid',
             box('hosts',
               button('＋ 添加主机', create, { disabled: !!busy }),
@@ -293,9 +299,9 @@ window.__ModuleLoader__.load({
           'data-linked': active ? active.lastError ? 'error' : 'ok' : undefined
         }, monitor(size))
       }
-      function HostDialog({ useSessions }) {
-        const sessionId = useSessions(s => Object.values(s.byId).find(x => x.retainedBy?.mainView > 0)?.id)
-        return h(Panel, { key: sessionId ?? 'none', sessionId, layout: ctx.layout, setLink })
+      function HostPanel({ useSessions, modalLayout }) {
+        const sessionId = useSessions?.(s => Object.values(s.byId ?? {}).find(x => x.retainedBy?.mainView > 0)?.id)
+        return h(Panel, { key: sessionId ?? 'none', sessionId, layout: modalLayout, setLink })
       }
       ctx.effect(() => {
         const style = document.createElement('style')
@@ -304,14 +310,23 @@ window.__ModuleLoader__.load({
         document.head.appendChild(style)
         return () => style.remove()
       }, id + ': styles')
-      ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: id }, () => null))
-      ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name: 'shell.overlay', id }, HostDialog))
+      // The navigation entry and its destination only require the two native slots.
+      ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: id }, HostPanel))
       // Automation is order 10, Context Insights is order 20.
       ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
         name: 'sidebar.panellist', id, order: 15, label: () => 'RustDesk 连接'
       }, HostIcon))
+      // A shell with the layout service can show a dialog over the current chat.
+      // Without it the same form opens in the main panel, like Context Insights.
+      ctx.inject(['slots', 'layout'], scope => {
+        const { layout } = scope
+        if (!layout.panelInfo?.subscribe || !layout.panelInfo.getSnapshot || !layout.selectPanel) return
+        scope.slots.inject('shell.overlay', () => scope.slots.register(
+          { name: 'shell.overlay', id }, props => h(HostPanel, { ...props, modalLayout: layout })
+        ))
+      })
     }
 
-    return Object.defineProperty({ inject: ['slots', 'layout'], apply }, Symbol.toStringTag, { value: 'Module' })
+    return Object.defineProperty({ inject: ['slots'], apply }, Symbol.toStringTag, { value: 'Module' })
   }
 })

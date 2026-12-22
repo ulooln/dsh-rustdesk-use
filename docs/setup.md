@@ -54,14 +54,27 @@ dsh-vm-win11 ssh-ed25519 <已核验的Windows主机公钥Base64部分>
 
 ## 3. 安装插件
 
-将两个 Release 附件和校验文件放在同一个目录。先验证 SHA-256，再从本地安装插件包。dsh 会在 profile 里记录 TGZ 的文件路径，建议安装前选好固定目录，安装后保留 TGZ 以便重装。
+在运行 Web 服务的 Linux 账户、容器及 `DSH_HOME` 下操作。使用自定义 profile 时，请把下文的 `web` 换成启动时的名称。选一种方法安装。
+
+- 源码目录安装时，进入本项目中包含 `package.json` 的目录，运行 `dsh plugin --profile web add "$PWD"`。保留此目录。
+- 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-sha256sum -c SHA256SUMS
-dsh plugin --profile web add ./dsh-rustdesk-use-0.2.0-beta.1.tgz
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.3.tgz"
 ```
 
-重启相应的 dsh 实例。在 Web 界面打开已有对话，点击左侧栏 **自动化任务** 下方的 **RustDesk 连接**。其他 profile 请替换命令中的 `web` 并先核对是否有侧栏、工具和审批服务。
+### 检查侧栏入口
+
+```sh
+dsh plugin --profile web list --depth 0 | grep -i rustdesk
+dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
+```
+
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.3`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+
+重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
+
+若版本正确但没有入口，可在浏览器开发者工具的网络面板筛选 `rustdesk-use` 并刷新，检查客户端脚本是否成功加载。提供反馈时只需版本号、请求状态和脱敏的报错，切勿发送完整地址、认证信息或密码。
 
 若此前使用内部 `0.2.0` 包，请先停用旧插件，或使用独立的测试 profile。两个包都会注册相同的 `vm_*` 工具。新包使用独立的 `rustdesk-use` 配置目录，不会自动导入旧主机清单。可在侧栏重新添加主机，Windows 部署路径和 SSH 主机别名保持不变。
 
