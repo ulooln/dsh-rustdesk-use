@@ -6,7 +6,7 @@
 
 在 Linux 上用 DeepSeek Harness 开发，把需要原生 Windows 的构建和测试交给另一台机器。你可以留在同一个 dsh 对话里，把程序传过去，在 Windows 上运行，再把测试报告取回来。
 
-> **开发版 0.2.0-beta.7 · 实验性插件**
+> **开发版 0.2.0-beta.8 · 实验性插件**
 >
 > 适合在专用 Windows 测试机或可还原的虚拟机上试用。自动隧道还没有完成真实 Linux 到 Windows 的端到端验证。项目按需维护，暂不承诺持续更新、性能优化或长期兼容。
 
@@ -35,7 +35,7 @@ dsh plugin --profile web add "$PWD"
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-本次修订应输出 `0.2.0-beta.7`。重启对应的 dsh Web 服务，强制刷新网页。左侧栏的 **RustDesk 连接** 应在 **自动化任务** 下方。若未显示，参阅[安装检查](docs/setup.md#检查侧栏入口)。如果使用单独下载的新版 TGZ，将第一条命令中的 `"$PWD"` 换成该 TGZ 的绝对路径。
+本次修订应输出 `0.2.0-beta.8`。重启对应的 dsh Web 服务，强制刷新网页。左侧栏的 **RustDesk 连接** 应在 **自动化任务** 下方。若未显示，参阅[安装检查](docs/setup.md#检查侧栏入口)。如果使用单独下载的新版 TGZ，将第一条命令中的 `"$PWD"` 换成该 TGZ 的绝对路径。
 
 ### 已发布的 beta.1
 

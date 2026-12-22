@@ -79,12 +79,15 @@ export async function serverArgs(t, signal, readOption = option) {
 
 const genericFailure = 'RustDesk 隧道未能连接。请核对 ID、设备密码、服务器、被控端隧道权限及 SSH 设置。'
 function failure(line) {
-  if (/address already in use|bind 127\.0\.0\.1/i.test(line)) return '本地端口被占用，请关闭重复隧道或换一个端口。'
-  if (/wrong password|invalid password|password is wrong/i.test(line)) return 'RustDesk 设备密码错误，请重新输入。'
-  if (/login required|token|sign in/i.test(line)) return '服务器要求账户登录，请先在主控端登录 RustDesk。'
-  if (/permission|denied/i.test(line)) return '连接被拒绝，请检查被控端 TCP 隧道授权。'
-  if (/offline|not exist|not found/i.test(line)) return '远端未在线或 ID 不存在，请核对主机与服务器。'
-  return genericFailure
+  const text = line.trim()
+  if (!text || /^listening on 127\.0\.0\.1:/i.test(text)) return
+  if (/address already in use|bind 127\.0\.0\.1/i.test(text)) return '本地端口被占用，请关闭重复隧道或换一个端口。'
+  if (/wrong password|invalid password|password is wrong/i.test(text)) return 'RustDesk 设备密码错误，请重新输入。'
+  if (/login required|token|sign in/i.test(text)) return '服务器要求账户登录，请先在主控端登录 RustDesk。'
+  if (/permission|denied/i.test(text)) return '连接被拒绝，请检查被控端 TCP 隧道授权。'
+  if (/offline|not exist|not found/i.test(text)) return '远端未在线或 ID 不存在，请核对主机与服务器。'
+  if (/^(?:tunnel|error|fatal)\b|\b(?:failed|failure|refused|timeout|timed out|unable|cannot)\b/i.test(text))
+    return genericFailure
 }
 
 // rdcli binds before authenticating. Wait for its own exact readiness line, then let
@@ -155,8 +158,9 @@ export async function startManaged(home, t, password, signal, deps = {}) {
           signal.removeEventListener('abort', cancel)
           resolve(handle)
         } else if (line.trim()) {
-          problem = failure(line)
-          if (ready && line.startsWith('tunnel:')) finish(problem)
+          const issue = failure(line)
+          if (issue) problem = issue
+          if (ready && line.trim().startsWith('tunnel:')) finish(problem || genericFailure)
         }
       }
     })

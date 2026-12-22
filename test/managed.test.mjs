@@ -122,6 +122,26 @@ test('occupied port, password rejection and cancellation discard raw helper diag
   }
 })
 
+test('OpenSSH post-quantum warnings do not masquerade as a tunnel failure', async () => {
+  const child = fakeProcess()
+  const managedPromise = startManaged(base, target, secret, signal, {
+    binary: async () => 'fixture',
+    spawn: () => {
+      setImmediate(() => {
+        child.stderr.write('** WARNING: connection is not using a post-quantum key exchange algorithm.\n')
+        child.stderr.write('** This session may be vulnerable to "store now, decrypt later" attacks.\n')
+        child.ready()
+      })
+      return child
+    }
+  })
+  const managed = await managedPromise
+  child.emit('close', 0)
+  assert.ok(managed.signal.aborted)
+  assert.equal(managed.error(), '自动隧道已退出，请重新连接。')
+  assert.match(managed.diagnostic(), /post-quantum/)
+})
+
 test('failed SSH verification never binds the session and stops the listener', async () => {
   const dir = await mkdtemp(join(base, 'managed-'))
   let stopped = false
