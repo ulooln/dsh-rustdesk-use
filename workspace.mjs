@@ -141,7 +141,7 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
   async function tool(op, args, exec, approval) {
     const id = exec.agent?.session?.id
     const l = links.get(id)
-    if (!l) throw new Error('此对话没有绑定 Windows。请从左侧栏的「Windows 主机」连接，禁止改为在本机执行。')
+    if (!l) throw new Error('此对话没有绑定远程主机。请从左侧栏的「RustDesk 连接」选择主机，禁止改为在本机执行。')
     if (op === 'status' && !args.job) return status(id)
     if (l.abort.signal.aborted) throw new Error('自动隧道已关闭，请断开后重新连接。')
     const { target: t, project } = l

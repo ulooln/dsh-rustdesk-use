@@ -1,7 +1,7 @@
 window.__ModuleLoader__.load({
   id: 'dsh-rustdesk-use',
   factory(require) {
-    const { createElement: h, useEffect, useRef, useState } = require('react')
+    const { createElement: h, useEffect, useRef, useState, useSyncExternalStore } = require('react')
     const id = 'dsh-rustdesk-use'
     const css = `.rdvm { --vm-fg: var(--dsw-alias-label-primary,#1d2939); --vm-muted: var(--dsw-alias-label-secondary,#637082);
   --vm-surface: var(--dsw-alias-bg-layer-1,#fff); --vm-line: color-mix(in srgb,currentColor 14%,transparent);
@@ -19,9 +19,9 @@ window.__ModuleLoader__.load({
 .rdvm button.plain{border:0}
 .rdvm .warn{color:var(--vm-bad)}
 .rdvm .ok{color:var(--vm-ok)}
-.rdvm button.rail{justify-content:start;max-width:100%;gap:9px;height:36px}
-.rdvm .rail svg{flex-shrink:0}
-.rdvm .rail span:first-of-type{overflow:hidden;text-overflow:ellipsis}
+.rdvm-icon{position:relative;display:inline-flex}
+.rdvm-icon[data-linked]::after{content:"";position:absolute;right:-1px;bottom:0;width:6px;height:6px;border-radius:50%;background:#10a37f}
+.rdvm-icon[data-linked="error"]::after{background:#d64040}
 .rdvm .dot{display:inline-block;flex:none;width:7px;height:7px;background:currentColor;border-radius:50%}
 .rdvm .panel{background:var(--vm-surface);color:inherit;border:1px solid var(--vm-line);padding:0;margin:auto;width:min(680px,94vw);max-width:94vw;max-height:92vh;border-radius:16px;box-shadow:0 20px 85px #08172e33;overflow:auto;text-align:left;font:inherit}
 .rdvm .panel::backdrop{background:#0b182e42}
@@ -130,7 +130,7 @@ window.__ModuleLoader__.load({
         canConnect && button(busy === 'auto' ? '正在连接…' : '连接', undefined, { type: 'submit', value: 'auto', className: 'primary', disabled: !!busy })))
     }
 
-    function Panel({ sessionId, wide }) {
+    function Panel({ sessionId, layout, setLink }) {
       const dialog = useRef(null)
       const passwordRef = useRef(null)
       const clearPassword = () => { if (passwordRef.current) passwordRef.current.value = '' }
@@ -147,7 +147,6 @@ window.__ModuleLoader__.load({
       const existing = draft && hosts.some(t => t.name === draft.name) && draft.peer != null
       const failed = active?.lastError || note?.error
       const signal = failed ? 'warn' : active ? 'ok' : 'hint'
-      const label = active ? active.name + ' / ' + active.project : 'Windows 主机'
       const indicator = h('span', { className: 'dot ' + signal })
       function choose(name) { clearPassword(); setKey(name); setNote(null); setDraft(null); setRemoving(false); setProject('default') }
       function create() {
@@ -197,7 +196,25 @@ window.__ModuleLoader__.load({
         } catch (err) { setNote({ error: true, text: err.message }) }
         finally { setBusy('') }
       }
-      useEffect(() => { void run('list') }, [])
+      useEffect(() => {
+        setLink(active)
+        return () => setLink(null)
+      }, [active, setLink])
+      useEffect(() => {
+        // Native navigation selects a main panel. Keep the previous view behind our dialog.
+        let previous = null
+        function syncPanel() {
+          const selected = layout.panelInfo.getSnapshot().activePanelId
+          if (selected !== id) { previous = selected; return }
+          layout.selectPanel(previous)
+          dialog.current.showModal()
+          void run('list')
+        }
+        const unsubscribe = layout.panelInfo.subscribe(syncPanel)
+        syncPanel()
+        if (!dialog.current.open) void run('list')
+        return unsubscribe
+      }, [layout])
       async function copy() {
         try { await navigator.clipboard.writeText(selected.peer); setNote({ text: '已复制完整的 RustDesk 连接 ID。' }) }
         catch { setNote({ text: selected.peer }) }
@@ -241,12 +258,9 @@ window.__ModuleLoader__.load({
             : box('line', button('移除主机', () => setRemoving(true), { className: 'plain warn', disabled: !!busy })))
       }
       return box('rdvm',
-        button([monitor(), wide && h('span', { key: 'label' }, label), active && indicator],
-          () => { dialog.current.showModal(); void run('list') },
-          { title: 'Windows 主机 · ' + (active ? label : 'RustDesk'), 'aria-label': 'Windows 主机', className: 'rail plain' }),
-        h('dialog', { ref: dialog, className: 'panel', 'aria-label': 'Windows 主机管理',
+        h('dialog', { ref: dialog, className: 'panel', 'aria-label': 'RustDesk 连接',
           onClose: () => { clearPassword(); setNote(null); setRemoving(false); setDraft(null) } },
-          box('top', box('badge', monitor(21)), h('strong', null, 'Windows 主机'),
+          box('top', box('badge', monitor(21)), h('strong', null, 'RustDesk 连接'),
             box('signal push ' + signal, indicator, active?.lastError ? '需检查连接' : active ? '已验证 · ' + active.name : '未连接'),
             button('✕', () => dialog.current.close(), { className: 'plain', 'aria-label': '关闭' })),
           box('grid',
@@ -260,19 +274,29 @@ window.__ModuleLoader__.load({
               draft ? h(HostForm, { draft, setDraft, existing, cancel: () => setDraft(null), inputRef: passwordRef, canConnect: !!sessionId && !active,
                 save: (host, connect) => connect ? automatic(host, true) : run('save', { host, createOnly: !existing }), busy })
               : selected ? details(selected)
-              : box('sub', h('strong', null, busy ? '正在读取…' : '连接 Windows 测试机'),
+              : box('sub', h('strong', null, busy ? '正在读取…' : '添加远程主机'),
                   hint('在当前对话中传输文件、构建和测试程序。请准备好 Windows 测试账户和 RustDesk ID。'),
                   box('line', button('添加第一台主机', create, { className: 'primary', disabled: !!busy }))),
               (note || active?.lastError) && h('div', { role: 'status', className: 'message' + (failed ? ' warn' : '') },
                 note?.text ?? active.lastError)))))
     }
 
-    function Launcher({ wide, useSessions }) {
-      const sessionId = useSessions(s => Object.values(s.byId).find(x => x.retainedBy?.mainView > 0)?.id)
-      return h(Panel, { key: sessionId ?? 'none', sessionId, wide })
-    }
-
     function apply(ctx) {
+      let link = null
+      const listeners = new Set()
+      function setLink(value) { link = value; for (const notify of listeners) notify() }
+      function subscribe(notify) { listeners.add(notify); return () => listeners.delete(notify) }
+      function HostIcon({ size }) {
+        const active = useSyncExternalStore(subscribe, () => link)
+        return h('span', { className: 'rdvm-icon',
+          title: active ? active.name + ' / ' + active.project : undefined,
+          'data-linked': active ? active.lastError ? 'error' : 'ok' : undefined
+        }, monitor(size))
+      }
+      function HostDialog({ useSessions }) {
+        const sessionId = useSessions(s => Object.values(s.byId).find(x => x.retainedBy?.mainView > 0)?.id)
+        return h(Panel, { key: sessionId ?? 'none', sessionId, layout: ctx.layout, setLink })
+      }
       ctx.effect(() => {
         const style = document.createElement('style')
         style.dataset.plugin = id
@@ -280,11 +304,14 @@ window.__ModuleLoader__.load({
         document.head.appendChild(style)
         return () => style.remove()
       }, id + ': styles')
-      ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
-        name: 'sidebar.footer.action', id, order: 30
-      }, Launcher)), id + ': sidebar')
+      ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: id }, () => null))
+      ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name: 'shell.overlay', id }, HostDialog))
+      // Automation is order 10, Context Insights is order 20.
+      ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+        name: 'sidebar.panellist', id, order: 15, label: () => 'RustDesk 连接'
+      }, HostIcon))
     }
 
-    return Object.defineProperty({ inject: ['slots'], apply }, Symbol.toStringTag, { value: 'Module' })
+    return Object.defineProperty({ inject: ['slots', 'layout'], apply }, Symbol.toStringTag, { value: 'Module' })
   }
 })

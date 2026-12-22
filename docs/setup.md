@@ -61,7 +61,7 @@ sha256sum -c SHA256SUMS
 dsh plugin --profile web add ./dsh-rustdesk-use-0.2.0-beta.1.tgz
 ```
 
-重启相应的 dsh 实例。在 Web 界面打开已有对话，左下角应有 **Windows 主机**。其他 profile 请替换命令中的 `web` 并先核对是否有侧栏、工具和审批服务。
+重启相应的 dsh 实例。在 Web 界面打开已有对话，点击左侧栏 **自动化任务** 下方的 **RustDesk 连接**。其他 profile 请替换命令中的 `web` 并先核对是否有侧栏、工具和审批服务。
 
 若此前使用内部 `0.2.0` 包，请先停用旧插件，或使用独立的测试 profile。两个包都会注册相同的 `vm_*` 工具。新包使用独立的 `rustdesk-use` 配置目录，不会自动导入旧主机清单。可在侧栏重新添加主机，Windows 部署路径和 SSH 主机别名保持不变。
 
@@ -73,7 +73,7 @@ dsh plugin --profile web add ./dsh-rustdesk-use-0.2.0-beta.1.tgz
 | 自建服务器 | hbbs 域名或 IPv4、可选端口和服务器的 `id_ed25519.pub` 公钥。省略端口时使用 21116 | `ID@服务器?key=公钥` |
 | 跟随客户端 | 读取主控端 RustDesk 的自建 ID 服务器和公钥。读取失败时请明确选择公共或自建 | 采用本机 RustDesk 的当前设置 |
 
-**自动连接**。在 Linux x64 或 ARM64 主控端，打开「Windows 主机 → 添加主机」。输入 ID、别名和设备密码，在「高级设置」核对端口、Windows 用户、私钥路径、交换目录。默认尝试从 22011 起分配尚未在配置中使用的端口，实际被占用时请更换。点「连接」后要等 Windows 主机名、系统版本和工作区返回。新主机首次进入 `default` 工作区。后续可指定其他工作区名。
+**自动连接**。在 Linux x64 或 ARM64 主控端，打开「RustDesk 连接 → 添加主机」。输入 ID、别名和设备密码，在「高级设置」核对端口、Windows 用户、私钥路径、交换目录。默认尝试从 22011 起分配尚未在配置中使用的端口，实际被占用时请更换。点「连接」后要等 Windows 主机名、系统版本和工作区返回。新主机首次进入 `default` 工作区。后续可指定其他工作区名。
 
 - 输入密码时请用 localhost 或 HTTPS，并阅读 [安全说明](../SECURITY.md)。首次连接会下载并验证 rdcli 0.2.0。若 Linux 环境无法访问 GitHub，可按 [外部组件清单](../THIRD_PARTY.md) 离线核验后，在插件数据目录下放置 `bin/rdcli-0.2.0-linux-amd64` 或 `bin/rdcli-0.2.0-linux-arm64`，仅允许 dsh 所在用户执行。
 - 自动模式不收集额外账户令牌或两步验证码。需要人工批准、两步验证、单独的 Relay 或 API 配置时，请优先用桌面客户端手动处理。

@@ -10,7 +10,7 @@
 >
 > 适合在专用 Windows 测试机或可还原的虚拟机上试用。自动隧道还没有完成真实 Linux 到 Windows 的端到端验证。项目按需维护，暂不承诺持续更新、性能优化或长期兼容。
 
-![dsh 左侧栏的 Windows 主机面板，演示自建服务器设置](docs/images/sidebar.png)
+![dsh 左侧栏的 RustDesk 连接面板，演示自建服务器设置](docs/images/sidebar.png)
 
 ## 一轮测试如何进行
 
@@ -47,7 +47,7 @@ dsh plugin --profile web add github:ulooln/dsh-rustdesk-use#v0.2.0-beta.1
 ```
 
 1. 按 [部署指南](docs/setup.md) 配好 Windows 普通测试账户、OpenSSH 公钥、运行器和 Linux 交换目录。
-2. 打开一个 dsh 对话，选择左侧栏 **Windows 主机 → 添加主机**。核对服务器与高级设置，输入设备 ID 和密码后点击 **连接**。
+2. 打开一个 dsh 对话，选择左侧栏 **RustDesk 连接 → 添加主机**。核对服务器与高级设置，输入设备 ID 和密码后点击 **连接**。
 3. 核对界面返回的主机名和工作区，先做下面的无写入命令测试。每次批准时请检查实际目标和命令。
 
 > 用 vm_status 核对目标，用 vm_exec 在远端执行 `[Environment]::OSVersion.VersionString`，告诉我主机名、系统版本和退出码。如果失败就停下来，不要在本地重试。

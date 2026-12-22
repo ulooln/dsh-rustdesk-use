@@ -1,5 +1,9 @@
 # 更新记录
 
+## v0.2.0-beta.2
+
+- 左侧栏的「RustDesk 连接」位于「自动化任务」下方，收起侧栏时显示图标。点击后仍打开原有连接弹窗。
+
 ## [v0.2.0-beta.1](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1)
 
 本次为 GitHub 测试版。项目按需维护，没有固定更新周期。

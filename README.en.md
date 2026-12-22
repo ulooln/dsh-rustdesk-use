@@ -6,14 +6,14 @@ Move a Windows build or test to a dedicated Windows PC or VM while staying in th
 
 **v0.2.0-beta.1 is experimental.** The Linux-to-Windows network path has not been verified end to end. Maintenance is best effort, with no promised update schedule. The sidebar and tool descriptions are in Chinese.
 
-![Windows host settings in DSH, with example values](docs/images/sidebar.png)
+![RustDesk connection settings in DSH, with example values](docs/images/sidebar.png)
 
 ## Setup
 
 1. Download the TGZ, Windows ZIP and `SHA256SUMS` from the [release page](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1). In the same directory on Linux run the commands below. Restart your Web profile. Keep the TGZ at its original path for future reinstalls.
 2. On the Windows test machine, enable authorized RustDesk TCP tunneling and set up Windows OpenSSH Server for a dedicated standard user. Place `runner.mjs`, `wire.mjs` and an independently obtained Node.js 22 or 24 `node.exe` in `C:\DshVM` with read and execute access. Only the two scripts ship in the Windows ZIP.
 3. On Linux, create a private exchange directory. Install the account's SSH public key on Windows and pin the verified server host key in the Linux user's `~/.ssh/known_hosts` using the alias `dsh-vm-win11` if the host is named `win11`. Keep the login private key on Linux.
-4. Open an existing chat and select **Windows 主机 → 添加主机**. Check the host alias, server, SSH user, key path and exchange directory. Use **连接** for automatic mode or **保存主机 → 手动隧道** for an existing RustDesk mapping.
+4. Open an existing chat and select **RustDesk 连接 → 添加主机**. Check the host alias, server, SSH user, key path and exchange directory. Use **连接** for automatic mode or **保存主机 → 手动隧道** for an existing RustDesk mapping.
 
 ```sh
 sha256sum -c SHA256SUMS
