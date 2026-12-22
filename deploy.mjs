@@ -77,7 +77,7 @@ export async function runtime(home, arch, signal, download = fetch) {
 const ps = 'powershell.exe -NoLogo -NoProfile -NonInteractive '
 // Both cmd and PowerShell must pass the command unchanged with binary stdin.
 function command(script) {
-  const line = ps + '-EncodedCommand ' + Buffer.from(script, 'utf16le').toString('base64')
+  const line = ps + '-EncodedCommand ' + Buffer.from(script.replace(/^\s+/gm, ''), 'utf16le').toString('base64')
   if (line.length > 7900) throw new Error('Windows 运行器目录太长。')
   return line
 }
@@ -91,24 +91,27 @@ function directoryExpr(path) {
 const guard = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-function FileHash([string]$file) {
+function StreamHash($stream) {
   $hash = [Security.Cryptography.SHA256]::Create()
-  $stream = [IO.File]::OpenRead($file)
   try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','') }
-  finally { $stream.Dispose(); $hash.Dispose() }
+  finally { $hash.Dispose() }
+}
+function FileHash($file) {
+  $s = [IO.File]::OpenRead($file)
+  try { StreamHash $s } finally { $s.Dispose() }
 }
 function CheckPath([string]$path) {
   while ($path) {
     if (Test-Path -LiteralPath $path) {
       $item = Get-Item -LiteralPath $path -Force
-      if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'DSH_LINK' }
+      if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType -eq 'HardLink') { throw 'DSH_LINK' }
     }
     $path = [IO.Path]::GetDirectoryName($path)
   }
 }
 `
 
-// Read-only. Return only fixed enums and three bits, never commands or URLs.
+// Read-only. The optional partial is untrusted until both sides check its prefix.
 function probeScript(custom, scripts) {
   const hashes = scripts.map(data => "'" + sha256(data) + "'").join(',')
   return `& {
@@ -145,11 +148,60 @@ try {
     }
     $missing += '0'
   }
-  Write-Output "DSH_PLAN $cpu $mode $missing"
+  $resume = ''
+  if ($missing[0] -eq '1') {
+    $part = Join-Path $dir ('.dsh-node-' + $node.Substring(0,16) + '.part')
+    if (Test-Path -LiteralPath $part) {
+      CheckPath $part
+      $item = Get-Item -LiteralPath $part -Force
+      if ($item.PSIsContainer -or $item.Length -gt 128MB) { throw 'DSH_CONFLICT' }
+      $resume = ' ' + $item.Length + ' ' + (FileHash $part)
+    }
+  }
+  Write-Output "DSH_PLAN $cpu $mode $missing$resume"
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 }
 
 `.replaceAll('\n', '\r\n')
+}
+
+// Keep one SSH stream on a healthy connection. The partial is never executed.
+// Recheck its length and SHA-256 under an exclusive lock before appending.
+function nodeCommand(path, digest, size, offset, prefix) {
+  return command(`
+${guard}
+$dir = ${directoryExpr(path)}
+$file = Join-Path $dir 'node.exe'
+$part = Join-Path $dir '.dsh-node-${digest.slice(0,16)}.part'
+try {
+  CheckPath $dir
+  [void][IO.Directory]::CreateDirectory($dir)
+  CheckPath $part
+  $out = [IO.File]::Open($part,'${prefix ? 'Open' : 'CreateNew'}','ReadWrite','None')
+  try {
+    ${prefix ? `if ($out.Length -ne ${offset} -or (StreamHash $out) -ne '${prefix}') { throw 'DSH_CONFLICT' }` : ''}
+    $stream = [IO.Compression.GZipStream]::new([Console]::OpenStandardInput(),[IO.Compression.CompressionMode]::Decompress)
+    $buf = [byte[]]::new(65536)
+    $next = $out.Position
+    try {
+      while (($n = $stream.Read($buf,0,$buf.Length)) -gt 0) {
+        if ($out.Position + $n -gt ${size}) { throw 'DSH_HASH' }
+        $out.Write($buf,0,$n)
+        if ($out.Position -ge $next) {
+          $out.Flush()
+          [Console]::WriteLine("DSH_BYTES " + $out.Position)
+          $next = $out.Position + 1MB
+        }
+      }
+    } finally { $stream.Dispose() }
+    if ($out.Length -lt ${size}) { throw 'DSH_INCOMPLETE' }
+    $out.Position = 0
+    if ((StreamHash $out) -ne '${digest}') { throw 'DSH_HASH' }
+  } finally { $out.Dispose() }
+  [IO.File]::Move($part,$file)
+  Write-Output 'DSH_INSTALLED'
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+`)
 }
 
 // Publish a verified file with a same-directory non-replacing move.
@@ -200,50 +252,96 @@ exit $child.ExitCode
 `)
 }
 
-async function step(run, t, stage, cmd, input, signal) {
+function describeStep(err, label) {
+  err.diagnostic = '[阶段] ' + label + (err.diagnostic ? '\n' + err.diagnostic : '')
+  if (err.sshInterrupted || err.sshSession) err.message = label + (/\w$/.test(label) ? ' 时，' : '时，') + err.message
+  return err
+}
+
+async function step(run, t, stage, cmd, input, signal, total) {
+  const label = stage === 'probe' ? '检查 Windows 运行器' : '上传 ' + stage
   try {
     const result = await run(t, cmd, input, signal, stage === 'probe' ? 60000 : 300000)
     return result.stdout.toString('utf8').trim()
   } catch (err) {
     signal.throwIfAborted()
-    if (!err.remoteCommand) throw err // preserve host-key and login challenges
+    if (stage === 'node.exe' && err.received > 0 && err.received <= total)
+      err.diagnostic += '\n[进度] Windows 已报告写入 ' + err.received + ' / ' + total + ' 字节（解压后）'
+    if (!err.remoteCommand) {
+      // Never retry host-key or login challenges. This function only runs
+      // the read-only probe and the fixed, verified installation steps.
+      if (err.sshInterrupted && err.sshSession) err.recheck = true
+      throw describeStep(err, label)
+    }
     const detail = err.diagnostic || ''
     const message = detail.includes('DSH_ARCH') ? '自动部署仅支持 Windows x64 和 ARM64。'
       : detail.includes('DSH_LINK') ? '运行器目录含链接或重解析点，已停止自动部署。'
       : detail.includes('DSH_CONFLICT') ? '运行器目录存在不匹配的文件，已保留原文件。请选择其他空目录。'
+      : detail.includes('DSH_INCOMPLETE') ? '上传 node.exe 时传输中断，重新连接可继续传输。'
       : detail.includes('DSH_HASH') ? '运行器文件传输校验失败，请检查 SSH 通道后重连。'
+      : err.remoteExit === 255 ? label + (stage === 'probe' ? '时，' : ' 时，') + 'Windows 命令返回了 255。'
       : stage === 'probe' ? '无法检查 Windows 运行器目录，请检查 PowerShell 和目录读取权限。'
       : '自动部署 ' + stage + ' 失败，请检查运行器目录写入权限和磁盘空间。'
     const failure = errorWithDiagnostic(message, '[deploy] ' + stage + '\n' + detail)
     failure.remoteCommand = true
-    throw failure
+    if (stage === 'node.exe' && detail.includes('DSH_INCOMPLETE')) failure.recheck = true
+    throw describeStep(failure, label)
   }
 }
 
 export function createTransport(home, { run = runSSH, getRuntime = runtime } = {}) {
+  async function deploy(target, signal) {
+    const custom = runnerDirectory(target.runnerDir)
+    const scripts = await Promise.all(files.slice(1).map(name => readFile(new URL(name, import.meta.url))))
+    const plan = await step(run, target, 'probe', ps + '-Command -', probeScript(custom, scripts), signal)
+    const match = /^DSH_PLAN (x64|arm64) (legacy|user|custom) ([01]{3})(?: ([0-9]{1,9}) ([a-fA-F0-9]{64}))?$/.exec(plan)
+    if (!match || (match[2] === 'custom') !== !!custom || (match[2] === 'legacy' && match[3] !== '000')
+        || (match[5] && match[3][0] !== '1'))
+      throw new Error('Windows 运行器检测结果异常，已停止自动部署。')
+    const [, arch, mode, missing, count, hash] = match
+    const path = custom || (mode === 'legacy' ? legacy : userPath)
+    for (let i = 0; i < files.length; i++) {
+      if (missing[i] !== '1') continue
+      signal.throwIfAborted()
+      const bytes = i === 0 ? await getRuntime(home, arch, signal) : scripts[i - 1]
+      const offset = i === 0 ? Number(count ?? 0) : 0
+      const prefix = i === 0 ? hash?.toLowerCase() : undefined
+      if (prefix && (offset > bytes.length || sha256(bytes.subarray(0, offset)) !== prefix))
+        throw new Error('运行器目录中的 node.exe 续传文件校验失败，原文件已保留。请更换空目录。')
+      const payload = await compress(bytes.subarray(offset), { level: 1 })
+      signal.throwIfAborted()
+      const cmd = i === 0 ? nodeCommand(path, sha256(bytes), bytes.length, offset, prefix)
+        : installCommand(path, files[i], sha256(bytes))
+      const reply = await step(run, target, files[i], cmd, payload, signal, bytes.length)
+      const installed = i === 0 ? /^(?:DSH_BYTES [0-9]{1,9}\r?\n)*DSH_INSTALLED$/.test(reply) : reply === 'DSH_INSTALLED'
+      if (!installed) throw new Error('未确认运行器文件写入结果，请重新连接。')
+    }
+    return { path, installed: missing !== '000' }
+  }
+
   return async (target, meta, data, signal, runner) => {
     if (meta.op === 'open') {
-      const custom = runnerDirectory(target.runnerDir)
-      const scripts = await Promise.all(files.slice(1).map(name => readFile(new URL(name, import.meta.url))))
-      const plan = await step(run, target, 'probe', ps + '-Command -', probeScript(custom, scripts), signal)
-      const match = /^DSH_PLAN (x64|arm64) (legacy|user|custom) ([01]{3})$/.exec(plan)
-      if (!match || (match[2] === 'custom') !== !!custom || (match[2] === 'legacy' && match[3] !== '000'))
-        throw new Error('Windows 运行器检测结果异常，已停止自动部署。')
-      const [, arch, mode, missing] = match
-      const path = custom || (mode === 'legacy' ? legacy : userPath)
-      for (let i = 0; i < files.length; i++) {
-        if (missing[i] !== '1') continue
+      try { runner = await deploy(target, signal) }
+      catch (first) {
         signal.throwIfAborted()
-        const bytes = i === 0 ? await getRuntime(home, arch, signal) : scripts[i - 1]
-        const payload = await compress(bytes, { level: 1 })
-        signal.throwIfAborted()
-        const reply = await step(run, target, files[i], installCommand(path, files[i], sha256(bytes)), payload, signal)
-        if (reply !== 'DSH_INSTALLED') throw new Error('未确认运行器文件写入结果，请重新连接。')
+        if (!first.recheck) throw first
+        // One fresh authenticated probe, never a blind replay. This also
+        // handles a completed transfer whose acknowledgement was lost.
+        try { runner = await deploy(target, signal) }
+        catch (last) {
+          signal.throwIfAborted()
+          last.diagnostic = '[首次尝试]\n' + first.diagnostic.slice(0, 1500) + '\n[重新检查]\n' + (last.diagnostic || last.message)
+          throw last
+        }
       }
-      runner = { path, installed: missing !== '000' }
     }
     if (!runner) throw new Error('未验证 Windows 运行器，请重新连接。')
-    const result = await request(target, meta, data, signal, launch(runner.path), run)
-    return { ...result, runner }
+    try {
+      const result = await request(target, meta, data, signal, launch(runner.path), run)
+      return { ...result, runner }
+    } catch (err) {
+      signal.throwIfAborted()
+      throw describeStep(err, meta.op === 'open' ? '启动 Windows 运行器' : '执行 vm_' + meta.op)
+    }
   }
 }

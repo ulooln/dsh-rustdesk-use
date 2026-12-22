@@ -123,7 +123,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     try { reply = await send(target, { op: 'open', project }, undefined, signal) }
     catch (err) {
       const fail = message => connectionError(link, err, message)
-      if (err.remoteCommand) throw fail()
+      if (err.remoteCommand || err.sshSession) throw fail()
       const detail = err.diagnostic || err.message
       if (firstAttempt && err.unknownKey) {
         const candidate = await hostKeys.inspect(target, err.unknownKey, signal)

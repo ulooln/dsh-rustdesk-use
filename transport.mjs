@@ -58,7 +58,7 @@ export function sshBaseArgs(t) {
 
 export function sshArgs(t, command = 'C:\\DshVM\\node.exe C:\\DshVM\\runner.mjs') {
   return [
-    ...sshBaseArgs(t), '-i', t.identityFile, '-o', 'BatchMode=yes', '-o', 'PreferredAuthentications=publickey',
+    ...sshBaseArgs(t), '-v', '-i', t.identityFile, '-o', 'BatchMode=yes', '-o', 'PreferredAuthentications=publickey',
     '127.0.0.1', command
   ]
 }
@@ -69,12 +69,31 @@ export function loginMethods(detail) {
   return match?.[1].toLowerCase().split(',')
 }
 
-// ssh uses 255 for its own errors. Other numeric exits come from the
-// remote command, even when OpenSSH also printed a local warning.
-export function sshFailure(t, err, stderr) {
-  const detail = decodeStderr(stderr.subarray(-16384)).trim().slice(-3600)
+// The client's verbose trace distinguishes "Exit status -1" (no status)
+// from an explicit remote 255. Never expose the trace, command or stdout.
+function sshSummary(stderr) {
+  const text = decodeStderr(stderr.subarray(-65536))
+  const authenticated = /^Authenticated to 127\.0\.0\.1\b|^debug1: Authentication succeeded \(/m.test(text)
+  const sent = /^debug1: Sending command:/m.test(text)
+  const status = /^debug1: Exit status (-?\d+)\s*$/m.exec(text)?.[1]
+  const detail = text.split(/\r?\n/).map(line => line.replace(/debug[123]:.*$/i, '')).filter(line =>
+    line && !/^(?:Authenticated to |Transferred: sent |Bytes per second:|OpenSSH[_ ]|SSH client |Running on |Started with:)/i.test(line)
+  ).join('\n').replace(/(?:^|\n)[^\n]*@127\.0\.0\.1: Permission denied/g, '\nPermission denied')
+    .trim().slice(-3600)
+  return { detail, authenticated, sent, status }
+}
+
+export function sshFailure(t, err, stderr, stdout = Buffer.alloc(0), elapsed) {
+  const { detail, authenticated, sent, status } = sshSummary(stderr)
   const code = err.code ?? err.signal ?? 'unknown'
-  const remote = Number.isInteger(err.code) && err.code !== 255
+  const remote = Number.isInteger(err.code) && (err.code !== 255 || status === '255')
+  const notes = []
+  if (authenticated) notes.push('已通过 SSH 身份验证')
+  if (sent) notes.push('已发送远端命令')
+  if (status === '-1') notes.push('未收到远端退出状态')
+  else if (status) notes.push('远端退出码 ' + status)
+  if (elapsed != null) notes.push('耗时 ' + (elapsed / 1000).toFixed(1) + ' 秒')
+  if (stdout.length) notes.push('收到 ' + stdout.length + ' 字节响应')
   let message = 'SSH 连接或执行失败，远端结果未知。'
   if (remote) {
     if (/系统找不到指定的(路径|文件)|cannot find the (path|file) specified|not recognized|无法将.*识别为/i.test(detail))
@@ -85,27 +104,41 @@ export function sshFailure(t, err, stderr) {
       message = 'Windows 拒绝执行运行器，请检查当前账户对运行器目录的读取和执行权限。'
     else message = 'Windows 运行器执行失败，远端退出码 ' + code + '。'
   } else if (err.code === 'ENOENT') message = '缺少 OpenSSH 组件 ssh。'
+  else if (err.code === 255 && authenticated) message = 'SSH 已登录，但未能确认远端命令结果。'
   else if (err.code === 255) message = 'SSH 连接失败，请查看本次 SSH 错误日志。'
-  const failure = errorWithDiagnostic(message, '[SSH] exit code=' + code + '\n' + detail)
-  if (err.code === 255) {
+  else if (err.killed && err.signal === 'SIGTERM') message = '等待 SSH 响应超时，远端结果未知。'
+  const failure = errorWithDiagnostic(message, ['[SSH] exit code=' + code, notes.join('，'), detail].filter(Boolean).join('\n'))
+  if (err.code === 255 && !remote && !authenticated && !sent) {
     failure.unknownKey = unknownKeyType(detail, t)
     failure.loginMethods = loginMethods(detail)
   }
-  if (remote) failure.remoteCommand = true
+  if (err.code === 255 && !remote) failure.sshInterrupted = true
+  if (authenticated || sent) failure.sshSession = true
+  if (stdout.length && stdout.length <= 65536) {
+    const markers = stdout.toString('utf8').matchAll(/^DSH_BYTES ([0-9]{1,9})\r?$/gm)
+    const last = Array.from(markers).at(-1)
+    if (last) failure.received = Number(last[1])
+  }
+  if (remote) {
+    failure.remoteCommand = true
+    failure.remoteExit = err.code
+  }
   return failure
 }
 
 export async function runSSH(t, command, input, signal, timeout, maxBuffer = 65536) {
   signal.throwIfAborted()
+  const started = performance.now()
   return new Promise((resolve, reject) => {
     const child = execFile('ssh', sshArgs(t, command), {
       signal, timeout, maxBuffer,
       windowsHide: true, encoding: 'buffer', env: { ...process.env, LC_ALL: 'C' }
     }, (err, stdout, stderr) => {
-      if (err) return reject(sshFailure(t, err, stderr))
+      if (err) return reject(sshFailure(t, err, stderr, stdout, performance.now() - started))
       resolve({ stdout, stderr })
     })
-    child.stdin.on('error', err => { if (err.code !== 'EPIPE') reject(err) })
+    // A closed input pipe can race the client's own exit and diagnostics.
+    child.stdin.on('error', () => {})
     child.stdin.end(input)
   })
 }
@@ -116,7 +149,7 @@ export async function request(t, meta, data, signal, command, run = runSSH) {
   try { return await receive(Readable.from([stdout])) }
   catch {
     throw errorWithDiagnostic('Windows 运行器未返回有效响应，请检查运行器目录中的脚本和 SSH 默认 shell。',
-      '[SSH] exit code=0\n' + decodeStderr(stderr.subarray(-16384)).trim().slice(-3600) +
+      '[SSH] exit code=0\n' + sshSummary(stderr).detail +
       '\n[runner] invalid response (' + stdout.length + ' bytes)')
   }
 }

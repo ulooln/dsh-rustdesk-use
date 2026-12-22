@@ -34,6 +34,8 @@ ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -E sha256
 - 若内容冲突，插件保留原文件并停止。换一个空目录或核对原文件后再连接。中断后重连将复查已完成的文件。插件不注册开机服务，不修改系统 PATH。手动预装可使用与插件相同的脚本和对应架构的官方 Node.js 22 或 24，非固定摘要的运行时需通过 Windows 的 OpenJS 签名检查。
 - **离线缓存**可在 Linux 端将[对应版本和架构](../THIRD_PARTY.md)的官方二进制文件放在插件数据目录 `bin/node-v24.22.1-win-x64.exe` 或 `bin/node-v24.22.1-win-arm64.exe`。默认目录为 `~/.dsh/rustdesk-use`。缓存仍会校验，Windows 无需下载运行时。
 
+在部署 `node.exe` 时，Windows 会在运行器目录写入 `.dsh-node-<摘要前缀>.part`。已登录的 SSH 会话在检查或传输过程中异常中断时，插件最多自动复查一次。若仍未完成，保留目录并重新连接即可。插件会核对暂存文件的长度和 SHA-256，并与 Linux 端已校验的运行时逐段比对。确认一致后只发送剩余部分，最后校验完整文件再改名。部分文件不会启动。若内容不匹配，原文件会保留，请改用新的专用空目录。
+
 ![设置带空格的 Windows 运行器目录](images/runner-dir.png)
 
 ## 2. 准备 Linux
@@ -78,6 +80,15 @@ mkdir -p "$HOME/vm-exchange"
 
 点击红色错误消息或「查看原因」，可以看到摘要、可能原因和排查步骤。展开「查看具体错误日志（已脱敏）」可以查看 dsh Host 收到的 rdcli、SSH 和隧道退出日志。日志最多保留最近 6000 个字符，不包含连接密码。按 Esc 或点击「知道了」返回连接设置。若主机指纹已确认但账户登录失败，请核对账户和登录方式，无需删除主机指纹记录。若没有原始日志，说明错误可能发生在隧道进程启动前。
 
+**SSH 退出码 255** 可能来自客户端，也可能是远端命令返回的状态。请先看日志的「阶段」和认证信息。[OpenSSH 密钥交换警告](https://www.openssh.org/pq.html)本身没有说明连接为什么退出。
+
+| 日志 | 如何判断 |
+| --- | --- |
+| 未收到远端退出状态 | SSH 客户端未获得命令退出码。若提示已通过 SSH 身份验证，优先核对报错阶段和同时段的 Windows OpenSSH 事件 |
+| 远端退出码 255 | Windows 命令明确返回了 255。检查该阶段的 PowerShell 错误输出和运行器权限 |
+| 上传 node.exe | 进度按 Windows 报告的解压后字节数计算。实际续传位置以重新检查的结果为准 |
+| 启动运行器或执行 vm_* | 不会自动重发工作区请求。若命令已经提交，用 `vm_status` 和任务 ID 核对结果，防止重复执行 |
+
 若出现运行器错误，请先检查高级设置中指定的目录和当前账户权限。也可在 **RustDesk 被控的 Windows 电脑** 上用实际测试账户打开 PowerShell 核对。以下示例使用默认用户目录，旧版或自定义安装请替换第一行。
 
 ```powershell
@@ -100,7 +111,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.10.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.11.tgz"
 ```
 
 ### 检查侧栏入口
@@ -110,7 +121,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.10`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.11`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
