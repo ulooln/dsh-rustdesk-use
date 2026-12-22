@@ -34,6 +34,7 @@ test('RustDesk server selection, key escaping and fixed SSH destination', () => 
   assert.ok(args.includes('HostKeyAlias=dsh-vm-win11'))
   assert.ok(args.includes('StrictHostKeyChecking=yes'))
   assert.equal(args.at(-2), '127.0.0.1')
+  assert.equal(args.at(-1), 'C:\\DshVM\\node.exe C:\\DshVM\\runner.mjs')
 })
 
 test('no traversal, absolute paths or truncated transfers', async () => {
@@ -78,7 +79,7 @@ test('approval, disconnect and session isolation, no replay after SSH failure', 
 test('SSH and RustDesk diagnostics are retained separately for the error panel', async () => {
   const root = await mkdtemp(join(base, 'dsh-diagnostic-'))
   const vm = createWorkspace(join(root, 'plugin'), {
-    manage: async () => ({ signal, close() {}, error: () => 'RustDesk 隧道未能连接。',
+    manage: async () => ({ signal, close() {}, error: () => undefined,
       diagnostic: () => 'rdcli: listening on 127.0.0.1:22011' }),
     send: async () => {
       throw Object.assign(new Error('SSH 连接或执行失败'), { diagnostic: 'ssh: connect to host 127.0.0.1 port 22011: Connection refused' })
@@ -87,12 +88,30 @@ test('SSH and RustDesk diagnostics are retained separately for the error panel',
   const ui = (action, args = {}) => vm.ui({ sessionId: 'diagnostic', action, ...args }, signal)
   await ui('save', { host })
   await assert.rejects(ui('auto', { name: host.name, project: 'demo', password: 'device-password' }), err => {
-    assert.equal(err.message, 'RustDesk 隧道未能连接。')
+    assert.equal(err.message, 'SSH 连接或执行失败')
     assert.match(err.diagnostic, /Connection refused/)
     assert.match(err.diagnostic, /rdcli: listening/)
     return true
   })
   vm.dispose()
+})
+
+test('sidebar diagnostics stay out of tool status and clear after recovery', async t => {
+  let failed = false
+  const { vm, ui, tool } = await fixture(async (_, target, meta) => {
+    if (meta.op === 'open') return packet({ state: 'ready', os: 'Windows' })
+    if (!failed) {
+      failed = true
+      throw Object.assign(new Error('SSH 连接失败'), { diagnostic: '[SSH] exit code=255' })
+    }
+    return packet({ state: 'finished' })
+  })
+  t.after(() => vm.dispose())
+  await assert.rejects(tool('status', { job: 'test' }), /SSH 连接失败/)
+  assert.equal((await ui('list')).active.lastDiagnostic, '[SSH] exit code=255')
+  assert.equal((await tool('status', {})).lastDiagnostic, undefined)
+  await tool('status', { job: 'test' })
+  assert.equal((await ui('list')).active.lastDiagnostic, undefined)
 })
 
 test('real Windows child process, binary roundtrip, exit code, job retrieval and timeout',

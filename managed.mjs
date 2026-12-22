@@ -138,7 +138,8 @@ export async function startManaged(home, t, password, signal, deps = {}) {
     const handle = {
       signal: lost.signal,
       close: cancel,
-      error: () => problem || lost.signal.reason?.message || genericFailure,
+      // A listening helper alone is not evidence of a tunnel failure.
+      error: () => problem || lost.signal.reason?.message,
       diagnostic: () => transcript
     }
     process.once('exit', kill)
@@ -148,6 +149,7 @@ export async function startManaged(home, t, password, signal, deps = {}) {
       'rdcli exit code=' + (code ?? 'null') + (signalCode ? ' signal=' + signalCode : '')))
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', text => {
+      if (closed) return
       const lines = (partial + text).split('\n')
       partial = lines.pop().slice(-512)
       for (const line of lines) {
@@ -160,7 +162,7 @@ export async function startManaged(home, t, password, signal, deps = {}) {
         } else if (line.trim()) {
           const issue = failure(line)
           if (issue) problem = issue
-          if (ready && line.trim().startsWith('tunnel:')) finish(problem || genericFailure)
+          if (ready && line.trim().startsWith('tunnel:')) return finish(problem || genericFailure)
         }
       }
     })

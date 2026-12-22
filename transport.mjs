@@ -5,7 +5,7 @@ import { isIP } from 'node:net'
 import { Readable } from 'node:stream'
 import { encode, identifier, MAX_FILE, receive } from './wire.mjs'
 import { hostAlias, unknownKeyType } from './hostkey.mjs'
-import { errorWithDiagnostic } from './diagnostic.mjs'
+import { decodeStderr, errorWithDiagnostic } from './diagnostic.mjs'
 
 export function rustdeskPeer(t, forUri = false) {
   const id = t.rustdeskId
@@ -59,7 +59,7 @@ export function sshBaseArgs(t) {
 export function sshArgs(t) {
   return [
     ...sshBaseArgs(t), '-i', t.identityFile, '-o', 'BatchMode=yes', '-o', 'PreferredAuthentications=publickey',
-    '127.0.0.1', 'C:/DshVM/node.exe C:/DshVM/runner.mjs'
+    '127.0.0.1', 'C:\\DshVM\\node.exe C:\\DshVM\\runner.mjs'
   ]
 }
 
@@ -69,27 +69,52 @@ export function loginMethods(detail) {
   return match?.[1].toLowerCase().split(',')
 }
 
+// ssh uses 255 for its own errors. Other numeric exits come from the
+// remote command, even when OpenSSH also printed a local warning.
+export function sshFailure(t, err, stderr) {
+  const detail = decodeStderr(stderr.subarray(-16384)).trim().slice(-3600)
+  const code = err.code ?? err.signal ?? 'unknown'
+  const remote = Number.isInteger(err.code) && err.code !== 255
+  let message = 'SSH 连接或执行失败，远端结果未知。'
+  if (remote) {
+    if (/系统找不到指定的(路径|文件)|cannot find the (path|file) specified|not recognized|无法将.*识别为/i.test(detail))
+      message = 'Windows 找不到运行器路径，请检查 C:\\DshVM\\node.exe 和脚本是否已安装。'
+    else if (/MODULE_NOT_FOUND|cannot find (module|package)/i.test(detail))
+      message = 'Windows 运行器缺少脚本，请检查 C:\\DshVM 下的 runner.mjs 和 wire.mjs。'
+    else if (/拒绝访问|access is denied|permission denied|EACCES/i.test(detail))
+      message = 'Windows 拒绝执行运行器，请检查当前账户对 C:\\DshVM 的读取和执行权限。'
+    else message = 'Windows 运行器执行失败，远端退出码 ' + code + '。'
+  } else if (err.code === 'ENOENT') message = '缺少 OpenSSH 组件 ssh。'
+  else if (err.code === 255) message = 'SSH 连接失败，请查看本次 SSH 错误日志。'
+  const failure = errorWithDiagnostic(message, '[SSH] exit code=' + code + '\n' + detail)
+  if (err.code === 255) {
+    failure.unknownKey = unknownKeyType(detail, t)
+    failure.loginMethods = loginMethods(detail)
+  }
+  if (remote) failure.remoteCommand = true
+  return failure
+}
+
 export async function request(t, meta, data, signal) {
   const input = encode(meta, data)
   signal.throwIfAborted()
-  const output = await new Promise((resolve, reject) => {
+  const { stdout, stderr } = await new Promise((resolve, reject) => {
     const child = execFile('ssh', sshArgs(t), {
       signal, timeout: ((meta.seconds ?? 90) + 35) * 1000,
       windowsHide: true, encoding: 'buffer', maxBuffer: MAX_FILE + 512 * 1024, env: { ...process.env, LC_ALL: 'C' }
     }, (err, stdout, stderr) => {
-      if (!err) return resolve(stdout)
-      const detail = stderr.toString('utf8').trim().slice(-2400)
-      const failure = errorWithDiagnostic('SSH 连接或执行失败，远端结果未知。' + (detail || err.code || err.message), detail)
-      if (err.code === 255) {
-        failure.unknownKey = unknownKeyType(detail, t)
-        failure.loginMethods = loginMethods(detail)
-      }
-      reject(failure)
+      if (err) return reject(sshFailure(t, err, stderr))
+      resolve({ stdout, stderr })
     })
     child.stdin.on('error', err => { if (err.code !== 'EPIPE') reject(err) })
     child.stdin.end(input)
   })
-  return receive(Readable.from([output]))
+  try { return await receive(Readable.from([stdout])) }
+  catch {
+    throw errorWithDiagnostic('Windows 运行器未返回有效响应，请检查 C:\\DshVM 中的脚本和 SSH 默认 shell。',
+      '[SSH] exit code=0\n' + decodeStderr(stderr.subarray(-16384)).trim().slice(-3600) +
+      '\n[runner] invalid response (' + stdout.length + ' bytes)')
+  }
 }
 
 export async function openTunnel(t, signal) {

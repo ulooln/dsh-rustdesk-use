@@ -58,12 +58,10 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     links.delete(id)
   }
 
-  function withDiagnostic(message, source, detail) {
-    return errorWithDiagnostic(message, detail ?? source?.diagnostic)
-  }
-
-  function joinDiagnostics(...values) {
-    return values.filter(value => typeof value === 'string' && value.trim()).join('\n')
+  function connectionError(link, err, message = err.message) {
+    const tunnel = link.managed?.diagnostic?.()
+    const log = [tunnel && '[rdcli]\n' + tunnel.slice(-2100), err.diagnostic].filter(Boolean)
+    return errorWithDiagnostic(message, log.join('\n'))
   }
 
   async function change(key, value, createOnly, keep) {
@@ -83,14 +81,14 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     for (const [id, link] of pending) if (link.target.name === key && link !== keep) detach(id)
   }
 
-  function status(id) {
+  function status(id, sidebar = false) {
     const l = links.get(id)
     if (!l) return null
     const { name, port, exchangeDir } = l.target
     return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname,
       windows: l.machine.release, arch: l.machine.arch, root: l.machine.root,
       automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError,
-      lastDiagnostic: l.lastDiagnostic, lastJob: l.lastJob }
+      ...(sidebar && l.lastDiagnostic ? { lastDiagnostic: l.lastDiagnostic } : {}), lastJob: l.lastJob }
   }
 
   async function checkTarget(target) {
@@ -122,27 +120,28 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     let reply
     try { reply = await send(target, { op: 'open', project }, undefined, signal) }
     catch (err) {
+      const fail = message => connectionError(link, err, message)
+      if (err.remoteCommand) throw fail()
+      const detail = err.diagnostic || err.message
       if (firstAttempt && err.unknownKey) {
         const candidate = await hostKeys.inspect(target, err.unknownKey, signal)
         return challenge(id, link, signal, 'trust', candidate)
       }
-      if (/HOST IDENTIFICATION HAS CHANGED|REVOKED|Offending .*key/i.test(err.message))
-        throw withDiagnostic('SSH 主机公钥已变化或被撤销，已停止连接。请核对 ' + hostAlias(target) + ' 的指纹，原记录已保留。', err)
-      if (/Host key verification failed|No .* host key is known/i.test(err.message))
-        throw withDiagnostic('SSH 主机公钥验证失败，请核对 known_hosts 中的 ' + hostAlias(target) + '。', err)
+      if (/HOST IDENTIFICATION HAS CHANGED|REVOKED|Offending .*key/i.test(detail))
+        throw fail('SSH 主机公钥已变化或被撤销，已停止连接。请核对 ' + hostAlias(target) + ' 的指纹，原记录已保留。')
+      if (/Host key verification failed|No .* host key is known/i.test(detail))
+        throw fail('SSH 主机公钥验证失败，请核对 known_hosts 中的 ' + hostAlias(target) + '。')
       if (err.loginMethods) {
-        if (configured) throw withDiagnostic('Windows 已收到公钥，但密钥登录验证失败。请核对账户和 authorized_keys 的权限。', err)
+        if (configured) throw fail('Windows 已收到公钥，但密钥登录验证失败。请核对账户和 authorized_keys 的权限。')
         if (!err.loginMethods.includes('password'))
-          throw withDiagnostic('SSH 服务未提供密码登录，无法自动配置密钥。请核对 Windows 普通账户和 OpenSSH 的登录方式。', err)
+          throw fail('SSH 服务未提供密码登录，无法自动配置密钥。请核对 Windows 普通账户和 OpenSSH 的登录方式。')
         if (!err.loginMethods.includes('publickey'))
-          throw withDiagnostic('SSH 服务未提供公钥登录，无法配置后续免密登录。', err)
+          throw fail('SSH 服务未提供公钥登录，无法配置后续免密登录。')
         return challenge(id, link, signal, 'login')
       }
-      if (!managed) throw err
-      if (/Permission denied|Identity file|Load key/i.test(err.message))
-        throw withDiagnostic('SSH 身份验证失败，请检查 Windows 账户、SSH 私钥和授权公钥。', err,
-          joinDiagnostics(err.diagnostic, managed.diagnostic?.()))
-      throw withDiagnostic(managed.error(), err, joinDiagnostics(err.diagnostic, managed.diagnostic?.()))
+      if (/Permission denied|Load key/i.test(detail))
+        throw fail('SSH 身份验证失败，请检查 Windows 账户、SSH 私钥和授权公钥。')
+      throw fail(managed?.error?.() || err.message)
     }
     const meta = reply.meta
     if (meta.state !== 'ready' || meta.os !== 'Windows') throw new Error(meta.message || 'Windows 验证失败')
@@ -259,7 +258,7 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
       exchangeDir: join(homedir(), 'vm-exchange') }, hosts: Object.keys(table).map(k => {
       const t = profile(targetFor(table, k))
       return { ...t, peer: rustdeskPeer(t) }
-    }), active: status(id) }
+    }), active: status(id, true) }
   }
 
   async function tool(op, args, exec, approval) {
@@ -307,8 +306,12 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
       signal.throwIfAborted()
       l.verifiedAt = Date.now()
       l.lastError = undefined
+      l.lastDiagnostic = undefined
     } catch (err) {
-      l.lastError = err.message
+      if (!l.managed?.signal.aborted) {
+        l.lastError = err.message
+        l.lastDiagnostic = err.diagnostic
+      }
       const note = op === 'exec' ? '，任务结果未知，请先用 vm_status 查询 ' + meta.job + '，勿自动重试' : ''
       throw new Error(err.message + note)
     }

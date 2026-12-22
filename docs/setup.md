@@ -16,7 +16,7 @@ RustDesk 提供传输通道，SSH 核验机器和 Windows 用户身份。**设�
 
 1. 安装 RustDesk，在测试机上允许 TCP 隧道，并按你的远控策略保留必要授权。若使用自建服务，核对双方的 ID 服务器和对应公钥。
 2. 按 [Microsoft OpenSSH 安装指南](https://learn.microsoft.com/zh-cn/windows-server/administration/openssh/openssh_install_firstuse) 启动 SSH 服务。隧道转发至本机的 `127.0.0.1:22`，不需要把 22 暴露到公网。在专用 VM 上可以评估仅监听回环地址，调整前确认不会影响现有管理连接。
-3. 建立有密码的普通本地测试账户。自动配置需要该账户允许 SSH 密码登录和公钥登录。管理员组默认使用共享授权文件，插件不会向其中写入密钥。若策略只允许密钥登录，请沿用已授权的私钥，或由管理员按 [Windows 公钥管理说明](https://learn.microsoft.com/zh-cn/windows-server/administration/openssh/openssh_keymanagement) 部署用户公钥。
+3. 建立有密码的普通本地测试账户。自动配置需要该账户允许 SSH 密码登录和公钥登录。管理员组默认使用共享授权文件，写入前需要[单独确认](#管理员账户确认)。若策略只允许密钥登录，请沿用已授权的私钥，或由管理员按 [Windows 公钥管理说明](https://learn.microsoft.com/zh-cn/windows-server/administration/openssh/openssh_keymanagement) 部署用户公钥。
 4. 解压 `dsh-rustdesk-use-windows-0.2.0-beta.1.zip`。准备与 Windows 架构匹配的 [Node.js](https://nodejs.org/en/download) 22 或 24，把以下三个文件放在固定路径。由管理员维护该目录，测试账户仅需读取和执行权限。无需添加开机启动项。
 
 ```text
@@ -75,7 +75,16 @@ mkdir -p "$HOME/vm-exchange"
 
 点击红色错误消息或「查看原因」，可以看到摘要、可能原因和排查步骤。展开「查看具体错误日志（已脱敏）」可以查看 dsh Host 收到的 rdcli、SSH 和隧道退出日志。日志最多保留最近 6000 个字符，不包含连接密码。按 Esc 或点击「知道了」返回连接设置。若主机指纹已确认但账户登录失败，请核对账户和登录方式，无需删除主机指纹记录。若没有原始日志，说明错误可能发生在隧道进程启动前。
 
-![点击 SSH 登录错误后的自查弹窗](images/diagnosis.png)
+若日志里同时有本地监听记录和 Windows 路径错误，请先在 **RustDesk 被控的 Windows 电脑** 上检查运行器。Linux 端更新插件不会在 Windows 自动安装文件。用实际测试账户打开 PowerShell，执行下列命令。
+
+```powershell
+Get-Item -LiteralPath C:\DshVM\node.exe,C:\DshVM\runner.mjs,C:\DshVM\wire.mjs
+& C:\DshVM\node.exe --version
+```
+
+应看到三个文件和 Node.js 版本号。缺失时按[准备 Windows](#1-准备-windows)补齐，再点「连接」。连接失败时插件会释放自动隧道的本地端口，事后端口未监听不能用来判断失败原因。
+
+![Windows 找不到运行器路径时的自查弹窗和示例日志](images/diagnosis.png)
 
 插件明确启用严格的 [HostKeyAlias](https://man.openbsd.org/ssh_config#HostKeyAlias) 核对，SSH 参数使用 `-F none`，不读取个人 SSH 配置文件中的别名规则。留空主机别名会生成 `win-<小写设备ID>`。例如设备 ID 为 `123456789`，对应的 SSH 主机别名是 `dsh-vm-win-123456789`。为了减少混淆，首次建议显式填 `win11`。
 
@@ -87,7 +96,7 @@ mkdir -p "$HOME/vm-exchange"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.8.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.9.tgz"
 ```
 
 ### 检查侧栏入口
@@ -97,7 +106,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.8`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.9`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 

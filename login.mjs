@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { loginUser, sshBaseArgs } from './transport.mjs'
 import { identifier, sha256 } from './wire.mjs'
-import { errorWithDiagnostic } from './diagnostic.mjs'
+import { decodeStderr, errorWithDiagnostic } from './diagnostic.mjs'
 
 const run = promisify(execFile)
 const publicKey = /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$/
@@ -146,16 +146,18 @@ export async function setupLogin(home, target, password, signal, { allowAdmin = 
   if (process.platform !== 'linux') throw new Error('自动配置登录密钥需要 Linux 端的 dsh Host。')
   const { identityFile, key } = await loginKey(home, target, signal)
   const script = installScript(key, target.name, { admin: allowAdmin })
-  const result = withAskpass(home, password, signal, env => new Promise((resolve, reject) => {
+  return withAskpass(home, password, signal, env => new Promise((resolve, reject) => {
     const child = execFile('ssh', passwordArgs(target), {
-      env: { ...process.env, ...env }, signal, timeout: 60000, maxBuffer: 65536, windowsHide: true
-    }, (err, stdout, stderr) => {
-      if (!err && stdout.trim() === 'DSH_KEY_READY') return resolve(identityFile)
-      if (stdout.trim() === 'DSH_ADMIN_ACCOUNT') {
+      env: { ...process.env, ...env }, signal, timeout: 60000, maxBuffer: 65536, windowsHide: true, encoding: 'buffer'
+    }, (err, stdout, bytes) => {
+      const marker = stdout.toString('utf8').trim()
+      if (!err && marker === 'DSH_KEY_READY') return resolve(identityFile)
+      if (marker === 'DSH_ADMIN_ACCOUNT') {
         const error = new Error('该账户属于管理员组。请确认后使用管理员共享授权。')
         error.adminAccount = true
         return reject(error)
       }
+      const stderr = decodeStderr(bytes)
       if (/Host key verification failed|IDENTIFICATION HAS CHANGED|REVOKED/i.test(stderr))
         return reject(errorWithDiagnostic('SSH 主机指纹校验失败，已停止登录。请先核对目标主机。', stderr, [password]))
       if (/Permission denied/i.test(stderr))
@@ -165,6 +167,5 @@ export async function setupLogin(home, target, password, signal, { allowAdmin = 
     child.stdin.on('error', () => {})
     child.stdin.end(script)
   }))
-  password = undefined
-  return result
+  .finally(() => { password = undefined })
 }

@@ -7,6 +7,7 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
 import { binary, serverArgs, startManaged } from '../managed.mjs'
 import { createWorkspace } from '../workspace.mjs'
+import { sshFailure } from '../transport.mjs'
 
 const base = resolve(process.env.VM_TEST_DIR || tmpdir())
 const target = { name: 'win11', rustdeskId: '123456789', serverMode: 'public', port: 22011, user: 'dshtest',
@@ -122,24 +123,63 @@ test('occupied port, password rejection and cancellation discard raw helper diag
   }
 })
 
-test('OpenSSH post-quantum warnings do not masquerade as a tunnel failure', async () => {
+test('a live listener has no failure and a later exit still reports its own status', async () => {
   const child = fakeProcess()
   const managedPromise = startManaged(base, target, secret, signal, {
     binary: async () => 'fixture',
     spawn: () => {
       setImmediate(() => {
-        child.stderr.write('** WARNING: connection is not using a post-quantum key exchange algorithm.\n')
-        child.stderr.write('** This session may be vulnerable to "store now, decrypt later" attacks.\n')
+        child.stderr.write('starting listener\n')
         child.ready()
       })
       return child
     }
   })
   const managed = await managedPromise
+  assert.equal(managed.error(), undefined)
   child.emit('close', 0)
   assert.ok(managed.signal.aborted)
   assert.equal(managed.error(), '自动隧道已退出，请重新连接。')
-  assert.match(managed.diagnostic(), /post-quantum/)
+  assert.match(managed.diagnostic(), /rdcli exit code=0/)
+})
+
+test('a remote exit with an OpenSSH warning and CP936 path error survives automatic tunnel cleanup', async t => {
+  const dir = await mkdtemp(join(base, 'managed-'))
+  const child = fakeProcess()
+  const warning = '** WARNING: connection is not using a post-quantum key exchange algorithm.\n** UTF-8 提示\n'
+  const stderr = Buffer.concat([Buffer.from(warning), Buffer.from('cfb5cdb3d5d2b2bbb5bdd6b8b6a8b5c4c2b7beb6a1a30d0a', 'hex')])
+  const vm = createWorkspace(dir, {
+    manage: (...params) => startManaged(...params, {
+      binary: async () => 'fixture', spawn: () => { setImmediate(child.ready); return child }
+    }),
+    send: async host => { throw sshFailure(host, { code: 1 }, stderr) }
+  })
+  t.after(() => vm.dispose())
+  const ui = (action, args) => vm.ui({ action, sessionId: 'windows', ...args }, signal)
+  await ui('save', { host: target })
+  await assert.rejects(ui('auto', { name: target.name, password: secret, project: 'demo' }), err => {
+    assert.match(err.message, /Windows 找不到运行器路径.*C:\\DshVM\\node\.exe/)
+    assert.match(err.diagnostic, /\[rdcli\]\nlistening on 127\.0\.0\.1:22011/)
+    assert.match(err.diagnostic, /\[SSH\] exit code=1\n\*\* WARNING/)
+    assert.match(err.diagnostic, /UTF-8 提示\n系统找不到指定的路径。/)
+    assert.doesNotMatch(err.diagnostic, /�/)
+    assert.ok(!err.diagnostic.includes(secret))
+    return true
+  })
+  assert.equal(child.signalCode, 'SIGKILL')
+  assert.equal((await ui('list')).active, null)
+})
+
+test('remote script errors, SSH denial and missing local ssh are distinct', () => {
+  const error = (code, text) => sshFailure(target, { code }, Buffer.from(text))
+  assert.match(error(1, 'Error [ERR_MODULE_NOT_FOUND]: Cannot find module wire.mjs').message, /缺少脚本/)
+  assert.match(error(1, 'Permission denied').message, /拒绝执行运行器/)
+  assert.match(error(2, 'remote failure').message, /远端退出码 2/)
+  assert.match(error('ENOENT', '').message, /缺少 OpenSSH/)
+  const denied = 'Permission denied (publickey,password).'
+  assert.equal(error(1, denied).loginMethods, undefined)
+  assert.deepEqual(error(255, '** WARNING: post-quantum\n' + denied).loginMethods, ['publickey', 'password'])
+  assert.equal(error(255, 'No ED25519 host key is known for dsh-vm-win11 and you have requested strict checking.\nHost key verification failed.').unknownKey, 'ED25519')
 })
 
 test('failed SSH verification never binds the session and stops the listener', async () => {
