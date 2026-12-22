@@ -167,12 +167,14 @@ window.__ModuleLoader__.load({
         '确认 dsh Host 的系统、架构和执行权限。', '若下载或校验失败，请按部署指南核对固定版本和文件摘要。'],
       [/确认已|配置已变化|正在连接|没有绑定|打开一个 dsh|当前对话/, '连接状态已变化', '确认可能已过期，或当前对话与发起连接时不同。',
         '回到原对话，刷新状态并检查是否已连接。', '若已断开，重新发起连接并在两分钟内完成确认。'],
-      [/Windows 找不到运行器路径|Windows 运行器缺少脚本/, '检查 Windows 运行器', 'SSH 已收到远端命令的退出码。目标机可能缺少运行器文件，或文件放在了解压后的子目录中。',
-        '在被控 Windows 上打开 C:\\DshVM，检查 node.exe、runner.mjs 和 wire.mjs 是否直接放在该目录。',
-        'Windows 脚本包包含两个 .mjs 文件。将 Node.js 22 或 24 的 node.exe 也放入同一目录。',
-        '用测试账户在 PowerShell 中运行 C:\\DshVM\\node.exe --version，确认能读到版本号后重新连接。'],
+      [/Windows Node\.js/, '无法准备 Windows 运行时', 'Linux 端需要取得与目标 Windows 架构匹配的 Node.js，并验证文件摘要。',
+        '检查 Linux 主控端到 nodejs.org 的网络和插件缓存目录。', '也可按部署文档将经过校验的 node.exe 预置到 Linux 主控端。'],
+      [/Windows 找不到运行器路径|Windows 运行器缺少脚本|运行器目录|自动部署|运行器文件|运行器检测/, '检查 Windows 运行器', '连接时会通过 SSH 检测文件并补齐缺失项。已有文件冲突、目录权限或传输中断都可能阻止部署。',
+        '在「编辑 → 高级设置」中检查 Windows 运行器目录。留空自动选择，也可指定有写入权限的本地专用目录。',
+        '确认 Windows 为 x64 或 ARM64，测试账户可使用 PowerShell。若存在文件冲突，请改用新的空目录。',
+        '重新连接会检查 node.exe、runner.mjs 和 wire.mjs。旧目录不会被删除。'],
       [/DshVM|runner\.mjs|Windows 运行器|Windows 验证|远端结果未知|MODULE_NOT_FOUND/i, '未能确认 Windows 执行结果', '运行器可能未正确部署，或会话在执行中断开。',
-        '核对 C:\\DshVM 下的 node.exe、runner.mjs 和 wire.mjs 及读取执行权限。', '若已提交任务，先用 vm_status 查询任务结果，避免重复执行。'],
+        '核对连接详情所示目录下的 node.exe、runner.mjs 和 wire.mjs 及读取执行权限。', '若已提交任务，先用 vm_status 查询任务结果，避免重复执行。'],
       [/SSH 连接失败/, 'SSH 连接未完成', 'SSH 客户端未能完成本次连接。仅有本地端口监听记录，无法确认远端 SSH 可用。',
         '查看下方 SSH 日志，核对本地端口映射和连接中断原因。', '在 Windows 上运行 Get-Service sshd 并检查 OpenSSH 事件日志。自动连接失败时，插件会释放端口。'],
       [/隧道|远端未在线|连接被拒绝|监听超时|connection refused|timed out|connection reset/i, '未能建立或保持隧道', '设备离线、TCP 隧道权限不足或 Windows SSH 服务未启动，都可能导致此错误。',
@@ -314,13 +316,15 @@ window.__ModuleLoader__.load({
         field('服务器公钥（Key）', 'publicKey', 'id_ed25519.pub 文件内容'),
         hint('仅用于这台主机。不要填写私钥、密码或 API 令牌。'))
         : hint(mode === 'public' ? '本次通过 RustDesk 公共服务器查找设备。' : '使用 Linux 端 RustDesk 当前的网络配置。'),
-      h('details', { open: existing || undefined }, h('summary', null, '高级设置 · SSH 与文件交换'),
+      h('details', { open: existing || undefined }, h('summary', null, '高级设置 · SSH、运行器与文件交换'),
         box('sub', box('pair', field('本地 TCP 端口', 'port', '22011', { type: 'number', min: 1024, max: 65535 }),
         field('Windows 用户', 'user', 'dshtest')),
+      field('Windows 运行器目录', 'runnerDir', '自动选择，或填写 D:\\Tools\\DshVM', { required: false, maxLength: 180 }),
+      hint('留空时复用已有安装，首次部署到 %USERPROFILE%\\DshVM\\runtime。更换目录会保留原文件和测试工作区。'),
       field('Linux SSH 私钥路径', 'identityFile', '/home/dev/.ssh/dsh_win11'),
       field('Linux 文件交换目录', 'exchangeDir', '/home/dev/project/vm-exchange'),
       hint('请预先建立交换目录。首次连接可使用 Windows 账户密码自动配置登录密钥。已有密钥可在上方填写路径。'))),
-      hint(canConnect ? '连接会保存主机配置并进入 default 工作区。首次使用请核对高级设置。' : '打开未绑定主机的对话后可以直接连接。'),
+      hint(canConnect ? '连接会保存主机配置，通过 SSH 自动补齐运行器文件并进入 default 工作区。' : '打开未绑定主机的对话后可以直接连接。'),
       box('bar', button('取消', cancel, { className: 'plain', disabled: busy }),
         button('保存主机', undefined, { type: 'submit', value: 'save', className: canConnect ? 'push' : 'primary push', disabled: busy }),
         canConnect && button(busy === 'auto' ? '正在连接…' : '连接', undefined, { type: 'submit', value: 'auto', className: 'primary', disabled: !!busy })))
@@ -457,7 +461,8 @@ window.__ModuleLoader__.load({
         const facts = [
           ['RustDesk ID', t.rustdeskId],
           ['服务器', t.serverMode === 'custom' ? t.server : modes[t.serverMode]],
-          ['Windows 用户', t.user], ['文件交换目录', t.exchangeDir]
+          ['Windows 用户', t.user], ['文件交换目录', t.exchangeDir],
+          ['Windows 运行器', here && active.runner ? active.runner.path + (active.runner.installed ? ' · 已部署' : ' · 已复用') : t.runnerDir || '自动选择']
         ]
         if (here) facts.push(['Windows', active.hostname + ' · ' + active.windows + ' · ' + active.arch],
           ['工作区', active.root], ['上次验证', new Date(active.verifiedAt).toLocaleString()])
@@ -468,6 +473,7 @@ window.__ModuleLoader__.load({
             h('dt', { key: k }, k), h('dd', { key: k + 'Value' }, v)
           ])),
           !active && sessionId && h(Password, { inputRef: passwordRef, busy, key: t.name }),
+          !active && sessionId && hint('连接时会通过 SSH 自动补齐运行器。首次部署可能需要几分钟。'),
           here && box('route', hint(active.automatic ? '自动隧道 · 断开时释放端口' : '手动隧道 · 由 RustDesk 客户端管理'),
             h('code', null, '127.0.0.1:' + t.port + '  →  127.0.0.1:22')),
           !here && h('label', { className: 'field' }, 'Windows 工作区名',
@@ -512,6 +518,7 @@ window.__ModuleLoader__.load({
               : box('sub', h('strong', null, busy ? '正在读取…' : '添加远程主机'),
                   hint('在当前对话中传输文件、构建和测试程序。请准备好 Windows 测试账户和 RustDesk ID。'),
                   box('line', button('添加第一台主机', create, { className: 'primary', disabled: !!busy }))),
+              ['auto','connect','trust','login','adminLogin'].includes(busy) && h('div', { role: 'status', className: 'message' }, '正在连接并检查 Windows 运行器，首次传输请稍候…'),
               note && !note.error && h('div', { role: 'status', className: 'message' }, note.text),
               failed && h(ErrorNotice, { message: failedMessage, diagnostic: failedDiagnostic })))))
     }

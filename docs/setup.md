@@ -17,21 +17,24 @@ RustDesk 提供传输通道，SSH 核验机器和 Windows 用户身份。**设�
 1. 安装 RustDesk，在测试机上允许 TCP 隧道，并按你的远控策略保留必要授权。若使用自建服务，核对双方的 ID 服务器和对应公钥。
 2. 按 [Microsoft OpenSSH 安装指南](https://learn.microsoft.com/zh-cn/windows-server/administration/openssh/openssh_install_firstuse) 启动 SSH 服务。隧道转发至本机的 `127.0.0.1:22`，不需要把 22 暴露到公网。在专用 VM 上可以评估仅监听回环地址，调整前确认不会影响现有管理连接。
 3. 建立有密码的普通本地测试账户。自动配置需要该账户允许 SSH 密码登录和公钥登录。管理员组默认使用共享授权文件，写入前需要[单独确认](#管理员账户确认)。若策略只允许密钥登录，请沿用已授权的私钥，或由管理员按 [Windows 公钥管理说明](https://learn.microsoft.com/zh-cn/windows-server/administration/openssh/openssh_keymanagement) 部署用户公钥。
-4. 解压 `dsh-rustdesk-use-windows-0.2.0-beta.1.zip`。准备与 Windows 架构匹配的 [Node.js](https://nodejs.org/en/download) 22 或 24，把以下三个文件放在固定路径。由管理员维护该目录，测试账户仅需读取和执行权限。无需添加开机启动项。
-
-```text
-C:\DshVM\
-├── node.exe
-├── runner.mjs
-└── wire.mjs
-```
-
+4. 确认登录账户能运行 Windows PowerShell 5.1，并能写入选定的运行器目录。Windows x64 和 ARM64 无需预装 Node.js 或脚本。
 5. 首次连接时，在可信的 Windows 控制台查看 SSH 主机指纹。以下命令适用于 ED25519。若弹窗显示 RSA 或 ECDSA，展开「如何在 Windows 上核对？」查看对应命令。
 
 ```powershell
 ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -E sha256
-& C:\DshVM\node.exe --version
 ```
+
+### 运行器目录和自动部署
+
+在 **RustDesk 连接 → 编辑 → 高级设置 → Windows 运行器目录** 设置每台主机的安装位置。新建主机时也可以展开高级设置。
+
+- **留空**时优先使用已有的 `%USERPROFILE%\DshVM\runtime`。如果该目录不存在，且旧版 `C:\DshVM` 有完整的三个文件，插件会核验后复用。新安装使用前者，普通账户通常可写。
+- **指定目录**时填写本地绝对路径，例如 `D:\测试 工具\DshVM`。请选择仅受信账户可写的专用目录，避免链接、共享网络路径和盘符根目录。不展开环境变量。修改位置后重新连接，旧文件会保留，工作区仍在 `%USERPROFILE%\DshVM\work`。
+- 自动连接与「连接已有隧道」均会在 SSH 身份验证后检查 `node.exe`、`runner.mjs` 和 `wire.mjs`。只有缺少 `node.exe` 才会由 Linux 主控端准备对应架构的 Node.js。插件压缩并通过 SSH 传输缺失项，先在同一目录验证临时文件的 SHA-256，再移动到最终位置。连接成功后，主机详情会显示运行器目录和部署状态。
+- 若内容冲突，插件保留原文件并停止。换一个空目录或核对原文件后再连接。中断后重连将复查已完成的文件。插件不注册开机服务，不修改系统 PATH。手动预装可使用与插件相同的脚本和对应架构的官方 Node.js 22 或 24，非固定摘要的运行时需通过 Windows 的 OpenJS 签名检查。
+- **离线缓存**可在 Linux 端将[对应版本和架构](../THIRD_PARTY.md)的官方二进制文件放在插件数据目录 `bin/node-v24.22.1-win-x64.exe` 或 `bin/node-v24.22.1-win-arm64.exe`。默认目录为 `~/.dsh/rustdesk-use`。缓存仍会校验，Windows 无需下载运行时。
+
+![设置带空格的 Windows 运行器目录](images/runner-dir.png)
 
 ## 2. 准备 Linux
 
@@ -75,14 +78,15 @@ mkdir -p "$HOME/vm-exchange"
 
 点击红色错误消息或「查看原因」，可以看到摘要、可能原因和排查步骤。展开「查看具体错误日志（已脱敏）」可以查看 dsh Host 收到的 rdcli、SSH 和隧道退出日志。日志最多保留最近 6000 个字符，不包含连接密码。按 Esc 或点击「知道了」返回连接设置。若主机指纹已确认但账户登录失败，请核对账户和登录方式，无需删除主机指纹记录。若没有原始日志，说明错误可能发生在隧道进程启动前。
 
-若日志里同时有本地监听记录和 Windows 路径错误，请先在 **RustDesk 被控的 Windows 电脑** 上检查运行器。Linux 端更新插件不会在 Windows 自动安装文件。用实际测试账户打开 PowerShell，执行下列命令。
+若出现运行器错误，请先检查高级设置中指定的目录和当前账户权限。也可在 **RustDesk 被控的 Windows 电脑** 上用实际测试账户打开 PowerShell 核对。以下示例使用默认用户目录，旧版或自定义安装请替换第一行。
 
 ```powershell
-Get-Item -LiteralPath C:\DshVM\node.exe,C:\DshVM\runner.mjs,C:\DshVM\wire.mjs
-& C:\DshVM\node.exe --version
+$dir = Join-Path $env:USERPROFILE 'DshVM\runtime'
+Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
+& "$dir\node.exe" --version
 ```
 
-应看到三个文件和 Node.js 版本号。缺失时按[准备 Windows](#1-准备-windows)补齐，再点「连接」。连接失败时插件会释放自动隧道的本地端口，事后端口未监听不能用来判断失败原因。
+部署后应看到三个文件和 Node.js 版本号。缺失时重新点「连接」即可补传。连接失败时插件会释放自动隧道的本地端口，事后端口未监听不能用来判断失败原因。
 
 ![Windows 找不到运行器路径时的自查弹窗和示例日志](images/diagnosis.png)
 
@@ -96,7 +100,7 @@ Get-Item -LiteralPath C:\DshVM\node.exe,C:\DshVM\runner.mjs,C:\DshVM\wire.mjs
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.9.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.10.tgz"
 ```
 
 ### 检查侧栏入口
@@ -106,13 +110,13 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.9`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.10`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
 若版本正确但没有入口，可在浏览器开发者工具的网络面板筛选 `rustdesk-use` 并刷新，检查客户端脚本是否成功加载。提供反馈时只需版本号、请求状态和脱敏的报错，切勿发送完整地址、认证信息或密码。
 
-若此前使用内部 `0.2.0` 包，请先停用旧插件，或使用独立的测试 profile。两个包都会注册相同的 `vm_*` 工具。新包使用独立的 `rustdesk-use` 配置目录，不会自动导入旧主机清单。可在侧栏重新添加主机，Windows 部署路径和 SSH 主机别名保持不变。
+若此前使用内部 `0.2.0` 包，请先停用旧插件，或使用独立的测试 profile。两个包都会注册相同的 `vm_*` 工具。新包使用独立的 `rustdesk-use` 配置目录，不会自动导入旧主机清单。可在侧栏重新添加主机，核对 Windows 运行器目录和 SSH 主机别名。
 
 ## 4. 选择服务器与连接方式
 

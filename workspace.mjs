@@ -3,7 +3,8 @@ import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { identifier, loadFile, partsOf, saveFile, sha256 } from './wire.mjs'
-import { targetFor, request, openTunnel, rustdeskPeer, loginUser } from './transport.mjs'
+import { targetFor, openTunnel, rustdeskPeer, loginUser } from './transport.mjs'
+import { createTransport, runnerDirectory } from './deploy.mjs'
 import { setupLogin } from './login.mjs'
 import { startManaged } from './managed.mjs'
 import { createHostKeys, hostAlias } from './hostkey.mjs'
@@ -13,10 +14,11 @@ function profile(t) {
   const { name, rustdeskId, port, user, identityFile, exchangeDir } = t
   const serverMode = t.serverMode ?? 'default'
   const extra = serverMode === 'custom' ? { server: t.server, publicKey: t.publicKey } : {}
-  return targetFor({ [name]: { rustdeskId, port, user, identityFile, exchangeDir, serverMode, ...extra } }, name)
+  const runnerDir = runnerDirectory(t.runnerDir)
+  return targetFor({ [name]: { rustdeskId, port, user, identityFile, exchangeDir, runnerDir, serverMode, ...extra } }, name)
 }
 
-export function createWorkspace(home, { send = request, tunnel = openTunnel, manage = startManaged,
+export function createWorkspace(home, { send = createTransport(home), tunnel = openTunnel, manage = startManaged,
   hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin } = {}) {
   const file = join(home, 'targets.json')
   const links = new Map()
@@ -85,7 +87,7 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     const l = links.get(id)
     if (!l) return null
     const { name, port, exchangeDir } = l.target
-    return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname,
+    return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname, runner: l.runner,
       windows: l.machine.release, arch: l.machine.arch, root: l.machine.root,
       automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError,
       ...(sidebar && l.lastDiagnostic ? { lastDiagnostic: l.lastDiagnostic } : {}), lastJob: l.lastJob }
@@ -154,7 +156,7 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
       })
     } else await checkTarget(target)
     signal.throwIfAborted()
-    Object.assign(link, { machine: meta, verifiedAt: Date.now() })
+    Object.assign(link, { machine: meta, runner: reply.runner, verifiedAt: Date.now() })
     managed?.signal.addEventListener('abort', () => {
       link.lastError = managed.error()
       link.lastDiagnostic = managed.diagnostic?.()
@@ -175,7 +177,7 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     const abort = new AbortController()
     const link = { target, project, abort, automatic }
     pending.set(id, link)
-    const combined = AbortSignal.any([signal, abort.signal, AbortSignal.timeout(130000)])
+    const combined = AbortSignal.any([signal, abort.signal, AbortSignal.timeout(600000)])
     try {
       if (automatic) {
         const start = manage(home, target, body.password, combined)
@@ -205,7 +207,7 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     try {
       if (Date.now() >= waiting.deadline) throw new Error('本次确认已超时，请重新连接。')
       const combined = AbortSignal.any([signal, shutdown.signal, link.abort.signal,
-        link.managed?.signal ?? signal, AbortSignal.timeout(130000)])
+        link.managed?.signal ?? signal, AbortSignal.timeout(600000)])
       if (waiting.type === 'login' || waiting.type === 'admin') {
         await checkTarget(link.target)
         combined.throwIfAborted()
@@ -302,7 +304,7 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     let reply
     try {
       signal.throwIfAborted()
-      reply = await send(t, meta, data, signal)
+      reply = await send(t, meta, data, signal, l.runner)
       signal.throwIfAborted()
       l.verifiedAt = Date.now()
       l.lastError = undefined

@@ -1,0 +1,249 @@
+import { randomUUID } from 'node:crypto'
+import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { gzip } from 'node:zlib'
+import { errorWithDiagnostic } from './diagnostic.mjs'
+import { request, runSSH } from './transport.mjs'
+import { partsOf, sha256 } from './wire.mjs'
+
+const version = '24.22.1'
+const digests = {
+  x64: 'd702daa815eabbff763c7d3808e235cf031cf2ca70211b56847bc72f51e240e5',
+  arm64: '8bea91dc437fe01e7d92ef0efc6c9eaf654369aaba9b2d3e9841552ea7b95a00'
+}
+const files = ['node.exe', 'runner.mjs', 'wire.mjs']
+const legacy = 'C:\\DshVM'
+const userPath = '%USERPROFILE%\\DshVM\\runtime'
+const maxNode = 128 * 1024 * 1024
+const compress = promisify(gzip)
+
+export function runnerDirectory(value) {
+  if (value == null || value === '') return ''
+  if (typeof value === 'string' && value.length <= 180 && /^[a-z]:[\\/]/i.test(value)) {
+    const rest = value.slice(3).replaceAll('\\', '/').replace(/\/$/, '')
+    try {
+      const parts = partsOf(rest)
+      if (parts.every(p => p === p.trim() && !/[%$&;!'^]/.test(p)))
+        return value[0].toUpperCase() + ':\\' + parts.join('\\')
+    } catch { /* show a Windows-specific validation error below */ }
+  }
+  throw new Error('Windows 运行器目录应为本地绝对路径，例如 D:\\Tools\\DshVM。留空使用自动选择。')
+}
+
+// Only pinned official Windows builds can be downloaded. Never execute
+// Windows binaries on the host. Recheck the cache before each upload.
+export async function runtime(home, arch, signal, download = fetch) {
+  if (!Object.hasOwn(digests, arch)) throw new Error('自动部署暂不支持该 Windows 架构。')
+  const dir = join(home, 'bin')
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const cache = join(dir, 'node-v' + version + '-win-' + arch + '.exe')
+  try {
+    const info = await lstat(cache)
+    if (!info.isFile() || info.nlink !== 1 || info.size > maxNode)
+      throw new Error('Windows Node.js 缓存文件异常。')
+    const data = await readFile(cache, { signal })
+    if (sha256(data) !== digests[arch]) throw new Error('Windows Node.js 缓存校验失败，请检查 ' + cache)
+    return data
+  } catch (err) { if (err.code !== 'ENOENT') throw err }
+
+  const url = 'https://nodejs.org/dist/v' + version + '/win-' + arch + '/node.exe'
+  let data
+  try {
+    const response = await download(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]) })
+    if (!response.ok) throw new Error('HTTP ' + response.status)
+    const chunks = []
+    let size = 0
+    for await (const chunk of response.body) {
+      size += chunk.length
+      if (size > maxNode) throw new Error('File too large')
+      chunks.push(chunk)
+    }
+    data = Buffer.concat(chunks, size)
+  } catch (err) {
+    signal.throwIfAborted()
+    throw errorWithDiagnostic('下载 Windows Node.js 失败，请检查 Linux 主控端到 nodejs.org 的网络或按文档预置缓存。',
+      '[Node.js] ' + url + '\n' + (err.cause?.code || err.message))
+  }
+  if (sha256(data) !== digests[arch]) throw new Error('Windows Node.js 下载校验失败，已停止部署。')
+  const tmp = cache + '.' + randomUUID() + '.tmp'
+  try {
+    await writeFile(tmp, data, { flag: 'wx', mode: 0o600, signal })
+    await rename(tmp, cache)
+  } finally { await unlink(tmp).catch(() => {}) }
+  return data
+}
+
+const ps = 'powershell.exe -NoLogo -NoProfile -NonInteractive '
+// Both cmd and PowerShell must pass the command unchanged with binary stdin.
+function command(script) {
+  const line = ps + '-EncodedCommand ' + Buffer.from(script, 'utf16le').toString('base64')
+  if (line.length > 7900) throw new Error('Windows 运行器目录太长。')
+  return line
+}
+
+function directoryExpr(path) {
+  if (path === userPath) return "(Join-Path $env:USERPROFILE 'DshVM\\runtime')"
+  const literal = Buffer.from(runnerDirectory(path)).toString('base64')
+  return "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + literal + "'))"
+}
+
+const guard = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+function FileHash([string]$file) {
+  $hash = [Security.Cryptography.SHA256]::Create()
+  $stream = [IO.File]::OpenRead($file)
+  try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','') }
+  finally { $stream.Dispose(); $hash.Dispose() }
+}
+function CheckPath([string]$path) {
+  while ($path) {
+    if (Test-Path -LiteralPath $path) {
+      $item = Get-Item -LiteralPath $path -Force
+      if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'DSH_LINK' }
+    }
+    $path = [IO.Path]::GetDirectoryName($path)
+  }
+}
+`
+
+// Read-only. Return only fixed enums and three bits, never commands or URLs.
+function probeScript(custom, scripts) {
+  const hashes = scripts.map(data => "'" + sha256(data) + "'").join(',')
+  return `& {
+${guard}
+try {
+  $arch = $env:PROCESSOR_ARCHITEW6432
+  if (!$arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+  switch ($arch) {
+    'AMD64' { $cpu = 'x64'; $node = '${digests.x64}' }
+    'ARM64' { $cpu = 'arm64'; $node = '${digests.arm64}' }
+    default { throw 'DSH_ARCH' }
+  }
+  $names = @('node.exe','runner.mjs','wire.mjs')
+  $expected = @($node,${hashes})
+  $dir = ${directoryExpr(custom || userPath)}
+  $mode = '${custom ? 'custom' : 'user'}'
+  if ($mode -eq 'user' -and !(Test-Path -LiteralPath $dir)) {
+    $existing = @($names | Where-Object { Test-Path -LiteralPath (Join-Path 'C:\\DshVM' $_) -PathType Leaf })
+    if ($existing.Count -eq 3) { $dir = 'C:\\DshVM'; $mode = 'legacy' }
+  }
+  CheckPath $dir
+  $missing = ''
+  for ($i=0; $i -lt 3; $i++) {
+    $file = Join-Path $dir $names[$i]
+    if (!(Test-Path -LiteralPath $file)) { $missing += '1'; continue }
+    CheckPath $file
+    $item = Get-Item -LiteralPath $file -Force
+    if ($item.PSIsContainer -or $item.Length -gt 128MB) { throw "DSH_CONFLICT $file" }
+    if ((FileHash $file) -ne $expected[$i]) {
+      if ($i -ne 0) { throw "DSH_CONFLICT $file" }
+      $sig = Get-AuthenticodeSignature -LiteralPath $file
+      if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '^CN=OpenJS Foundation,' -or
+          $item.VersionInfo.ProductMajorPart -notin @(22,24)) { throw "DSH_CONFLICT $file" }
+    }
+    $missing += '0'
+  }
+  Write-Output "DSH_PLAN $cpu $mode $missing"
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+}
+
+`.replaceAll('\n', '\r\n')
+}
+
+// Publish a verified file with a same-directory non-replacing move.
+// If a concurrent install wins, accept only the same bytes.
+function installCommand(path, name, digest) {
+  return command(`
+${guard}
+$dir = ${directoryExpr(path)}
+$file = Join-Path $dir '${name}'
+$tmp = Join-Path $dir ('.dsh-' + [guid]::NewGuid() + '.tmp')
+$owned = $false
+try {
+  CheckPath $dir
+  [void][IO.Directory]::CreateDirectory($dir)
+  CheckPath $dir
+  $out = [IO.File]::Open($tmp,'CreateNew','Write','None')
+  $owned = $true
+  try {
+    $stream = [IO.Compression.GZipStream]::new([Console]::OpenStandardInput(),[IO.Compression.CompressionMode]::Decompress)
+    try { $stream.CopyTo($out) } finally { $stream.Dispose() }
+  } finally { $out.Dispose() }
+  if ((FileHash $tmp) -ne '${digest}') { throw 'DSH_HASH' }
+  try { [IO.File]::Move($tmp,$file); $owned = $false }
+  catch {
+    CheckPath $file
+    if (!(Test-Path -LiteralPath $file -PathType Leaf) -or
+        (FileHash $file) -ne '${digest}') { throw }
+  }
+  Write-Output 'DSH_INSTALLED'
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+finally { if ($owned) { [IO.File]::Delete($tmp) } }
+`)
+}
+
+// Inherit raw SSH handles. A PowerShell pipeline would transcode binary files.
+function launch(path) {
+  return command(`
+$ErrorActionPreference = 'Stop'
+$dir = ${directoryExpr(path)}
+$start = [Diagnostics.ProcessStartInfo]::new()
+$start.UseShellExecute = $false
+$start.FileName = Join-Path $dir 'node.exe'
+$start.Arguments = '"' + (Join-Path $dir 'runner.mjs') + '"'
+$start.WorkingDirectory = $dir
+$child = [Diagnostics.Process]::Start($start)
+$child.WaitForExit()
+exit $child.ExitCode
+`)
+}
+
+async function step(run, t, stage, cmd, input, signal) {
+  try {
+    const result = await run(t, cmd, input, signal, stage === 'probe' ? 60000 : 300000)
+    return result.stdout.toString('utf8').trim()
+  } catch (err) {
+    signal.throwIfAborted()
+    if (!err.remoteCommand) throw err // preserve host-key and login challenges
+    const detail = err.diagnostic || ''
+    const message = detail.includes('DSH_ARCH') ? '自动部署仅支持 Windows x64 和 ARM64。'
+      : detail.includes('DSH_LINK') ? '运行器目录含链接或重解析点，已停止自动部署。'
+      : detail.includes('DSH_CONFLICT') ? '运行器目录存在不匹配的文件，已保留原文件。请选择其他空目录。'
+      : detail.includes('DSH_HASH') ? '运行器文件传输校验失败，请检查 SSH 通道后重连。'
+      : stage === 'probe' ? '无法检查 Windows 运行器目录，请检查 PowerShell 和目录读取权限。'
+      : '自动部署 ' + stage + ' 失败，请检查运行器目录写入权限和磁盘空间。'
+    const failure = errorWithDiagnostic(message, '[deploy] ' + stage + '\n' + detail)
+    failure.remoteCommand = true
+    throw failure
+  }
+}
+
+export function createTransport(home, { run = runSSH, getRuntime = runtime } = {}) {
+  return async (target, meta, data, signal, runner) => {
+    if (meta.op === 'open') {
+      const custom = runnerDirectory(target.runnerDir)
+      const scripts = await Promise.all(files.slice(1).map(name => readFile(new URL(name, import.meta.url))))
+      const plan = await step(run, target, 'probe', ps + '-Command -', probeScript(custom, scripts), signal)
+      const match = /^DSH_PLAN (x64|arm64) (legacy|user|custom) ([01]{3})$/.exec(plan)
+      if (!match || (match[2] === 'custom') !== !!custom || (match[2] === 'legacy' && match[3] !== '000'))
+        throw new Error('Windows 运行器检测结果异常，已停止自动部署。')
+      const [, arch, mode, missing] = match
+      const path = custom || (mode === 'legacy' ? legacy : userPath)
+      for (let i = 0; i < files.length; i++) {
+        if (missing[i] !== '1') continue
+        signal.throwIfAborted()
+        const bytes = i === 0 ? await getRuntime(home, arch, signal) : scripts[i - 1]
+        const payload = await compress(bytes, { level: 1 })
+        signal.throwIfAborted()
+        const reply = await step(run, target, files[i], installCommand(path, files[i], sha256(bytes)), payload, signal)
+        if (reply !== 'DSH_INSTALLED') throw new Error('未确认运行器文件写入结果，请重新连接。')
+      }
+      runner = { path, installed: missing !== '000' }
+    }
+    if (!runner) throw new Error('未验证 Windows 运行器，请重新连接。')
+    const result = await request(target, meta, data, signal, launch(runner.path), run)
+    return { ...result, runner }
+  }
+}

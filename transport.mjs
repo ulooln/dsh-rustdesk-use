@@ -56,10 +56,10 @@ export function sshBaseArgs(t) {
   ]
 }
 
-export function sshArgs(t) {
+export function sshArgs(t, command = 'C:\\DshVM\\node.exe C:\\DshVM\\runner.mjs') {
   return [
     ...sshBaseArgs(t), '-i', t.identityFile, '-o', 'BatchMode=yes', '-o', 'PreferredAuthentications=publickey',
-    '127.0.0.1', 'C:\\DshVM\\node.exe C:\\DshVM\\runner.mjs'
+    '127.0.0.1', command
   ]
 }
 
@@ -78,11 +78,11 @@ export function sshFailure(t, err, stderr) {
   let message = 'SSH 连接或执行失败，远端结果未知。'
   if (remote) {
     if (/系统找不到指定的(路径|文件)|cannot find the (path|file) specified|not recognized|无法将.*识别为/i.test(detail))
-      message = 'Windows 找不到运行器路径，请检查 C:\\DshVM\\node.exe 和脚本是否已安装。'
+      message = 'Windows 找不到运行器路径，请检查主机的运行器目录和 node.exe。'
     else if (/MODULE_NOT_FOUND|cannot find (module|package)/i.test(detail))
-      message = 'Windows 运行器缺少脚本，请检查 C:\\DshVM 下的 runner.mjs 和 wire.mjs。'
+      message = 'Windows 运行器缺少脚本，请检查运行器目录下的 runner.mjs 和 wire.mjs。'
     else if (/拒绝访问|access is denied|permission denied|EACCES/i.test(detail))
-      message = 'Windows 拒绝执行运行器，请检查当前账户对 C:\\DshVM 的读取和执行权限。'
+      message = 'Windows 拒绝执行运行器，请检查当前账户对运行器目录的读取和执行权限。'
     else message = 'Windows 运行器执行失败，远端退出码 ' + code + '。'
   } else if (err.code === 'ENOENT') message = '缺少 OpenSSH 组件 ssh。'
   else if (err.code === 255) message = 'SSH 连接失败，请查看本次 SSH 错误日志。'
@@ -95,13 +95,12 @@ export function sshFailure(t, err, stderr) {
   return failure
 }
 
-export async function request(t, meta, data, signal) {
-  const input = encode(meta, data)
+export async function runSSH(t, command, input, signal, timeout, maxBuffer = 65536) {
   signal.throwIfAborted()
-  const { stdout, stderr } = await new Promise((resolve, reject) => {
-    const child = execFile('ssh', sshArgs(t), {
-      signal, timeout: ((meta.seconds ?? 90) + 35) * 1000,
-      windowsHide: true, encoding: 'buffer', maxBuffer: MAX_FILE + 512 * 1024, env: { ...process.env, LC_ALL: 'C' }
+  return new Promise((resolve, reject) => {
+    const child = execFile('ssh', sshArgs(t, command), {
+      signal, timeout, maxBuffer,
+      windowsHide: true, encoding: 'buffer', env: { ...process.env, LC_ALL: 'C' }
     }, (err, stdout, stderr) => {
       if (err) return reject(sshFailure(t, err, stderr))
       resolve({ stdout, stderr })
@@ -109,9 +108,14 @@ export async function request(t, meta, data, signal) {
     child.stdin.on('error', err => { if (err.code !== 'EPIPE') reject(err) })
     child.stdin.end(input)
   })
+}
+
+export async function request(t, meta, data, signal, command, run = runSSH) {
+  const { stdout, stderr } = await run(t, command, encode(meta, data), signal,
+    ((meta.seconds ?? 90) + 35) * 1000, MAX_FILE + 512 * 1024)
   try { return await receive(Readable.from([stdout])) }
   catch {
-    throw errorWithDiagnostic('Windows 运行器未返回有效响应，请检查 C:\\DshVM 中的脚本和 SSH 默认 shell。',
+    throw errorWithDiagnostic('Windows 运行器未返回有效响应，请检查运行器目录中的脚本和 SSH 默认 shell。',
       '[SSH] exit code=0\n' + decodeStderr(stderr.subarray(-16384)).trim().slice(-3600) +
       '\n[runner] invalid response (' + stdout.length + ' bytes)')
   }

@@ -158,7 +158,7 @@ test('a remote exit with an OpenSSH warning and CP936 path error survives automa
   const ui = (action, args) => vm.ui({ action, sessionId: 'windows', ...args }, signal)
   await ui('save', { host: target })
   await assert.rejects(ui('auto', { name: target.name, password: secret, project: 'demo' }), err => {
-    assert.match(err.message, /Windows 找不到运行器路径.*C:\\DshVM\\node\.exe/)
+    assert.match(err.message, /Windows 找不到运行器路径.*node\.exe/)
     assert.match(err.diagnostic, /\[rdcli\]\nlistening on 127\.0\.0\.1:22011/)
     assert.match(err.diagnostic, /\[SSH\] exit code=1\n\*\* WARNING/)
     assert.match(err.diagnostic, /UTF-8 提示\n系统找不到指定的路径。/)
