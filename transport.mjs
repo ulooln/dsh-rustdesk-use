@@ -5,6 +5,7 @@ import { isIP } from 'node:net'
 import { Readable } from 'node:stream'
 import { encode, identifier, MAX_FILE, receive } from './wire.mjs'
 import { hostAlias, unknownKeyType } from './hostkey.mjs'
+import { errorWithDiagnostic } from './diagnostic.mjs'
 
 export function rustdeskPeer(t, forUri = false) {
   const id = t.rustdeskId
@@ -78,7 +79,7 @@ export async function request(t, meta, data, signal) {
     }, (err, stdout, stderr) => {
       if (!err) return resolve(stdout)
       const detail = stderr.toString('utf8').trim().slice(-2400)
-      const failure = new Error('SSH 连接或执行失败，远端结果未知。' + (detail || err.code || err.message))
+      const failure = errorWithDiagnostic('SSH 连接或执行失败，远端结果未知。' + (detail || err.code || err.message), detail)
       if (err.code === 255) {
         failure.unknownKey = unknownKeyType(detail, t)
         failure.loginMethods = loginMethods(detail)

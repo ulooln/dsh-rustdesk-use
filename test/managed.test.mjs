@@ -110,8 +110,14 @@ test('occupied port, password rejection and cancellation discard raw helper diag
       assert.ok(managed.signal.aborted)
       assert.match(managed.error(), /密码错误/)
       assert.ok(!managed.error().includes(secret))
-    } else await assert.rejects(promise, err => !err.message.includes(secret) &&
-      (cause === 'port' ? err.message.includes('端口被占用') : err.message.includes('取消')))
+      assert.match(managed.diagnostic(), /wrong password/)
+      assert.ok(!managed.diagnostic().includes(secret))
+    } else await assert.rejects(promise, err => {
+      assert.ok(!err.message.includes(secret))
+      assert.ok(!err.diagnostic?.includes(secret))
+      if (cause === 'port') assert.match(err.diagnostic, /address already in use/)
+      return cause === 'port' ? err.message.includes('端口被占用') : err.message.includes('取消')
+    })
     assert.equal(child.signalCode, 'SIGKILL')
   }
 })

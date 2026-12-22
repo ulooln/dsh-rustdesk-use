@@ -2,6 +2,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createWorkspace } from './workspace.mjs'
+import { redactDiagnostic } from './diagnostic.mjs'
 
 export const name = 'dsh-rustdesk-use'
 export const inject = ['tools', 'connection', 'approval']
@@ -38,7 +39,10 @@ export function apply(ctx, config) {
       try {
         const value = await vm.ui(await request.json(), request.signal)
         return Response.json({ ok: true, value }, options)
-      } catch (err) { return Response.json({ ok: false, message: err.message }, options) }
+      } catch (err) {
+        const diagnostic = redactDiagnostic(err?.diagnostic)
+        return Response.json({ ok: false, message: err.message, ...(diagnostic ? { diagnostic } : {}) }, options)
+      }
     }
   }), 'rustdesk-use: sidebar')
   for (const [op, description, parameters] of specs) {

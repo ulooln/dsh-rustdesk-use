@@ -6,6 +6,8 @@ import { runInNewContext } from 'node:vm'
 // Exercise the packaged client entry without a browser or a running DSH host.
 const code = await readFile(new URL('../client.js', import.meta.url), 'utf8')
 const { name } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+assert.match(code, /查看具体错误日志/)
+assert.match(code, /diagnostic/)
 
 function register(layout, overlay = true) {
   const entries = new Map()

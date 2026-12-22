@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { loginUser, sshBaseArgs } from './transport.mjs'
 import { identifier, sha256 } from './wire.mjs'
+import { errorWithDiagnostic } from './diagnostic.mjs'
 
 const run = promisify(execFile)
 const publicKey = /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$/
@@ -156,10 +157,10 @@ export async function setupLogin(home, target, password, signal, { allowAdmin = 
         return reject(error)
       }
       if (/Host key verification failed|IDENTIFICATION HAS CHANGED|REVOKED/i.test(stderr))
-        return reject(new Error('SSH 主机指纹校验失败，已停止登录。请先核对目标主机。'))
+        return reject(errorWithDiagnostic('SSH 主机指纹校验失败，已停止登录。请先核对目标主机。', stderr, [password]))
       if (/Permission denied/i.test(stderr))
-        return reject(new Error('Windows 登录失败。请核对本地用户名和账户密码（非 PIN），并确认 SSH 服务允许密码登录。'))
-      reject(new Error('未能确认 Windows 公钥写入结果，请检查普通账户的 .ssh 目录权限和 PowerShell。'))
+        return reject(errorWithDiagnostic('Windows 登录失败。请核对本地用户名和账户密码（非 PIN），并确认 SSH 服务允许密码登录。', stderr, [password]))
+      reject(errorWithDiagnostic('未能确认 Windows 公钥写入结果，请检查普通账户的 .ssh 目录权限和 PowerShell。', stderr, [password]))
     })
     child.stdin.on('error', () => {})
     child.stdin.end(script)

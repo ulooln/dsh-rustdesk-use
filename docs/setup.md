@@ -73,7 +73,7 @@ mkdir -p "$HOME/vm-exchange"
 
 ### 连接失败时自查
 
-点击红色错误消息或「查看原因」，可以看到原始错误、可能原因和排查步骤。按 Esc 或点击「知道了」返回连接设置。若主机指纹已确认但账户登录失败，请核对账户和登录方式，无需删除主机指纹记录。
+点击红色错误消息或「查看原因」，可以看到摘要、可能原因和排查步骤。展开「查看具体错误日志（已脱敏）」可以查看 dsh Host 收到的 rdcli、SSH 和隧道退出日志。日志最多保留最近 6000 个字符，不包含连接密码。按 Esc 或点击「知道了」返回连接设置。若主机指纹已确认但账户登录失败，请核对账户和登录方式，无需删除主机指纹记录。若没有原始日志，说明错误可能发生在隧道进程启动前。
 
 ![点击 SSH 登录错误后的自查弹窗](images/diagnosis.png)
 
@@ -87,7 +87,7 @@ mkdir -p "$HOME/vm-exchange"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.6.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.7.tgz"
 ```
 
 ### 检查侧栏入口
@@ -97,7 +97,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.6`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.7`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 

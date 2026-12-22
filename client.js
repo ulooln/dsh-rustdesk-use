@@ -66,6 +66,9 @@ window.__ModuleLoader__.load({
 .rdvm .diagnosis li{padding-left:3px}
 .rdvm .diagnosis li+li{margin-top:7px}
 .rdvm .diagnosis li::marker{color:var(--vm-accent);font-weight:600}
+.rdvm .diagnosis .log{border:1px solid var(--vm-line);border-radius:8px;padding:9px 11px;background:var(--vm-soft)}
+.rdvm .diagnosis .log summary{padding:0;font-weight:600}
+.rdvm .diagnosis .log pre{margin:9px 0 0;max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;font:12px/1.55 ui-monospace,monospace}
 .rdvm .admin-warning{color:var(--vm-bad);background:color-mix(in srgb,currentColor 5%,transparent);border:1px solid color-mix(in srgb,currentColor 25%,transparent);border-radius:10px;padding:12px 14px;line-height:1.55}
 .rdvm .admin-warning strong{display:block;font-size:15px;margin-bottom:5px}
 .rdvm .admin-warning code{font:12px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}
@@ -100,7 +103,11 @@ window.__ModuleLoader__.load({
       })
       if (!response.ok) throw new Error('dsh 请求失败，HTTP ' + response.status)
       const reply = await response.json()
-      if (!reply.ok) throw new Error(reply.message)
+      if (!reply.ok) {
+        const error = new Error(reply.message)
+        if (typeof reply.diagnostic === 'string' && reply.diagnostic) error.diagnostic = reply.diagnostic
+        throw error
+      }
       return reply.value
     }
 
@@ -169,8 +176,9 @@ window.__ModuleLoader__.load({
         '确认当前 dsh Web 服务可访问且账户仍已登录。', '若刚升级，重启对应 Web 服务并强制刷新页面。']
     ]
 
-    function ErrorNotice({ message }) {
+    function ErrorNotice({ message, diagnostic }) {
       const ref = useRef(null)
+      const log = typeof diagnostic === 'string' ? diagnostic.trim() : ''
       const [, title, why, ...checks] = problems.find(([test]) => test.test(message)) ?? [
         null, '连接操作未完成', '当前信息不足以确定唯一原因。',
         '先核对原始错误、所选主机和高级设置。', '刷新状态，确认是否已经连接或提交任务。',
@@ -182,7 +190,9 @@ window.__ModuleLoader__.load({
           onClose: e => e.stopPropagation(), onCancel: e => e.stopPropagation() },
           box('line', box('badge', monitor(21)), h('strong', null, title)),
           box('sub', box('message warn', message), box('field', '可能原因', h('span', null, why)),
-            box('field', '排查步骤', h('ol', null, ...checks.map(step => h('li', { key: step }, step))))),
+            box('field', '排查步骤', h('ol', null, ...checks.map(step => h('li', { key: step }, step)))),
+            h('details', { className: 'log' }, h('summary', null, log ? '查看具体错误日志（已脱敏）' : '没有可用的原始错误日志'),
+              log ? h('pre', null, log) : hint('本次连接没有返回原始日志，可能在隧道进程启动前就已经失败。'))),
           box('bar', button('知道了', () => ref.current.close(), { className: 'primary' }))))
     }
 
@@ -356,6 +366,8 @@ window.__ModuleLoader__.load({
       const here = selected && selected.name === active?.name
       const existing = draft && hosts.some(t => t.name === draft.name) && draft.peer != null
       const failed = active?.lastError || note?.error
+      const failedMessage = note?.error ? note.text : active?.lastError
+      const failedDiagnostic = note?.error ? note.diagnostic : active?.lastDiagnostic
       const signal = failed ? 'warn' : active ? 'ok' : 'hint'
       const indicator = h('span', { className: 'dot ' + signal })
       function choose(name) { clearPassword(); setKey(name); setNote(null); setDraft(null); setRemoving(false); setProject('default') }
@@ -388,7 +400,7 @@ window.__ModuleLoader__.load({
           const response = api('auto', sessionId, { name: t.name, project: saveFirst ? 'default' : project.trim(), password })
           password = undefined
           receive(await response)
-        } catch (err) { setNote({ error: true, text: err.message }) }
+        } catch (err) { setNote({ error: true, text: err.message, diagnostic: err.diagnostic }) }
         finally { password = undefined; setBusy('') }
       }
       async function run(action, payload) {
@@ -405,7 +417,7 @@ window.__ModuleLoader__.load({
           if (action === 'tunnel') setNote({ text: value.tunnel.note })
           if (action === 'disconnect') setNote({ text: active.automatic ? '已断开对话并关闭自动隧道。Windows 工作区已保留。' : '已断开对话。请在 RustDesk 中关闭不再使用的手动隧道。' })
           if (action === 'list' && value.active) setKey(value.active.name)
-        } catch (err) { setNote({ error: true, text: err.message }) }
+        } catch (err) { setNote({ error: true, text: err.message, diagnostic: err.diagnostic }) }
         finally { setBusy('') }
       }
       useEffect(() => {
@@ -495,7 +507,7 @@ window.__ModuleLoader__.load({
                   hint('在当前对话中传输文件、构建和测试程序。请准备好 Windows 测试账户和 RustDesk ID。'),
                   box('line', button('添加第一台主机', create, { className: 'primary', disabled: !!busy }))),
               note && !note.error && h('div', { role: 'status', className: 'message' }, note.text),
-              failed && h(ErrorNotice, { message: note?.error ? note.text : active.lastError })))))
+              failed && h(ErrorNotice, { message: failedMessage, diagnostic: failedDiagnostic })))))
     }
 
     function apply(ctx) {

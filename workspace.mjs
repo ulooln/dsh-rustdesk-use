@@ -7,6 +7,7 @@ import { targetFor, request, openTunnel, rustdeskPeer, loginUser } from './trans
 import { setupLogin } from './login.mjs'
 import { startManaged } from './managed.mjs'
 import { createHostKeys, hostAlias } from './hostkey.mjs'
+import { errorWithDiagnostic } from './diagnostic.mjs'
 
 function profile(t) {
   const { name, rustdeskId, port, user, identityFile, exchangeDir } = t
@@ -57,6 +58,14 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     links.delete(id)
   }
 
+  function withDiagnostic(message, source, detail) {
+    return errorWithDiagnostic(message, detail ?? source?.diagnostic)
+  }
+
+  function joinDiagnostics(...values) {
+    return values.filter(value => typeof value === 'string' && value.trim()).join('\n')
+  }
+
   async function change(key, value, createOnly, keep) {
     const targets = await read()
     if (value) {
@@ -80,7 +89,8 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     const { name, port, exchangeDir } = l.target
     return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname,
       windows: l.machine.release, arch: l.machine.arch, root: l.machine.root,
-      automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError, lastJob: l.lastJob }
+      automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError,
+      lastDiagnostic: l.lastDiagnostic, lastJob: l.lastJob }
   }
 
   async function checkTarget(target) {
@@ -117,21 +127,22 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
         return challenge(id, link, signal, 'trust', candidate)
       }
       if (/HOST IDENTIFICATION HAS CHANGED|REVOKED|Offending .*key/i.test(err.message))
-        throw new Error('SSH 主机公钥已变化或被撤销，已停止连接。请核对 ' + hostAlias(target) + ' 的指纹，原记录已保留。')
+        throw withDiagnostic('SSH 主机公钥已变化或被撤销，已停止连接。请核对 ' + hostAlias(target) + ' 的指纹，原记录已保留。', err)
       if (/Host key verification failed|No .* host key is known/i.test(err.message))
-        throw new Error('SSH 主机公钥验证失败，请核对 known_hosts 中的 ' + hostAlias(target) + '。')
+        throw withDiagnostic('SSH 主机公钥验证失败，请核对 known_hosts 中的 ' + hostAlias(target) + '。', err)
       if (err.loginMethods) {
-        if (configured) throw new Error('Windows 已收到公钥，但密钥登录验证失败。请核对账户和 authorized_keys 的权限。')
+        if (configured) throw withDiagnostic('Windows 已收到公钥，但密钥登录验证失败。请核对账户和 authorized_keys 的权限。', err)
         if (!err.loginMethods.includes('password'))
-          throw new Error('SSH 服务未提供密码登录，无法自动配置密钥。请核对 Windows 普通账户和 OpenSSH 的登录方式。')
+          throw withDiagnostic('SSH 服务未提供密码登录，无法自动配置密钥。请核对 Windows 普通账户和 OpenSSH 的登录方式。', err)
         if (!err.loginMethods.includes('publickey'))
-          throw new Error('SSH 服务未提供公钥登录，无法配置后续免密登录。')
+          throw withDiagnostic('SSH 服务未提供公钥登录，无法配置后续免密登录。', err)
         return challenge(id, link, signal, 'login')
       }
       if (!managed) throw err
       if (/Permission denied|Identity file|Load key/i.test(err.message))
-        throw new Error('SSH 身份验证失败，请检查 Windows 账户、SSH 私钥和授权公钥。')
-      throw new Error(managed.error())
+        throw withDiagnostic('SSH 身份验证失败，请检查 Windows 账户、SSH 私钥和授权公钥。', err,
+          joinDiagnostics(err.diagnostic, managed.diagnostic?.()))
+      throw withDiagnostic(managed.error(), err, joinDiagnostics(err.diagnostic, managed.diagnostic?.()))
     }
     const meta = reply.meta
     if (meta.state !== 'ready' || meta.os !== 'Windows') throw new Error(meta.message || 'Windows 验证失败')
@@ -147,6 +158,7 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     Object.assign(link, { machine: meta, verifiedAt: Date.now() })
     managed?.signal.addEventListener('abort', () => {
       link.lastError = managed.error()
+      link.lastDiagnostic = managed.diagnostic?.()
       abort.abort()
     }, { once: true })
     pending.delete(id)

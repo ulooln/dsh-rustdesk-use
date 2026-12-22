@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { sha256 } from './wire.mjs'
 import { rustdeskPeer } from './transport.mjs'
+import { errorWithDiagnostic, redactDiagnostic } from './diagnostic.mjs'
 
 // Upstream v0.2.0 release digests. Never execute an unverified PATH lookup for rdcli.
 const assets = {
@@ -95,6 +96,7 @@ export async function startManaged(home, t, password, signal, deps = {}) {
   const program = await (deps.binary ?? binary)(home, signal)
   signal.throwIfAborted()
   const args = [...options, 'tunnel', t.rustdeskId, '-L', t.port + ':127.0.0.1:22']
+  let diagnosticSecret = password
   const env = { HOME: homedir(), RDC_CONFIG: join(home, 'rdcli-empty.toml'), RDC_PASSWORD: password }
   if (process.env.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME
   let child
@@ -104,35 +106,49 @@ export async function startManaged(home, t, password, signal, deps = {}) {
   finally { delete env.RDC_PASSWORD; password = undefined }
 
   return new Promise((resolve, reject) => {
-    let ready = false, closed = false, partial = '', problem
+    let ready = false, closed = false, partial = '', problem, transcript = ''
     const lost = new AbortController()
     const timer = setTimeout(() => finish('等待 RustDesk 监听超时。'), 12000)
     const kill = () => { if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL') }
     const cancel = () => finish('连接已取消。')
-    function finish(message) {
+    function append(line) {
+      const value = redactDiagnostic(line, [diagnosticSecret])
+      if (!value) return
+      transcript = (transcript ? transcript + '\n' : '') + value
+      transcript = transcript.slice(-6000)
+    }
+    function finish(message, detail = '') {
       if (closed) return
       closed = true
       clearTimeout(timer)
       signal.removeEventListener('abort', cancel)
       process.removeListener('exit', kill)
       kill()
-      lost.abort(new Error(message))
-      if (!ready) reject(new Error(message))
+      append(partial)
+      partial = ''
+      append(detail)
+      const error = errorWithDiagnostic(message, transcript, [diagnosticSecret])
+      diagnosticSecret = undefined
+      lost.abort(error)
+      if (!ready) reject(error)
     }
     const handle = {
       signal: lost.signal,
       close: cancel,
-      error: () => problem || lost.signal.reason?.message || genericFailure
+      error: () => problem || lost.signal.reason?.message || genericFailure,
+      diagnostic: () => transcript
     }
     process.once('exit', kill)
     signal.addEventListener('abort', cancel, { once: true })
-    child.on('error', () => finish('rdcli 启动失败，请检查系统架构和执行权限。'))
-    child.once('close', () => finish(problem || '自动隧道已退出，请重新连接。'))
+    child.on('error', error => finish('rdcli 启动失败，请检查系统架构和执行权限。', error?.message))
+    child.once('close', (code, signalCode) => finish(problem || '自动隧道已退出，请重新连接。',
+      'rdcli exit code=' + (code ?? 'null') + (signalCode ? ' signal=' + signalCode : '')))
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', text => {
       const lines = (partial + text).split('\n')
       partial = lines.pop().slice(-512)
       for (const line of lines) {
+        append(line)
         if (!ready && !closed && line.trim() === 'listening on 127.0.0.1:' + t.port + ', forwarding to 127.0.0.1:22') {
           ready = true
           clearTimeout(timer)

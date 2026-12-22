@@ -1,6 +1,6 @@
 {
   "name": "dsh-rustdesk-use",
-  "version": "0.2.0-beta.6",
+  "version": "0.2.0-beta.7",
   "description": "Use a Windows test workspace from a DeepSeek Harness chat through a RustDesk TCP tunnel and SSH.",
   "author": "ulooln",
   "license": "MIT",
@@ -38,6 +38,7 @@
     "hostkey.mjs",
     "login.mjs",
     "managed.mjs",
+    "diagnostic.mjs",
     "wire.mjs",
     "runner.mjs",
     "cordis.patch.yml",

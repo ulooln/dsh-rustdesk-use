@@ -75,6 +75,26 @@ test('approval, disconnect and session isolation, no replay after SSH failure', 
   vm.dispose()
 })
 
+test('SSH and RustDesk diagnostics are retained separately for the error panel', async () => {
+  const root = await mkdtemp(join(base, 'dsh-diagnostic-'))
+  const vm = createWorkspace(join(root, 'plugin'), {
+    manage: async () => ({ signal, close() {}, error: () => 'RustDesk 隧道未能连接。',
+      diagnostic: () => 'rdcli: listening on 127.0.0.1:22011' }),
+    send: async () => {
+      throw Object.assign(new Error('SSH 连接或执行失败'), { diagnostic: 'ssh: connect to host 127.0.0.1 port 22011: Connection refused' })
+    }
+  })
+  const ui = (action, args = {}) => vm.ui({ sessionId: 'diagnostic', action, ...args }, signal)
+  await ui('save', { host })
+  await assert.rejects(ui('auto', { name: host.name, project: 'demo', password: 'device-password' }), err => {
+    assert.equal(err.message, 'RustDesk 隧道未能连接。')
+    assert.match(err.diagnostic, /Connection refused/)
+    assert.match(err.diagnostic, /rdcli: listening/)
+    return true
+  })
+  vm.dispose()
+})
+
 test('real Windows child process, binary roundtrip, exit code, job retrieval and timeout',
   { skip: process.platform !== 'win32' }, async () => {
     const runner = new URL('../runner.mjs', import.meta.url).href
