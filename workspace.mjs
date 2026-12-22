@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { identifier, loadFile, partsOf, saveFile, sha256 } from './wire.mjs'
 import { targetFor, request, openTunnel, rustdeskPeer } from './transport.mjs'
 import { startManaged } from './managed.mjs'
+import { createHostKeys, hostAlias } from './hostkey.mjs'
 
 function profile(t) {
   const { name, rustdeskId, port, user, identityFile, exchangeDir } = t
@@ -13,20 +14,42 @@ function profile(t) {
   return targetFor({ [name]: { rustdeskId, port, user, identityFile, exchangeDir, serverMode, ...extra } }, name)
 }
 
-export function createWorkspace(home, { send = request, tunnel = openTunnel, manage = startManaged } = {}) {
+export function createWorkspace(home, { send = request, tunnel = openTunnel, manage = startManaged,
+  hostKeys = createHostKeys(), trustTimeout = 120000 } = {}) {
   const file = join(home, 'targets.json')
   const links = new Map()
   const pending = new Map()
   const shutdown = new AbortController()
   let queue = Promise.resolve()
 
+  function serialize(fn) {
+    const work = queue.then(fn)
+    queue = work.catch(() => {})
+    return work
+  }
+
   async function read() {
     try { return JSON.parse(await readFile(file, 'utf8')) }
     catch (err) { if (err.code === 'ENOENT') return {}; throw err }
   }
 
+  function stopWaiting(link) {
+    if (!link.waiting) return
+    clearTimeout(link.waiting.timer)
+    link.managed?.signal.removeEventListener('abort', link.waiting.cancel)
+    delete link.waiting
+  }
+
+  function discard(id, link) {
+    stopWaiting(link)
+    if (pending.get(id) === link) pending.delete(id)
+    link.abort.abort()
+    link.managed?.close()
+  }
+
   function detach(id) {
-    pending.get(id)?.abort.abort()
+    const attempt = pending.get(id)
+    if (attempt) discard(id, attempt)
     const link = links.get(id)
     link?.abort.abort()
     link?.managed?.close()
@@ -59,6 +82,52 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
       automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError, lastJob: l.lastJob }
   }
 
+  async function checkTarget(target) {
+    const current = targetFor(await read(), target.name)
+    if (JSON.stringify(profile(current)) !== JSON.stringify(profile(target))) throw new Error('主机配置已变化，请刷新')
+  }
+
+  async function openSession(id, link, signal, firstAttempt) {
+    const { target, project, managed, abort } = link
+    signal.throwIfAborted()
+    let reply
+    try { reply = await send(target, { op: 'open', project }, undefined, signal) }
+    catch (err) {
+      if (firstAttempt && err.unknownKey) {
+        const candidate = await hostKeys.inspect(target, err.unknownKey, signal)
+        await checkTarget(target)
+        signal.throwIfAborted()
+        const token = randomUUID()
+        const cancel = () => discard(id, link)
+        const timer = setTimeout(cancel, trustTimeout)
+        timer.unref()
+        link.waiting = { token, candidate, cancel, timer, deadline: Date.now() + trustTimeout }
+        managed?.signal.addEventListener('abort', cancel, { once: true })
+        return { token, name: target.name, rustdeskId: target.rustdeskId, alias: candidate.alias,
+          kind: candidate.kind, fingerprint: candidate.fingerprint, expiresIn: trustTimeout }
+      }
+      if (/HOST IDENTIFICATION HAS CHANGED|REVOKED|Offending .*key/i.test(err.message))
+        throw new Error('SSH 主机公钥已变化或被撤销，已停止连接。请核对 ' + hostAlias(target) + ' 的指纹，原记录已保留。')
+      if (/Host key verification failed|No .* host key is known/i.test(err.message))
+        throw new Error('SSH 主机公钥验证失败，请核对 known_hosts 中的 ' + hostAlias(target) + '。')
+      if (!managed) throw err
+      if (/Permission denied|Identity file|Load key/i.test(err.message))
+        throw new Error('SSH 身份验证失败，请检查 Windows 账户、SSH 私钥和授权公钥。')
+      throw new Error(managed.error())
+    }
+    const meta = reply.meta
+    if (meta.state !== 'ready' || meta.os !== 'Windows') throw new Error(meta.message || 'Windows 验证失败')
+    await checkTarget(target)
+    signal.throwIfAborted()
+    Object.assign(link, { machine: meta, verifiedAt: Date.now() })
+    managed?.signal.addEventListener('abort', () => {
+      link.lastError = managed.error()
+      abort.abort()
+    }, { once: true })
+    pending.delete(id)
+    links.set(id, link)
+  }
+
   async function connect(id, target, body, signal) {
     if (!id) throw new Error('请先打开一个 dsh 对话')
     if (links.has(id) || pending.has(id)) throw new Error('当前对话已连接或正在连接')
@@ -71,42 +140,41 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     const link = { target, project, abort, automatic }
     pending.set(id, link)
     const combined = AbortSignal.any([signal, abort.signal, AbortSignal.timeout(130000)])
-    let managed
     try {
       if (automatic) {
         const start = manage(home, target, body.password, combined)
         delete body.password
-        managed = await start
+        link.managed = await start
       }
-      const sessionSignal = managed ? AbortSignal.any([combined, managed.signal]) : combined
-      sessionSignal.throwIfAborted()
-      let reply
-      try { reply = await send(target, { op: 'open', project }, undefined, sessionSignal) }
-      catch (err) {
-        if (!managed) throw err
-        if (/Host key verification failed|HOST IDENTIFICATION HAS CHANGED|No .* host key is known/i.test(err.message))
-          throw new Error('SSH 主机公钥未登记或已变化，请核对 known_hosts 中的 dsh-vm-' + target.name + '。')
-        if (/Permission denied|Identity file|Load key/i.test(err.message))
-          throw new Error('SSH 身份验证失败，请检查 Windows 账户、SSH 私钥和授权公钥。')
-        throw new Error(managed.error())
-      }
-      const meta = reply.meta
-      if (meta.state !== 'ready' || meta.os !== 'Windows') throw new Error(meta.message || 'Windows 验证失败')
-      const current = targetFor(await read(), target.name)
-      if (JSON.stringify(profile(current)) !== JSON.stringify(profile(target))) throw new Error('主机配置已变化，请刷新')
-      sessionSignal.throwIfAborted()
-      Object.assign(link, { managed, machine: meta, verifiedAt: Date.now() })
-      managed?.signal.addEventListener('abort', () => {
-        link.lastError = managed.error()
-        abort.abort()
-      }, { once: true })
-      links.set(id, link)
+      const sessionSignal = link.managed ? AbortSignal.any([combined, link.managed.signal]) : combined
+      return await openSession(id, link, sessionSignal, true)
     } catch (err) {
-      managed?.close()
+      discard(id, link)
       throw err
     } finally {
       delete body.password
-      pending.delete(id)
+    }
+  }
+
+  async function decide(id, body, signal) {
+    const link = pending.get(id)
+    const waiting = link?.waiting
+    if (!waiting || waiting.token !== body.token) throw new Error('指纹确认已失效，请重新连接。')
+    stopWaiting(link) // Consume before awaiting anything, including another confirmation.
+    if (body.action === 'cancelTrust') return discard(id, link)
+    try {
+      if (Date.now() >= waiting.deadline) throw new Error('指纹确认已超时，请重新连接。')
+      const combined = AbortSignal.any([signal, shutdown.signal, link.abort.signal,
+        link.managed?.signal ?? signal, AbortSignal.timeout(130000)])
+      await serialize(async () => {
+        await checkTarget(link.target)
+        combined.throwIfAborted()
+        await hostKeys.save(link.target, waiting.candidate, combined)
+      })
+      await openSession(id, link, combined, false)
+    } catch (err) {
+      discard(id, link)
+      throw err
     }
   }
 
@@ -116,9 +184,9 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     const result = {}
     if (action === 'save' || action === 'remove') {
       const key = identifier(body.host?.name)
-      const work = queue.then(() => change(key, action === 'save' ? body.host : null, body.createOnly))
-      queue = work.catch(() => {})
-      await work
+      await serialize(() => change(key, action === 'save' ? body.host : null, body.createOnly))
+    } else if (action === 'trust' || action === 'cancelTrust') {
+      await decide(id, body, signal)
     } else if (action === 'disconnect') {
       detach(id)
     } else if (action === 'connect' || action === 'auto' || action === 'tunnel') {
@@ -127,7 +195,8 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
       if (action === 'tunnel') {
         result.tunnel = await tunnel(target, combined)
       } else {
-        await connect(id, target, body, combined)
+        const challenge = await connect(id, target, body, combined)
+        if (challenge) result.trust = challenge
       }
     } else if (action !== 'list') throw new Error('未知操作')
     const table = await read()

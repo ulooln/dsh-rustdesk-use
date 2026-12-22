@@ -4,16 +4,17 @@
 
 Move a Windows build or test to a dedicated Windows PC or VM while staying in the same DeepSeek Harness conversation on Linux. Upload a file, run native PowerShell, inspect the exit code and bring the report back.
 
-**Development version 0.2.0-beta.3 is experimental.** The Linux-to-Windows network path has not been verified end to end. Maintenance is best effort, with no promised update schedule. The sidebar and tool descriptions are in Chinese.
+**Development version 0.2.0-beta.4 is experimental.** The Linux-to-Windows network path has not been verified end to end. Maintenance is best effort, with no promised update schedule. The sidebar and tool descriptions are in Chinese.
 
 ![RustDesk connection settings in DSH, with example values](docs/images/sidebar.png)
 
 ## Setup
 
-1. Run the commands below in the current source directory under the same Linux account, `DSH_HOME` and profile as the Web service. Expect `0.2.0-beta.3`. Restart the Web service and hard-refresh the page. Keep the linked directory. For a packaged install, replace `"$PWD"` with the full path to the new TGZ. The old beta.1 plugin has a footer button labelled “Windows 主机”. Its [Windows runner](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1) still works with this version.
+1. Run the commands below in the current source directory under the same Linux account, `DSH_HOME` and profile as the Web service. Expect `0.2.0-beta.4`. Restart the Web service and hard-refresh the page. Keep the linked directory. For a packaged install, replace `"$PWD"` with the full path to the new TGZ. The old beta.1 plugin has a footer button labelled “Windows 主机”. Its [Windows runner](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1) still works with this version.
 2. On the Windows test machine, enable authorized RustDesk TCP tunneling and set up Windows OpenSSH Server for a dedicated standard user. Place `runner.mjs`, `wire.mjs` and an independently obtained Node.js 22 or 24 `node.exe` in `C:\DshVM` with read and execute access. Only the two scripts ship in the Windows ZIP.
-3. On Linux, create a private exchange directory. Install the account's SSH public key on Windows and pin the verified server host key in the Linux user's `~/.ssh/known_hosts` using the alias `dsh-vm-win11` if the host is named `win11`. Keep the login private key on Linux.
+3. On Linux, create a private exchange directory and install OpenSSH with `ssh-keyscan` and `ssh-keygen`. Install the account's SSH public key on Windows. Keep the login private key on Linux.
 4. Open an existing chat and select **RustDesk 连接 → 添加主机**. Check the host alias, server, SSH user, key path and exchange directory. Use **连接** for automatic mode or **保存主机 → 手动隧道** for an existing RustDesk mapping.
+5. On first use, compare the complete SHA256 fingerprint with the one on the trusted Windows console. Click **信任并连接** only if they match. The plugin saves the host key in `~/.ssh/known_hosts` and continues over the same tunnel. Changed keys block the connection.
 
 ```sh
 dsh plugin --profile web add "$PWD"

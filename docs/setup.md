@@ -26,17 +26,16 @@ C:\DshVM\
 └── wire.mjs
 ```
 
-5. 在可信的 Windows 控制台查看 SSH 主机公钥及指纹。只取下列 `.pub` 文件的内容，交给 Linux 端核验。
+5. 首次连接时，在可信的 Windows 控制台查看 SSH 主机指纹。以下命令适用于 ED25519。若弹窗显示 RSA 或 ECDSA，展开「如何在 Windows 上核对？」查看对应命令。
 
 ```powershell
-Get-Content "$env:ProgramData\ssh\ssh_host_ed25519_key.pub"
-ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub"
+ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -E sha256
 & C:\DshVM\node.exe --version
 ```
 
 ## 2. 准备 Linux
 
-使用运行 dsh Host 的系统账户。需要 OpenSSH 客户端和 Node.js 22 或更高版本。以下命令只在未准备专用密钥时使用，已有密钥请沿用或另选文件名。
+使用运行 dsh Host 的系统账户。需要 OpenSSH 客户端（含 `ssh`、`ssh-keyscan` 和 `ssh-keygen`）及 Node.js 22 或更高版本。以下命令只在未准备专用密钥时使用，已有密钥请沿用或另选文件名。
 
 ```sh
 mkdir -p "$HOME/.ssh" "$HOME/vm-exchange"
@@ -44,11 +43,14 @@ ssh-keygen -t ed25519 -f "$HOME/.ssh/dsh_vm" -C dsh-vm
 ```
 
 - 将 `~/.ssh/dsh_vm.pub` 的内容提供给上一步 Windows 账户。若私钥有口令，请预先加载至该 dsh 进程可访问的 SSH Agent。
-- 将单独核实过的 Windows 主机公钥以 **dsh-vm-加主机别名** 的形式登记到 `~/.ssh/known_hosts`。下方仅展示格式，请把示例中的公钥部分替换成真实值。不要将 SSH 指纹或 RustDesk 服务器公钥写入该行。
+### 首次确认指纹
 
-```text
-dsh-vm-win11 ssh-ed25519 <已核验的Windows主机公钥Base64部分>
-```
+1. 自动连接或连接已有隧道时，如果尚未登记主机公钥，会弹出「确认 SSH 主机指纹」。核对别名、RustDesk ID 和 Windows 控制台显示的完整 SHA256 指纹。
+2. 只有指纹一致时才点 **信任并连接**。插件重新核对该隧道中的公钥，将其追加到运行 dsh 的账户的 `~/.ssh/known_hosts`，然后沿用当前隧道继续连接。保存主机公钥后，SSH 仍会单独验证账户登录密钥。
+3. 点击 **取消**、按 Esc 或两分钟内没有确认，插件会放弃本次信任并关闭为此启动的自动隧道。手动隧道由 RustDesk 客户端管理。
+4. 同一别名下的公钥未变时，下次连接不再弹窗。若提示公钥变化，请先确认设备、系统重装或换钥情况。用 `ssh-keygen -F dsh-vm-win11 -l` 检查对应别名下的记录。插件不会替换已有公钥。
+
+![首次连接的 SSH 指纹确认弹窗，示例数据](images/trust.png)
 
 插件明确启用严格的 [HostKeyAlias](https://man.openbsd.org/ssh_config#HostKeyAlias) 核对，SSH 参数使用 `-F none`，不读取个人 SSH 配置文件中的别名规则。留空主机别名会生成 `win-<小写设备ID>`。例如设备 ID 为 `123456789`，对应的 SSH 主机别名是 `dsh-vm-win-123456789`。为了减少混淆，首次建议显式填 `win11`。
 
@@ -60,7 +62,7 @@ dsh-vm-win11 ssh-ed25519 <已核验的Windows主机公钥Base64部分>
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.3.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.4.tgz"
 ```
 
 ### 检查侧栏入口
@@ -70,7 +72,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.3`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.4`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 

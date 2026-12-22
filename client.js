@@ -25,8 +25,16 @@ window.__ModuleLoader__.load({
 .rdvm .dot{display:inline-block;flex:none;width:7px;height:7px;background:currentColor;border-radius:50%}
 .rdvm .panel{background:var(--vm-surface);color:inherit;border:1px solid var(--vm-line);padding:0;margin:auto;width:min(680px,94vw);max-width:94vw;max-height:92vh;border-radius:16px;box-shadow:0 20px 85px #08172e33;overflow:auto;text-align:left;font:inherit}
 .rdvm .panel::backdrop{background:#0b182e42}
+.rdvm .panel.trust{width:min(482px,94vw);padding:22px;max-height:92vh}
+.rdvm .trust .badge{display:flex;align-items:center;justify-content:center;background:#2781e419;color:#3283e6;border-radius:10px;width:36px;height:36px}
+.rdvm .trust strong{font-size:17px}
+.rdvm .trust .facts{margin:18px 0 14px}
+.rdvm .trust .route{gap:6px;margin-bottom:12px}
+.rdvm .trust code{user-select:text;word-break:break-all;white-space:normal;font:13px/1.6 ui-monospace,monospace}
+.rdvm .trust .bar{justify-content:flex-end;margin-top:20px}
+.rdvm .trust details{margin-top:7px}
 .rdvm.inline{width:100%;height:100%;overflow:auto;padding:24px 12px}
-.rdvm.inline .panel{width:100%;max-width:680px;max-height:none;box-shadow:none}
+.rdvm.inline > section.panel{width:100%;max-width:680px;max-height:none;box-shadow:none}
 .rdvm .top,.rdvm .bar,.rdvm .line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .rdvm .top{padding:14px 18px 14px 22px;border-bottom:1px solid var(--vm-line);gap:12px}
 .rdvm .top strong{font-size:16px;font-weight:650}
@@ -83,6 +91,32 @@ window.__ModuleLoader__.load({
       return reply.value
     }
 
+    function TrustDialog({ challenge, decide }) {
+      const ref = useRef(null)
+      const cancel = useRef(null)
+      const { name, rustdeskId, alias, kind, fingerprint } = challenge
+      const command = 'ssh-keygen -lf "$env:ProgramData\\ssh\\ssh_host_' + kind.toLowerCase() + '_key.pub" -E sha256'
+      useEffect(() => {
+        const dialog = ref.current
+        dialog.showModal()
+        cancel.current.focus()
+        const timer = setTimeout(() => decide(false, true), challenge.expiresIn)
+        return () => { clearTimeout(timer); dialog.close() }
+      }, [challenge])
+      return h('dialog', { ref, className: 'panel trust', 'aria-label': '确认 SSH 主机指纹',
+        onCancel: e => { e.preventDefault(); decide(false) } },
+        box('line', box('badge', monitor(21)), h('strong', null, '确认 SSH 主机指纹')),
+        h('dl', { className: 'facts' },
+          h('dt', null, '主机别名'), h('dd', null, name),
+          h('dt', null, 'RustDesk ID'), h('dd', null, rustdeskId)),
+        box('route', hint(kind + ' · SHA256 指纹'), h('code', null, fingerprint)),
+        hint('首次连接，请在目标主机上核对完整指纹。确认一致后将公钥保存到 ~/.ssh/known_hosts，以后连接自动核验。'),
+        h('details', null, h('summary', null, '如何在 Windows 上核对？'),
+          hint('在可信的 Windows PowerShell 中运行以下命令，比较 SHA256 指纹。若不一致，请取消连接。'),
+          h('code', null, command), hint('保存别名：' + alias)),
+        box('bar', button('取消', () => decide(false), { ref: cancel }), button('信任并连接', () => decide(true), { className: 'primary' })))
+    }
+
     function Password({ inputRef, busy }) {
       return box('secret',
         h('label', { className: 'field' }, 'RustDesk 设备密码',
@@ -125,7 +159,7 @@ window.__ModuleLoader__.load({
         field('Windows 用户', 'user', 'dshtest')),
       field('Linux SSH 私钥路径', 'identityFile', '/home/dev/.ssh/dsh_win11'),
       field('Linux 文件交换目录', 'exchangeDir', '/home/dev/project/vm-exchange'),
-      hint('仅保存路径。请预先建立交换目录并核对 SSH 主机公钥。编辑配置会解除使用该主机的对话绑定。'))),
+      hint('请预先建立交换目录。首次连接会提示核对 SSH 主机指纹。编辑配置会解除使用该主机的对话绑定。'))),
       hint(canConnect ? '连接会保存主机配置并进入 default 工作区。首次使用请核对高级设置。' : '打开未绑定主机的对话后可以直接连接。'),
       box('bar', button('取消', cancel, { className: 'plain', disabled: busy }),
         button('保存主机', undefined, { type: 'submit', value: 'save', className: canConnect ? 'push' : 'primary push', disabled: busy }),
@@ -143,6 +177,34 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState('')
       const [note, setNote] = useState(null)
       const [removing, setRemoving] = useState(false)
+      const [challenge, setChallenge] = useState(null)
+      const waiting = useRef(null)
+      function cancelPending() {
+        const token = waiting.current
+        waiting.current = null
+        if (token) void api('cancelTrust', sessionId, { token }).catch(() => {})
+      }
+      useEffect(() => cancelPending, [])
+      function receive(value) {
+        const { trust, ...next } = value
+        setSnapshot(next)
+        if (!trust) return
+        waiting.current = trust.token
+        if (!dialog.current || (layout && !dialog.current.open)) return cancelPending()
+        setChallenge(trust)
+      }
+      function decide(accept, expired = false) {
+        const token = waiting.current
+        if (!token) return
+        setChallenge(null)
+        if (expired) {
+          cancelPending()
+          setNote({ error: true, text: '指纹确认已超时，请重新连接。' })
+          return
+        }
+        waiting.current = null
+        void run(accept ? 'trust' : 'cancelTrust', { token })
+      }
       const { hosts, active } = snapshot
       const selected = hosts.find(t => t.name === key) ?? hosts.find(t => t.name === active?.name) ?? hosts[0]
       const here = selected && selected.name === active?.name
@@ -179,7 +241,7 @@ window.__ModuleLoader__.load({
           }
           const response = api('auto', sessionId, { name: t.name, project: saveFirst ? 'default' : project.trim(), password })
           password = undefined
-          setSnapshot(await response)
+          receive(await response)
         } catch (err) { setNote({ error: true, text: err.message }) }
         finally { password = undefined; setBusy('') }
       }
@@ -189,7 +251,7 @@ window.__ModuleLoader__.load({
         setNote(null)
         try {
           const value = await api(action, sessionId, payload)
-          setSnapshot(value)
+          receive(value)
           if (action === 'save') choose(payload.host.name)
           if (action === 'remove') choose('')
           if (action === 'tunnel') setNote({ text: value.tunnel.note })
@@ -264,8 +326,9 @@ window.__ModuleLoader__.load({
             : box('line', button('移除主机', () => setRemoving(true), { className: 'plain warn', disabled: !!busy })))
       }
       return box(layout ? 'rdvm' : 'rdvm inline',
+        challenge && h(TrustDialog, { challenge, decide }),
         h(layout ? 'dialog' : 'section', { ref: dialog, className: 'panel', 'aria-label': 'RustDesk 连接',
-          onClose: () => { clearPassword(); setNote(null); setRemoving(false); setDraft(null) } },
+          onClose: () => { cancelPending(); setChallenge(null); clearPassword(); setNote(null); setRemoving(false); setDraft(null) } },
           box('top', box('badge', monitor(21)), h('strong', null, 'RustDesk 连接'),
             box('signal push ' + signal, indicator, active?.lastError ? '需检查连接' : active ? '已验证 · ' + active.name : '未连接'),
             layout && button('✕', () => dialog.current.close(), { className: 'plain', 'aria-label': '关闭' })),

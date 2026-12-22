@@ -4,6 +4,7 @@ import { isAbsolute } from 'node:path'
 import { isIP } from 'node:net'
 import { Readable } from 'node:stream'
 import { encode, identifier, MAX_FILE, receive } from './wire.mjs'
+import { hostAlias, unknownKeyType } from './hostkey.mjs'
 
 export function rustdeskPeer(t, forUri = false) {
   const id = t.rustdeskId
@@ -41,7 +42,7 @@ export function targetFor(table, key) {
 export function sshArgs(t) {
   return [
     '-F', 'none', '-T', '-p', String(t.port), '-l', t.user, '-i', t.identityFile,
-    '-o', 'HostKeyAlias=dsh-vm-' + t.name, '-o', 'StrictHostKeyChecking=yes',
+    '-o', 'HostKeyAlias=' + hostAlias(t), '-o', 'StrictHostKeyChecking=yes',
     '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'ForwardAgent=no',
     '-o', 'ClearAllForwardings=yes', '-o', 'ConnectTimeout=40',
     '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
@@ -55,11 +56,13 @@ export async function request(t, meta, data, signal) {
   const output = await new Promise((resolve, reject) => {
     const child = execFile('ssh', sshArgs(t), {
       signal, timeout: ((meta.seconds ?? 90) + 35) * 1000,
-      windowsHide: true, encoding: 'buffer', maxBuffer: MAX_FILE + 512 * 1024
+      windowsHide: true, encoding: 'buffer', maxBuffer: MAX_FILE + 512 * 1024, env: { ...process.env, LC_ALL: 'C' }
     }, (err, stdout, stderr) => {
-      if (err) reject(new Error('SSH 连接或执行失败，远端结果未知。' +
-        (stderr.toString('utf8').trim().slice(-1200) || err.code || err.message)))
-      else resolve(stdout)
+      if (!err) return resolve(stdout)
+      const detail = stderr.toString('utf8').trim().slice(-2400)
+      const failure = new Error('SSH 连接或执行失败，远端结果未知。' + (detail || err.code || err.message))
+      if (err.code === 255) failure.unknownKey = unknownKeyType(detail, t)
+      reject(failure)
     })
     child.stdin.on('error', err => { if (err.code !== 'EPIPE') reject(err) })
     child.stdin.end(input)
