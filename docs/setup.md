@@ -16,7 +16,7 @@ RustDesk 提供传输通道，SSH 核验机器和 Windows 用户身份。**设�
 
 1. 安装 RustDesk，在测试机上允许 TCP 隧道，并按你的远控策略保留必要授权。若使用自建服务，核对双方的 ID 服务器和对应公钥。
 2. 按 [Microsoft OpenSSH 安装指南](https://learn.microsoft.com/zh-cn/windows-server/administration/openssh/openssh_install_firstuse) 启动 SSH 服务。隧道转发至本机的 `127.0.0.1:22`，不需要把 22 暴露到公网。在专用 VM 上可以评估仅监听回环地址，调整前确认不会影响现有管理连接。
-3. 建立普通测试账户。将下节生成的 Linux 用户公钥内容写入此账户的 `%USERPROFILE%\.ssh\authorized_keys`，遵循 [Windows 公钥管理说明](https://learn.microsoft.com/zh-cn/windows-server/administration/openssh/openssh_keymanagement) 配置访问权限。不要复制私钥。
+3. 建立有密码的普通本地测试账户。自动配置需要该账户允许 SSH 密码登录和公钥登录。管理员组默认使用共享授权文件，插件不会向其中写入密钥。若策略只允许密钥登录，请沿用已授权的私钥，或由管理员按 [Windows 公钥管理说明](https://learn.microsoft.com/zh-cn/windows-server/administration/openssh/openssh_keymanagement) 部署用户公钥。
 4. 解压 `dsh-rustdesk-use-windows-0.2.0-beta.1.zip`。准备与 Windows 架构匹配的 [Node.js](https://nodejs.org/en/download) 22 或 24，把以下三个文件放在固定路径。由管理员维护该目录，测试账户仅需读取和执行权限。无需添加开机启动项。
 
 ```text
@@ -35,14 +35,14 @@ ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -E sha256
 
 ## 2. 准备 Linux
 
-使用运行 dsh Host 的系统账户。需要 OpenSSH 客户端（含 `ssh`、`ssh-keyscan` 和 `ssh-keygen`）及 Node.js 22 或更高版本。以下命令只在未准备专用密钥时使用，已有密钥请沿用或另选文件名。
+使用运行 dsh Host 的系统账户。需要 OpenSSH 客户端（含 `ssh`、`ssh-keyscan` 和 `ssh-keygen`）及 Node.js 22 或更高版本。自动配置登录密钥需要 OpenSSH 支持 `SSH_ASKPASS_REQUIRE=force`。先创建文件交换目录。
 
 ```sh
-mkdir -p "$HOME/.ssh" "$HOME/vm-exchange"
-ssh-keygen -t ed25519 -f "$HOME/.ssh/dsh_vm" -C dsh-vm
+mkdir -p "$HOME/vm-exchange"
 ```
 
-- 将 `~/.ssh/dsh_vm.pub` 的内容提供给上一步 Windows 账户。若私钥有口令，请预先加载至该 dsh 进程可访问的 SSH Agent。
+已有密钥可在高级设置中填写私钥路径。若私钥有口令，请预先加载至该 dsh 进程可访问的 SSH Agent。首次自动配置可保留私钥路径默认值。
+
 ### 首次确认指纹
 
 1. 自动连接或连接已有隧道时，如果尚未登记主机公钥，会弹出「确认 SSH 主机指纹」。核对别名、RustDesk ID 和 Windows 控制台显示的完整 SHA256 指纹。
@@ -51,6 +51,23 @@ ssh-keygen -t ed25519 -f "$HOME/.ssh/dsh_vm" -C dsh-vm
 4. 同一别名下的公钥未变时，下次连接不再弹窗。若提示公钥变化，请先确认设备、系统重装或换钥情况。用 `ssh-keygen -F dsh-vm-win11 -l` 检查对应别名下的记录。插件不会替换已有公钥。
 
 ![首次连接的 SSH 指纹确认弹窗，示例数据](images/trust.png)
+
+### 配置 Windows 登录密钥
+
+已确认过主机指纹的用户可以直接重新连接。只要现有密钥能登录，就不会弹出密码框。
+
+1. 若密钥登录被拒绝且 SSH 同时提供密码和公钥认证，插件会弹出「配置 Windows 登录密钥」。核对主机别名和 RustDesk ID，填入普通本地账户名和 Windows 账户密码。请勿使用 Windows Hello PIN 或 RustDesk 设备密码。
+2. 点击 **配置密钥并连接**。Linux 主控端会为该主机和账户创建或复用一对专用 Ed25519 密钥。通过当前隧道进行一次密码登录，仅在该用户的 `%USERPROFILE%\.ssh\authorized_keys` 中追加公钥。已有条目会保留。
+3. 插件改用密钥验证登录并打开 Windows 工作区。验证通过后保存用户名和专用私钥路径。再次连接仍需建立 RustDesk 隧道，无需重复填写 Windows 密码。
+4. 如果公钥已写入而后续验证失败，远端授权可能已生效。检查 Windows 运行器、OpenSSH 日志和该账户的文件权限。取消或超时后需重新发起连接。
+
+![首次配置普通测试账户的登录密钥](images/login.png)
+
+### 连接失败时自查
+
+点击红色错误消息或「查看原因」，可以看到原始错误、可能原因和排查步骤。按 Esc 或点击「知道了」返回连接设置。若主机指纹已确认但账户登录失败，请核对账户和登录方式，无需删除主机指纹记录。
+
+![点击 SSH 登录错误后的自查弹窗](images/diagnosis.png)
 
 插件明确启用严格的 [HostKeyAlias](https://man.openbsd.org/ssh_config#HostKeyAlias) 核对，SSH 参数使用 `-F none`，不读取个人 SSH 配置文件中的别名规则。留空主机别名会生成 `win-<小写设备ID>`。例如设备 ID 为 `123456789`，对应的 SSH 主机别名是 `dsh-vm-win-123456789`。为了减少混淆，首次建议显式填 `win11`。
 
@@ -62,7 +79,7 @@ ssh-keygen -t ed25519 -f "$HOME/.ssh/dsh_vm" -C dsh-vm
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.4.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.5.tgz"
 ```
 
 ### 检查侧栏入口
@@ -72,7 +89,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.4`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.5`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 

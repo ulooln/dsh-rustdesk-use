@@ -56,6 +56,16 @@ window.__ModuleLoader__.load({
 .rdvm .sub{display:flex;flex-direction:column;gap:11px}
 .rdvm .bar{margin-top:auto;border-top:1px solid var(--vm-line);padding-top:15px}
 .rdvm .message{font-size:12px;overflow-wrap:anywhere;white-space:pre-wrap;padding:9px 11px;border-radius:8px;background:var(--vm-soft)}
+.rdvm button.problem{width:100%;justify-content:space-between;text-align:left;gap:12px;line-height:1.6;color:var(--vm-bad);border:1px solid color-mix(in srgb,currentColor 16%,transparent);background:color-mix(in srgb,currentColor 5%,transparent)}
+.rdvm button.problem:hover{background:color-mix(in srgb,currentColor 10%,transparent)}
+.rdvm .problem span:first-child{min-width:0;max-height:6.4em;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere}
+.rdvm .problem span:last-child{flex:none;font-weight:600;white-space:nowrap}
+.rdvm .diagnosis .message{max-height:23vh;overflow:auto;user-select:text}
+.rdvm .diagnosis .sub{margin-top:16px;gap:12px;line-height:1.6}
+.rdvm .diagnosis ol{margin:0;padding-left:22px}
+.rdvm .diagnosis li{padding-left:3px}
+.rdvm .diagnosis li+li{margin-top:7px}
+.rdvm .diagnosis li::marker{color:var(--vm-accent);font-weight:600}
 .rdvm .facts{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:baseline;gap:9px 16px;font-size:13px;margin:0;word-break:break-word}
 .rdvm .facts dt{color:var(--vm-muted)}
 .rdvm .facts dd{margin:0;white-space:normal;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
@@ -117,6 +127,100 @@ window.__ModuleLoader__.load({
         box('bar', button('取消', () => decide(false), { ref: cancel }), button('信任并连接', () => decide(true), { className: 'primary' })))
     }
 
+    // Keep troubleshooting local. Never turn remote stderr into HTML, links or commands.
+    const problems = [
+      [/HTTPS|localhost 页面/i, '当前页面无法安全提交密码', '浏览器没有把当前地址识别为安全环境。',
+        '通过 HTTPS 访问 dsh，或在主控机上通过 localhost 打开。', '确认地址属于你的 dsh 服务后再输入密码。'],
+      [/管理员组|管理员共享/, '账户属于管理员组', 'Windows OpenSSH 默认让管理员共用授权文件。插件只写入普通账户自己的授权文件。',
+        '改用已授权的普通 Windows 本地测试账户。', '如需使用现有管理员密钥，在高级设置中选用已由管理员配置的私钥。'],
+      [/未提供密码登录/, 'SSH 服务未提供密码登录', '目标主机只允许其他登录方式，插件无法用密码添加公钥。',
+        '核对目标电脑与 Windows 用户名。', '请管理员确认该账户允许的 SSH 登录方式。若只允许密钥，在高级设置中选择已授权的私钥。'],
+      [/未提供公钥登录/, 'SSH 服务未提供密钥登录', '目标账户没有可用的公钥认证方式，保存公钥也无法用于重连。',
+        '确认选中了正确的测试机和本地账户。', '请管理员检查 OpenSSH 的 PubkeyAuthentication 和该账户适用的规则。'],
+      [/Windows 登录失败|Windows 账户密码|Windows 本地账户名/, 'Windows 账户登录失败', '常见原因是用户名或密码不匹配，或该账户没有 SSH 登录权限。',
+        '在目标 Windows 上运行 whoami，核对普通本地账户名。', '填写账户密码。Windows Hello PIN 和 RustDesk 设备密码都不能代替账户密码。',
+        '确认账户可用且允许 SSH 密码登录。连续失败时先停止尝试，避免账户锁定。'],
+      [/主机指纹|主机公钥|SSH 主机记录|known_hosts|host key verification|identification has changed/i, '主机身份未能核实', '连接的设备可能已更换、重装或更新过 SSH 主机密钥。也可能连到了其他设备。',
+        '暂停登录，核对 RustDesk ID、自建服务器和隧道目标。', '通过可信的目标机控制台比对 SSH 主机指纹。', '查明变化原因后再由管理员处理旧记录。不要直接删除记录或关闭主机校验。'],
+      [/SSH 身份验证|密钥登录验证|公钥写入|authorized_keys|permission denied \(publickey/i, 'SSH 登录认证失败', '主机指纹用于确认设备身份。Windows 账户还需要接受当前登录密钥。',
+        '检查 Windows 用户名是否对应已授权的普通账户。', '首次使用时按提示配置密钥。使用已有密钥时，核对高级设置中的私钥路径和账户授权。',
+        '检查该用户 .ssh 目录与 authorized_keys 的权限，以及 Windows OpenSSH 日志。'],
+      [/ssh-keygen|ssh-keyscan|OpenSSH 组件|生成 SSH 密钥|专用密钥路径|登录公钥|临时目录|私钥路径|Load key/i, '主控端无法使用密钥', 'Linux 上可能缺少 OpenSSH 工具，或运行 dsh 的账户无法访问密钥目录。',
+        '在 dsh 所在的机器或容器里检查 ssh、ssh-keygen 和 ssh-keyscan。', '核对运行账户、文件路径和权限。不要把私钥发到对话里。'],
+      [/RustDesk 设备密码|wrong password/i, 'RustDesk 设备密码不匹配', '设备密码用于建立隧道，和 Windows 登录密码分开验证。',
+        '核对 RustDesk ID 和被控端当前的设备密码。', '临时密码可能已经更新，请在被控端确认后再输入。'],
+      [/端口.*占用|端口.*分配|端口.*使用|address already in use/i, '本地端口正在使用', '其他对话、手动隧道或本机程序可能已经使用该端口。',
+        '检查该主机是否已经在其他对话中连接。', '已有手动映射时选择「连接已有隧道」。否则在高级设置中选择空闲端口。'],
+      [/自建|服务器公钥|ID 服务器|网络设置|服务器要求账户/, 'RustDesk 服务器设置需要核对', '主控端与被控端可能使用了不同的服务器，或服务要求账户登录。',
+        '确认两端使用相同的公共或自建服务器。', '自建服务请核对 hbbs 地址和服务器公钥。跟随客户端时确认本机能读取网络设置。'],
+      [/rdcli|自动隧道需要 Linux|自动配置登录密钥需要 Linux/i, '主控端组件不可用', '自动连接依赖 Linux 环境和对应架构的工具，下载或执行权限可能受限。',
+        '确认 dsh Host 的系统、架构和执行权限。', '若下载或校验失败，请按部署指南核对固定版本和文件摘要。'],
+      [/确认已|配置已变化|正在连接|没有绑定|打开一个 dsh|当前对话/, '连接状态已变化', '确认可能已过期，或当前对话与发起连接时不同。',
+        '回到原对话，刷新状态并检查是否已连接。', '若已断开，重新发起连接并在两分钟内完成确认。'],
+      [/DshVM|runner\.mjs|Windows 验证|远端结果未知|MODULE_NOT_FOUND/i, '未能确认 Windows 执行结果', '运行器可能未正确部署，或会话在执行中断开。',
+        '核对 C:\\DshVM 下的 node.exe、runner.mjs 和 wire.mjs 及读取执行权限。', '若已提交任务，先用 vm_status 查询任务结果，避免重复执行。'],
+      [/隧道|远端未在线|连接被拒绝|监听超时|connection refused|timed out|connection reset/i, '未能建立或保持隧道', '设备离线、TCP 隧道权限不足或 Windows SSH 服务未启动，都可能导致此错误。',
+        '检查两端 RustDesk 在线状态、设备 ID 和 TCP 隧道授权。', '在 Windows PowerShell 中运行 Get-Service sshd，确认状态为 Running。',
+        '核对映射目标是被控机的 127.0.0.1:22。手动隧道需要保持开启。'],
+      [/HTTP|Failed to fetch|NetworkError/i, '网页与 dsh 服务通信失败', '网络中断、登录过期或前后端插件版本不同都可能导致请求失败。',
+        '确认当前 dsh Web 服务可访问且账户仍已登录。', '若刚升级，重启对应 Web 服务并强制刷新页面。']
+    ]
+
+    function ErrorNotice({ message }) {
+      const ref = useRef(null)
+      const [, title, why, ...checks] = problems.find(([test]) => test.test(message)) ?? [
+        null, '连接操作未完成', '当前信息不足以确定唯一原因。',
+        '先核对原始错误、所选主机和高级设置。', '刷新状态，确认是否已经连接或提交任务。',
+        '需要反馈时，提供插件版本和脱敏后的报错。不要发送密码、私钥或带登录凭据的地址。']
+      return h('div', { role: 'status' },
+        button([h('span', { key: 'error' }, message), h('span', { key: 'help' }, '查看原因 ›')],
+          () => ref.current.showModal(), { className: 'message problem', 'aria-haspopup': 'dialog' }),
+        h('dialog', { ref, className: 'panel trust diagnosis', 'aria-label': '错误原因与排查',
+          onClose: e => e.stopPropagation(), onCancel: e => e.stopPropagation() },
+          box('line', box('badge', monitor(21)), h('strong', null, title)),
+          box('sub', box('message warn', message), box('field', '可能原因', h('span', null, why)),
+            box('field', '排查步骤', h('ol', null, ...checks.map(step => h('li', { key: step }, step))))),
+          box('bar', button('知道了', () => ref.current.close(), { className: 'primary' }))))
+    }
+
+    function LoginDialog({ challenge, decide }) {
+      const ref = useRef(null)
+      const user = useRef(null)
+      const password = useRef(null)
+      const secure = window.isSecureContext
+      useEffect(() => {
+        const dialog = ref.current
+        const input = password.current
+        dialog.showModal()
+        user.current?.select()
+        const timer = setTimeout(() => decide(false, true), challenge.expiresIn)
+        return () => { if (input) input.value = ''; clearTimeout(timer); dialog.close() }
+      }, [challenge])
+      function submit(e) {
+        e.preventDefault()
+        if (!secure || !password.current?.value || !user.current?.value.trim()) return
+        const credentials = { user: user.current.value.trim(), windowsPassword: password.current.value }
+        password.current.value = ''
+        decide(true, false, credentials)
+      }
+      return h('dialog', { ref, className: 'panel trust', 'aria-label': '配置 Windows 登录密钥',
+        onCancel: e => { e.preventDefault(); decide(false) } },
+        box('line', box('badge', monitor(21)), h('strong', null, '配置 Windows 登录密钥')),
+        h('dl', { className: 'facts' },
+          h('dt', null, '主机别名'), h('dd', null, challenge.name),
+          h('dt', null, 'RustDesk ID'), h('dd', null, challenge.rustdeskId)),
+        h('form', { className: 'sub', onSubmit: submit, autoComplete: 'off' },
+          secure ? h('label', { className: 'field' }, 'Windows 用户名', h('input', { ref: user, required: true,
+            defaultValue: challenge.user, maxLength: 63, spellCheck: false, autoComplete: 'off', placeholder: '普通本地账户' }))
+            : h(ErrorNotice, { message: '输入 Windows 密码需要通过 HTTPS 或 localhost 打开 dsh。' }),
+          secure && h('label', { className: 'field' }, 'Windows 账户密码',
+            h('input', { ref: password, type: 'password', required: true, maxLength: 512, autoComplete: 'off',
+              placeholder: 'Windows 登录密码，非 PIN 或 RustDesk 密码' })),
+          hint('主机指纹已核验。仅用密码登录一次，将专用公钥添加到该普通账户的 .ssh/authorized_keys。以后用密钥登录，不保存密码。'),
+          box('bar', button('取消', () => decide(false)),
+            secure && button('配置密钥并连接', undefined, { type: 'submit', className: 'primary' }))))
+    }
+
     function Password({ inputRef, busy }) {
       return box('secret',
         h('label', { className: 'field' }, 'RustDesk 设备密码',
@@ -159,7 +263,7 @@ window.__ModuleLoader__.load({
         field('Windows 用户', 'user', 'dshtest')),
       field('Linux SSH 私钥路径', 'identityFile', '/home/dev/.ssh/dsh_win11'),
       field('Linux 文件交换目录', 'exchangeDir', '/home/dev/project/vm-exchange'),
-      hint('请预先建立交换目录。首次连接会提示核对 SSH 主机指纹。编辑配置会解除使用该主机的对话绑定。'))),
+      hint('请预先建立交换目录。首次连接可使用 Windows 账户密码自动配置登录密钥。已有密钥可在上方填写路径。'))),
       hint(canConnect ? '连接会保存主机配置并进入 default 工作区。首次使用请核对高级设置。' : '打开未绑定主机的对话后可以直接连接。'),
       box('bar', button('取消', cancel, { className: 'plain', disabled: busy }),
         button('保存主机', undefined, { type: 'submit', value: 'save', className: canConnect ? 'push' : 'primary push', disabled: busy }),
@@ -186,24 +290,26 @@ window.__ModuleLoader__.load({
       }
       useEffect(() => cancelPending, [])
       function receive(value) {
-        const { trust, ...next } = value
+        const { trust, login, ...next } = value
         setSnapshot(next)
-        if (!trust) return
-        waiting.current = trust.token
+        const prompt = login ? { ...login, step: 'login' } : trust
+        if (!prompt) return
+        waiting.current = prompt.token
         if (!dialog.current || (layout && !dialog.current.open)) return cancelPending()
-        setChallenge(trust)
+        setChallenge(prompt)
       }
-      function decide(accept, expired = false) {
+      function decide(accept, expired = false, credentials) {
         const token = waiting.current
         if (!token) return
         setChallenge(null)
         if (expired) {
           cancelPending()
-          setNote({ error: true, text: '指纹确认已超时，请重新连接。' })
+          setNote({ error: true, text: '确认已超时，请重新连接。' })
           return
         }
         waiting.current = null
-        void run(accept ? 'trust' : 'cancelTrust', { token })
+        if (accept && credentials) void run('login', Object.assign(credentials, { token }))
+        else void run(accept ? 'trust' : 'cancelTrust', { token })
       }
       const { hosts, active } = snapshot
       const selected = hosts.find(t => t.name === key) ?? hosts.find(t => t.name === active?.name) ?? hosts[0]
@@ -250,7 +356,9 @@ window.__ModuleLoader__.load({
         setBusy(action)
         setNote(null)
         try {
-          const value = await api(action, sessionId, payload)
+          const response = api(action, sessionId, payload)
+          if (action === 'login') delete payload.windowsPassword
+          const value = await response
           receive(value)
           if (action === 'save') choose(payload.host.name)
           if (action === 'remove') choose('')
@@ -318,7 +426,7 @@ window.__ModuleLoader__.load({
           box('bar',
             button('刷新状态', () => run('list'), { className: 'plain', disabled: !!busy }),
             active ? button('断开 ' + active.name, () => run('disconnect'), { disabled: !!busy, className: 'push' })
-              : button(busy === 'auto' ? '正在连接…' : '连接', () => automatic(t),
+              : button(busy === 'login' ? '正在配置密钥…' : busy === 'auto' || busy === 'trust' ? '正在连接…' : '连接', () => automatic(t),
                 { className: 'push primary', disabled: !!busy || !sessionId || !project.trim() })),
           removing ? box('line', hint('仅移除主机配置，保留远端文件。'),
             button('取消', () => setRemoving(false), { disabled: !!busy }),
@@ -326,7 +434,7 @@ window.__ModuleLoader__.load({
             : box('line', button('移除主机', () => setRemoving(true), { className: 'plain warn', disabled: !!busy })))
       }
       return box(layout ? 'rdvm' : 'rdvm inline',
-        challenge && h(TrustDialog, { challenge, decide }),
+        challenge && h(challenge.step === 'login' ? LoginDialog : TrustDialog, { challenge, decide }),
         h(layout ? 'dialog' : 'section', { ref: dialog, className: 'panel', 'aria-label': 'RustDesk 连接',
           onClose: () => { cancelPending(); setChallenge(null); clearPassword(); setNote(null); setRemoving(false); setDraft(null) } },
           box('top', box('badge', monitor(21)), h('strong', null, 'RustDesk 连接'),
@@ -346,8 +454,8 @@ window.__ModuleLoader__.load({
               : box('sub', h('strong', null, busy ? '正在读取…' : '添加远程主机'),
                   hint('在当前对话中传输文件、构建和测试程序。请准备好 Windows 测试账户和 RustDesk ID。'),
                   box('line', button('添加第一台主机', create, { className: 'primary', disabled: !!busy }))),
-              (note || active?.lastError) && h('div', { role: 'status', className: 'message' + (failed ? ' warn' : '') },
-                note?.text ?? active.lastError)))))
+              note && !note.error && h('div', { role: 'status', className: 'message' }, note.text),
+              failed && h(ErrorNotice, { message: note?.error ? note.text : active.lastError })))))
     }
 
     function apply(ctx) {

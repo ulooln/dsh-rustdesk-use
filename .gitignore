@@ -37,3 +37,6 @@ view-*/
 lab-*/
 managed-*/
 dsh-vm-*/
+login-keys/
+ask-*/
+login-test-*/

@@ -26,12 +26,18 @@ export function rustdeskPeer(t, forUri = false) {
   return id + '@' + server + '?key=' + key
 }
 
+export function loginUser(user) {
+  if (typeof user !== 'string' || !/^[\p{L}\p{N}_][\p{L}\p{N}_. -]{0,62}$/u.test(user) || /[. ]$/.test(user))
+    throw new Error('请填写 Windows 本地账户名。')
+  return user
+}
+
 export function targetFor(table, key) {
   const name = identifier(key)
   if (!Object.hasOwn(table, name)) throw new Error('Unknown VM target')
   const t = table[name]
+  loginUser(t.user)
   if (!Number.isInteger(t.port) || t.port < 1024 || t.port > 65535 ||
-      !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}$/.test(t.user ?? '') ||
       typeof t.identityFile !== 'string' || !isAbsolute(t.identityFile) ||
       typeof t.exchangeDir !== 'string' || !isAbsolute(t.exchangeDir))
     throw new Error('请检查本地端口、Windows 用户及两个 Linux 绝对路径')
@@ -39,15 +45,27 @@ export function targetFor(table, key) {
   return { ...t, name }
 }
 
+export function sshBaseArgs(t) {
+  return [
+    '-F', 'none', '-T', '-p', String(t.port), '-l', loginUser(t.user),
+    '-o', 'HostKeyAlias=' + hostAlias(t), '-o', 'StrictHostKeyChecking=yes',
+    '-o', 'IdentitiesOnly=yes', '-o', 'ForwardAgent=no',
+    '-o', 'ClearAllForwardings=yes', '-o', 'ConnectTimeout=40',
+    '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3'
+  ]
+}
+
 export function sshArgs(t) {
   return [
-    '-F', 'none', '-T', '-p', String(t.port), '-l', t.user, '-i', t.identityFile,
-    '-o', 'HostKeyAlias=' + hostAlias(t), '-o', 'StrictHostKeyChecking=yes',
-    '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'ForwardAgent=no',
-    '-o', 'ClearAllForwardings=yes', '-o', 'ConnectTimeout=40',
-    '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
+    ...sshBaseArgs(t), '-i', t.identityFile, '-o', 'BatchMode=yes', '-o', 'PreferredAuthentications=publickey',
     '127.0.0.1', 'C:/DshVM/node.exe C:/DshVM/runner.mjs'
   ]
+}
+
+export function loginMethods(detail) {
+  if (/Host key verification failed|IDENTIFICATION HAS CHANGED|REVOKED/i.test(detail)) return
+  const match = /Permission denied \(([a-z0-9,@._-]+)\)\.?\s*$/i.exec(detail)
+  return match?.[1].toLowerCase().split(',')
 }
 
 export async function request(t, meta, data, signal) {
@@ -61,7 +79,10 @@ export async function request(t, meta, data, signal) {
       if (!err) return resolve(stdout)
       const detail = stderr.toString('utf8').trim().slice(-2400)
       const failure = new Error('SSH 连接或执行失败，远端结果未知。' + (detail || err.code || err.message))
-      if (err.code === 255) failure.unknownKey = unknownKeyType(detail, t)
+      if (err.code === 255) {
+        failure.unknownKey = unknownKeyType(detail, t)
+        failure.loginMethods = loginMethods(detail)
+      }
       reject(failure)
     })
     child.stdin.on('error', err => { if (err.code !== 'EPIPE') reject(err) })
