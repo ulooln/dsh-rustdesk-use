@@ -63,6 +63,14 @@ mkdir -p "$HOME/vm-exchange"
 
 ![首次配置普通测试账户的登录密钥](images/login.png)
 
+### 管理员账户确认
+
+测试程序确实需要管理员权限时，可以使用管理员账户。检测到 Windows 账户属于管理员组后，插件会先显示红色警告。确认按钮会锁定五秒，期间可以填写 Windows 账户密码。五秒结束后点击 **确认并配置管理员密钥**，公钥会写入 `%ProgramData%\ssh\administrators_authorized_keys`，这是 Windows OpenSSH 对管理员账户使用的共享授权文件。
+
+这条密钥可能让该机器上的其他管理员账户也能使用 SSH 登录。只有在专用测试机上确实需要管理员权限时才继续。取消、按 Esc 或连接中断都不会写入公钥。普通软件测试应使用普通测试账户。
+
+![管理员账户的红色五秒确认警告](images/admin-warning.png)
+
 ### 连接失败时自查
 
 点击红色错误消息或「查看原因」，可以看到原始错误、可能原因和排查步骤。按 Esc 或点击「知道了」返回连接设置。若主机指纹已确认但账户登录失败，请核对账户和登录方式，无需删除主机指纹记录。
@@ -79,7 +87,7 @@ mkdir -p "$HOME/vm-exchange"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.5.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.6.tgz"
 ```
 
 ### 检查侧栏入口
@@ -89,7 +97,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.5`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.6`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 

@@ -88,8 +88,9 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     if (JSON.stringify(profile(current)) !== JSON.stringify(profile(target))) throw new Error('主机配置已变化，请刷新')
   }
 
-  async function challenge(id, link, signal, type, candidate) {
+  async function challenge(id, link, signal, type, candidate, display) {
     const { target } = link
+    const shown = display ?? target
     await checkTarget(target)
     signal.throwIfAborted()
     const token = randomUUID()
@@ -99,7 +100,8 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     link.waiting = { type, token, candidate, cancel, timer, deadline: Date.now() + trustTimeout }
     link.managed?.signal.addEventListener('abort', cancel, { once: true })
     const common = { token, name: target.name, rustdeskId: target.rustdeskId, expiresIn: trustTimeout }
-    if (type === 'login') return { login: { ...common, user: target.user } }
+    if (type === 'login') return { login: { ...common, user: shown.user } }
+    if (type === 'admin') return { admin: { ...common, user: shown.user } }
     return { trust: { ...common, alias: candidate.alias, kind: candidate.kind, fingerprint: candidate.fingerprint } }
   }
 
@@ -184,7 +186,8 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     delete body.windowsPassword
     const link = pending.get(id)
     const waiting = link?.waiting
-    if (!waiting || waiting.token !== body.token || (body.action !== 'cancelTrust' && body.action !== waiting.type))
+    const expectedAction = waiting?.type === 'admin' ? 'adminLogin' : waiting?.type
+    if (!waiting || waiting.token !== body.token || (body.action !== 'cancelTrust' && body.action !== expectedAction))
       throw new Error('本次确认已失效，请重新连接。')
     stopWaiting(link) // Consume before awaiting anything, including another confirmation.
     if (body.action === 'cancelTrust') return discard(id, link)
@@ -192,13 +195,18 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
       if (Date.now() >= waiting.deadline) throw new Error('本次确认已超时，请重新连接。')
       const combined = AbortSignal.any([signal, shutdown.signal, link.abort.signal,
         link.managed?.signal ?? signal, AbortSignal.timeout(130000)])
-      if (waiting.type === 'login') {
+      if (waiting.type === 'login' || waiting.type === 'admin') {
         await checkTarget(link.target)
         combined.throwIfAborted()
         const target = { ...link.target, user: loginUser(body.user) }
-        const setup = enroll(home, target, password, combined)
+        const setup = enroll(home, target, password, combined, { allowAdmin: waiting.type === 'admin' })
         password = undefined
-        target.identityFile = await setup
+        try {
+          target.identityFile = await setup
+        } catch (err) {
+          if (err.adminAccount && waiting.type === 'login') return challenge(id, link, signal, 'admin', undefined, target)
+          throw err
+        }
         combined.throwIfAborted()
         return await openSession(id, link, combined, false, profile(target))
       }
@@ -221,7 +229,7 @@ export function createWorkspace(home, { send = request, tunnel = openTunnel, man
     if (action === 'save' || action === 'remove') {
       const key = identifier(body.host?.name)
       await serialize(() => change(key, action === 'save' ? body.host : null, body.createOnly))
-    } else if (action === 'trust' || action === 'login' || action === 'cancelTrust') {
+    } else if (action === 'trust' || action === 'login' || action === 'adminLogin' || action === 'cancelTrust') {
       Object.assign(result, await decide(id, body, signal))
     } else if (action === 'disconnect') {
       detach(id)

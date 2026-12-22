@@ -66,6 +66,9 @@ window.__ModuleLoader__.load({
 .rdvm .diagnosis li{padding-left:3px}
 .rdvm .diagnosis li+li{margin-top:7px}
 .rdvm .diagnosis li::marker{color:var(--vm-accent);font-weight:600}
+.rdvm .admin-warning{color:var(--vm-bad);background:color-mix(in srgb,currentColor 5%,transparent);border:1px solid color-mix(in srgb,currentColor 25%,transparent);border-radius:10px;padding:12px 14px;line-height:1.55}
+.rdvm .admin-warning strong{display:block;font-size:15px;margin-bottom:5px}
+.rdvm .admin-warning code{font:12px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}
 .rdvm .facts{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:baseline;gap:9px 16px;font-size:13px;margin:0;word-break:break-word}
 .rdvm .facts dt{color:var(--vm-muted)}
 .rdvm .facts dd{margin:0;white-space:normal;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
@@ -132,7 +135,7 @@ window.__ModuleLoader__.load({
       [/HTTPS|localhost 页面/i, '当前页面无法安全提交密码', '浏览器没有把当前地址识别为安全环境。',
         '通过 HTTPS 访问 dsh，或在主控机上通过 localhost 打开。', '确认地址属于你的 dsh 服务后再输入密码。'],
       [/管理员组|管理员共享/, '账户属于管理员组', 'Windows OpenSSH 默认让管理员共用授权文件。插件只写入普通账户自己的授权文件。',
-        '改用已授权的普通 Windows 本地测试账户。', '如需使用现有管理员密钥，在高级设置中选用已由管理员配置的私钥。'],
+        '如果确实要测试管理员权限，请重新连接并完成红色警告中的五秒确认。', '普通软件测试建议使用普通 Windows 本地测试账户。', '如需使用现有管理员密钥，在高级设置中选用已由管理员配置的私钥。'],
       [/未提供密码登录/, 'SSH 服务未提供密码登录', '目标主机只允许其他登录方式，插件无法用密码添加公钥。',
         '核对目标电脑与 Windows 用户名。', '请管理员确认该账户允许的 SSH 登录方式。若只允许密钥，在高级设置中选择已授权的私钥。'],
       [/未提供公钥登录/, 'SSH 服务未提供密钥登录', '目标账户没有可用的公钥认证方式，保存公钥也无法用于重连。',
@@ -221,6 +224,43 @@ window.__ModuleLoader__.load({
             secure && button('配置密钥并连接', undefined, { type: 'submit', className: 'primary' }))))
     }
 
+    function AdminDialog({ challenge, decide }) {
+      const ref = useRef(null)
+      const password = useRef(null)
+      const [remaining, setRemaining] = useState(5)
+      const secure = window.isSecureContext
+      useEffect(() => {
+        const dialog = ref.current
+        dialog.showModal()
+        const start = Date.now()
+        const tick = setInterval(() => setRemaining(Math.max(0, 5 - Math.ceil((Date.now() - start) / 1000))), 100)
+        const timer = setTimeout(() => setRemaining(0), 5100)
+        return () => { clearInterval(tick); clearTimeout(timer); if (password.current) password.current.value = ''; dialog.close() }
+      }, [challenge])
+      function submit(e) {
+        e.preventDefault()
+        if (!secure || remaining > 0 || !password.current?.value) return
+        const value = password.current.value
+        password.current.value = ''
+        decide(true, false, { user: challenge.user, windowsPassword: value }, 'adminLogin')
+      }
+      return h('dialog', { ref, className: 'panel trust', 'aria-label': '管理员账户警告',
+        onCancel: e => { e.preventDefault(); decide(false) } },
+        box('admin-warning', h('strong', null, '该账户属于管理员组'),
+          '管理员账户的 SSH 公钥会写入 Windows 的共享授权文件，可能允许同一台机器上的管理员账户使用该密钥。'),
+        h('p', null, '仅在确实需要管理员权限运行测试程序时继续。普通软件测试建议使用普通测试账户。'),
+        h('form', { className: 'sub', onSubmit: submit, autoComplete: 'off' },
+          secure && h('label', { className: 'field' }, 'Windows 账户密码',
+            h('input', { ref: password, type: 'password', required: true, maxLength: 512, autoComplete: 'off',
+              placeholder: 'Windows 登录密码，非 PIN 或 RustDesk 密码' })),
+          !secure && h(ErrorNotice, { message: '输入 Windows 密码需要通过 HTTPS 或 localhost 打开 dsh。' }),
+          h('small', null, '公钥会写入 ', h('code', null, '%ProgramData%\\ssh\\administrators_authorized_keys'),
+            '。插件不会替换现有条目。'),
+          box('bar', button('取消', () => decide(false)),
+            secure && button(remaining ? '请等待 ' + remaining + ' 秒…' : '确认并配置管理员密钥', undefined,
+              { type: 'submit', className: 'primary', disabled: remaining > 0 }))))
+    }
+
     function Password({ inputRef, busy }) {
       return box('secret',
         h('label', { className: 'field' }, 'RustDesk 设备密码',
@@ -290,15 +330,15 @@ window.__ModuleLoader__.load({
       }
       useEffect(() => cancelPending, [])
       function receive(value) {
-        const { trust, login, ...next } = value
+        const { trust, login, admin, ...next } = value
         setSnapshot(next)
-        const prompt = login ? { ...login, step: 'login' } : trust
+        const prompt = login ? { ...login, step: 'login' } : admin ? { ...admin, step: 'admin' } : trust
         if (!prompt) return
         waiting.current = prompt.token
         if (!dialog.current || (layout && !dialog.current.open)) return cancelPending()
         setChallenge(prompt)
       }
-      function decide(accept, expired = false, credentials) {
+      function decide(accept, expired = false, credentials, forcedAction) {
         const token = waiting.current
         if (!token) return
         setChallenge(null)
@@ -308,7 +348,7 @@ window.__ModuleLoader__.load({
           return
         }
         waiting.current = null
-        if (accept && credentials) void run('login', Object.assign(credentials, { token }))
+        if (accept && credentials) void run(forcedAction || 'login', Object.assign(credentials, { token }))
         else void run(accept ? 'trust' : 'cancelTrust', { token })
       }
       const { hosts, active } = snapshot
@@ -357,7 +397,7 @@ window.__ModuleLoader__.load({
         setNote(null)
         try {
           const response = api(action, sessionId, payload)
-          if (action === 'login') delete payload.windowsPassword
+          if (action === 'login' || action === 'adminLogin') delete payload.windowsPassword
           const value = await response
           receive(value)
           if (action === 'save') choose(payload.host.name)
@@ -434,7 +474,7 @@ window.__ModuleLoader__.load({
             : box('line', button('移除主机', () => setRemoving(true), { className: 'plain warn', disabled: !!busy })))
       }
       return box(layout ? 'rdvm' : 'rdvm inline',
-        challenge && h(challenge.step === 'login' ? LoginDialog : TrustDialog, { challenge, decide }),
+        challenge && h(challenge.step === 'login' ? LoginDialog : challenge.step === 'admin' ? AdminDialog : TrustDialog, { challenge, decide }),
         h(layout ? 'dialog' : 'section', { ref: dialog, className: 'panel', 'aria-label': 'RustDesk 连接',
           onClose: () => { cancelPending(); setChallenge(null); clearPassword(); setNote(null); setRemoving(false); setDraft(null) } },
           box('top', box('badge', monitor(21)), h('strong', null, 'RustDesk 连接'),

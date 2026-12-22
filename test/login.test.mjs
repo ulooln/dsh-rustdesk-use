@@ -64,6 +64,10 @@ test('isolated user keys are stable, separate from manual paths and derived from
   assert.ok(!script.includes('administrators_authorized_keys'))
   assert.throws(() => installScript(a.key + '\nfoo',target.name))
   assert.throws(() => installScript(a.key,"a'; exit"))
+  const admin = installScript(a.key, target.name, { admin: true })
+  assert.match(admin, /administrators_authorized_keys/)
+  assert.match(admin, /icacls\.exe/)
+  assert.doesNotMatch(admin, /DSH_ADMIN_ACCOUNT/)
 })
 
 async function fixture(t, { trusted = true, fail = '', methods = loginMethods(denial) } = {}) {

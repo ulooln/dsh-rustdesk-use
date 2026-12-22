@@ -56,15 +56,15 @@ export async function loginKey(home, target, signal) {
 
 // Only the validated public key and a restricted label enter this fixed script.
 // Do not grant access through the shared Windows administrators_authorized_keys.
-export function installScript(key, name) {
+export function installScript(key, name, { admin = false } = {}) {
   if (!publicKey.test(key)) throw new Error('SSH 公钥无效。')
   return [
     '& {',
     "$ErrorActionPreference = 'Stop'",
     "$identity = [Security.Principal.WindowsIdentity]::GetCurrent()",
-    "if ($identity.Groups.Value -contains 'S-1-5-32-544') { Write-Output 'DSH_ADMIN_ACCOUNT'; exit 3 }",
-    "$dir = Join-Path $env:USERPROFILE '.ssh'",
-    "$file = Join-Path $dir 'authorized_keys'",
+    admin ? "$dir = Join-Path $env:ProgramData 'ssh'" : "$dir = Join-Path $env:USERPROFILE '.ssh'",
+    admin ? "$file = Join-Path $dir 'administrators_authorized_keys'" : "$file = Join-Path $dir 'authorized_keys'",
+    admin ? '' : "if ($identity.Groups.Value -contains 'S-1-5-32-544') { Write-Output 'DSH_ADMIN_ACCOUNT'; exit 3 }",
     '[void][IO.Directory]::CreateDirectory($dir)',
     'foreach ($path in @($dir, $file)) {',
     "  if ((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected link' }",
@@ -86,6 +86,7 @@ export function installScript(key, name) {
     '    $stream.Write($bytes, 0, $bytes.Length)',
     '  }',
     '} finally { $stream.Dispose() }',
+    admin ? "  & icacls.exe $file /inheritance:r /grant:r 'Administrators:F' /grant:r 'SYSTEM:F' | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'Unable to protect administrators_authorized_keys' }" : '',
     "Write-Output 'DSH_KEY_READY'",
     '}', '', ''
   ].join('\r\n')
@@ -140,17 +141,20 @@ export function passwordArgs(target) {
     '127.0.0.1', 'powershell.exe -NoLogo -NoProfile -NonInteractive -Command -']
 }
 
-export async function setupLogin(home, target, password, signal) {
+export async function setupLogin(home, target, password, signal, { allowAdmin = false } = {}) {
   if (process.platform !== 'linux') throw new Error('自动配置登录密钥需要 Linux 端的 dsh Host。')
   const { identityFile, key } = await loginKey(home, target, signal)
-  const script = installScript(key, target.name)
+  const script = installScript(key, target.name, { admin: allowAdmin })
   const result = withAskpass(home, password, signal, env => new Promise((resolve, reject) => {
     const child = execFile('ssh', passwordArgs(target), {
       env: { ...process.env, ...env }, signal, timeout: 60000, maxBuffer: 65536, windowsHide: true
     }, (err, stdout, stderr) => {
       if (!err && stdout.trim() === 'DSH_KEY_READY') return resolve(identityFile)
-      if (stdout.trim() === 'DSH_ADMIN_ACCOUNT')
-        return reject(new Error('该账户属于管理员组。请改用普通测试账户，插件不会更改管理员共享授权。'))
+      if (stdout.trim() === 'DSH_ADMIN_ACCOUNT') {
+        const error = new Error('该账户属于管理员组。请确认后使用管理员共享授权。')
+        error.adminAccount = true
+        return reject(error)
+      }
       if (/Host key verification failed|IDENTIFICATION HAS CHANGED|REVOKED/i.test(stderr))
         return reject(new Error('SSH 主机指纹校验失败，已停止登录。请先核对目标主机。'))
       if (/Permission denied/i.test(stderr))
