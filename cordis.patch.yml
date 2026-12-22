@@ -1,0 +1,4 @@
+- insert:
+    - id: rustdesk-use
+      name: dsh-rustdesk-use
+      config: {}

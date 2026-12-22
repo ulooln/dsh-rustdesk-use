@@ -1,0 +1,149 @@
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
+import { mkdir, readFile, writeFile, rename, chmod, lstat } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { sha256 } from './wire.mjs'
+import { rustdeskPeer } from './transport.mjs'
+
+// Upstream v0.2.0 release digests. Never execute an unverified PATH lookup for rdcli.
+const assets = {
+  x64: ['amd64', 'bb7378807a7dc120ce62ddc8c6363c7f99acf16d98f4b721e3c2d9f1180e66eb'],
+  arm64: ['arm64', '4549eb26eec98895a140763a8222b7ee2dd6f26af6e68ac5f84f6eef2f221878']
+}
+
+export async function binary(home, signal, { platform = process.platform, arch = process.arch, download = fetch } = {}) {
+  if (platform !== 'linux' || !Object.hasOwn(assets, arch))
+    throw new Error('自动隧道需要 Linux x64 或 ARM64 的 dsh Host，当前平台可用手动隧道。')
+  const [cpu, digest] = assets[arch]
+  const dir = join(home, 'bin')
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const path = join(dir, 'rdcli-0.2.0-linux-' + cpu)
+  let bytes
+  try {
+    const info = await lstat(path)
+    if (!info.isFile() || info.nlink !== 1 || info.size > 16 * 1024 * 1024)
+      throw new Error('rdcli 本地文件异常，已拒绝启动。')
+    bytes = await readFile(path, { signal })
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err
+    const url = 'https://github.com/4nkitd/rustdesk-cli/releases/download/v0.2.0/rdcli-linux-' + cpu
+    try {
+      const resp = await download(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]) })
+      if (!resp.ok) throw new Error()
+      const chunks = []
+      let size = 0
+      for await (const chunk of resp.body) {
+        size += chunk.length
+        if (size > 16 * 1024 * 1024) throw new Error()
+        chunks.push(chunk)
+      }
+      bytes = Buffer.concat(chunks)
+    } catch {
+      signal.throwIfAborted()
+      throw new Error('下载 rdcli 失败。请检查 GitHub 网络访问，或按部署说明离线放置文件。')
+    }
+    if (sha256(bytes) !== digest) throw new Error('rdcli 下载校验失败，已拒绝启动。')
+    const temp = path + '.' + randomUUID()
+    await writeFile(temp, bytes, { flag: 'wx', mode: 0o700 })
+    await rename(temp, path)
+  }
+  if (sha256(bytes) !== digest) throw new Error('rdcli 文件与固定版本不符，已拒绝启动。')
+  await chmod(path, 0o700)
+  return path
+}
+
+async function option(name, signal) {
+  try {
+    const { stdout } = await promisify(execFile)('rustdesk', ['--option', name],
+      { timeout: 5000, maxBuffer: 4096, signal })
+    return stdout.trim()
+  } catch {
+    throw new Error('无法读取本机 RustDesk 网络设置，请明确选择官方公共或自建服务器。')
+  }
+}
+
+export async function serverArgs(t, signal, readOption = option) {
+  if (!t.serverMode || t.serverMode === 'default') {
+    const server = await readOption('custom-rendezvous-server', signal)
+    if (!server) throw new Error('未读到自建 ID 服务器。若使用公共服务，请在主机设置中明确选择「官方公共」。')
+    t = { ...t, serverMode: 'custom', server, publicKey: await readOption('key', signal) }
+  }
+  rustdeskPeer(t)
+  if (t.serverMode === 'public') return []
+  // Do not forward a public account's login to another rendezvous server.
+  return ['--server', t.server.includes(':') ? t.server : t.server + ':21116', '--key', t.publicKey, '--token=']
+}
+
+const genericFailure = 'RustDesk 隧道未能连接。请核对 ID、设备密码、服务器、被控端隧道权限及 SSH 设置。'
+function failure(line) {
+  if (/address already in use|bind 127\.0\.0\.1/i.test(line)) return '本地端口被占用，请关闭重复隧道或换一个端口。'
+  if (/wrong password|invalid password|password is wrong/i.test(line)) return 'RustDesk 设备密码错误，请重新输入。'
+  if (/login required|token|sign in/i.test(line)) return '服务器要求账户登录，请先在主控端登录 RustDesk。'
+  if (/permission|denied/i.test(line)) return '连接被拒绝，请检查被控端 TCP 隧道授权。'
+  if (/offline|not exist|not found/i.test(line)) return '远端未在线或 ID 不存在，请核对主机与服务器。'
+  return genericFailure
+}
+
+// rdcli binds before authenticating. Wait for its own exact readiness line, then let
+// the real SSH handshake and Windows runner response determine whether to attach.
+export async function startManaged(home, t, password, signal, deps = {}) {
+  if (typeof password !== 'string' || !password || password.includes('\0') || password.length > 512)
+    throw new Error('请填写 RustDesk 设备密码。')
+  const options = await serverArgs(t, signal, deps.option)
+  const program = await (deps.binary ?? binary)(home, signal)
+  signal.throwIfAborted()
+  const args = [...options, 'tunnel', t.rustdeskId, '-L', t.port + ':127.0.0.1:22']
+  const env = { HOME: homedir(), RDC_CONFIG: join(home, 'rdcli-empty.toml'), RDC_PASSWORD: password }
+  if (process.env.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME
+  let child
+  try {
+    child = (deps.spawn ?? spawn)(program, args, { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
+  } catch { throw new Error('无法启动已校验的 rdcli，请检查执行权限。') }
+  finally { delete env.RDC_PASSWORD; password = undefined }
+
+  return new Promise((resolve, reject) => {
+    let ready = false, closed = false, partial = '', problem
+    const lost = new AbortController()
+    const timer = setTimeout(() => finish('等待 RustDesk 监听超时。'), 12000)
+    const kill = () => { if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL') }
+    const cancel = () => finish('连接已取消。')
+    function finish(message) {
+      if (closed) return
+      closed = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', cancel)
+      process.removeListener('exit', kill)
+      kill()
+      lost.abort(new Error(message))
+      if (!ready) reject(new Error(message))
+    }
+    const handle = {
+      signal: lost.signal,
+      close: cancel,
+      error: () => problem || lost.signal.reason?.message || genericFailure
+    }
+    process.once('exit', kill)
+    signal.addEventListener('abort', cancel, { once: true })
+    child.on('error', () => finish('rdcli 启动失败，请检查系统架构和执行权限。'))
+    child.once('close', () => finish(problem || '自动隧道已退出，请重新连接。'))
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', text => {
+      const lines = (partial + text).split('\n')
+      partial = lines.pop().slice(-512)
+      for (const line of lines) {
+        if (!ready && !closed && line.trim() === 'listening on 127.0.0.1:' + t.port + ', forwarding to 127.0.0.1:22') {
+          ready = true
+          clearTimeout(timer)
+          signal.removeEventListener('abort', cancel)
+          resolve(handle)
+        } else if (line.trim()) {
+          problem = failure(line)
+          if (ready && line.startsWith('tunnel:')) finish(problem)
+        }
+      }
+    })
+    if (signal.aborted) cancel()
+  })
+}

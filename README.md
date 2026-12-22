@@ -1,0 +1,77 @@
+<p align="center"><img src="icon.svg" width="76" height="76" alt="DSH RustDesk Use"></p>
+
+# DSH RustDesk Use
+
+[English](README.en.md) · [下载测试版](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1) · [部署与连接](docs/setup.md) · [测试步骤](docs/testing.md) · [安全说明](SECURITY.md)
+
+在 Linux 上用 DeepSeek Harness 开发，把需要原生 Windows 的构建和测试交给另一台机器。你可以留在同一个 dsh 对话里，把程序传过去，在 Windows 上运行，再把测试报告取回来。
+
+> **v0.2.0-beta.1 · 实验性预发布**
+>
+> 适合在专用 Windows 测试机或可还原的虚拟机上试用。自动隧道还没有完成真实 Linux 到 Windows 的端到端验证。项目按需维护，暂不承诺持续更新、性能优化或长期兼容。
+
+![dsh 左侧栏的 Windows 主机面板，演示自建服务器设置](docs/images/sidebar.png)
+
+## 一轮测试如何进行
+
+| 在对话里做什么 | 工具 | 结果 |
+| --- | --- | --- |
+| 核对当前主机和工作区 | `vm_status` | 上次验证的主机名、Windows 版本和工作目录 |
+| 传入构建产物或源码压缩包 | `vm_push` | 远端文件路径、大小与 SHA-256 |
+| 执行原生 Windows 命令 | `vm_exec` | 任务 ID、退出码、标准输出与错误输出 |
+| 查上一次执行记录 | `vm_status` 加任务 ID | 已知任务状态，便于断线后核对 |
+| 取回日志或报告 | `vm_pull` | Linux 交换目录下的新文件 |
+
+插件连接已有主机，保留远端工作目录。每次执行都会启动独立的 PowerShell 5.1 进程。Linux 自带工具仍在本地执行。此版本不创建虚拟机，不管理快照，也不提供图形桌面操作。
+
+## 安装
+
+在 [GitHub Releases](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1) 下载下面两个文件和 `SHA256SUMS`。GitHub 自动生成的 Source code 压缩包适合查看源码。安装插件请选带版本号的 TGZ。
+
+| 文件 | 放在哪里 |
+| --- | --- |
+| `dsh-rustdesk-use-0.2.0-beta.1.tgz` | Linux 上运行 dsh Host 的机器 |
+| `dsh-rustdesk-use-windows-0.2.0-beta.1.zip` | Windows 测试机。内含运行器脚本，另需 Node.js |
+
+在准备长期保留的目录核验两个文件，然后安装到 Web profile 并重启 dsh。此安装方式会在 profile 中记录本地 TGZ 路径。请保留原文件，方便后续重装。
+
+```sh
+sha256sum -c SHA256SUMS
+dsh plugin --profile web add ./dsh-rustdesk-use-0.2.0-beta.1.tgz
+```
+
+能从本机 Git 读取仓库时，也可按 GitHub 标签安装插件。私有仓库需要已授权的账户，认证遇到问题时建议登录 GitHub 下载 TGZ。Windows 端仍需部署一次。
+
+```sh
+dsh plugin --profile web add github:ulooln/dsh-rustdesk-use#v0.2.0-beta.1
+```
+
+1. 按 [部署指南](docs/setup.md) 配好 Windows 普通测试账户、OpenSSH 公钥、运行器和 Linux 交换目录。
+2. 打开一个 dsh 对话，选择左侧栏 **Windows 主机 → 添加主机**。核对服务器与高级设置，输入设备 ID 和密码后点击 **连接**。
+3. 核对界面返回的主机名和工作区，先做下面的无写入命令测试。每次批准时请检查实际目标和命令。
+
+> 用 vm_status 核对目标，用 vm_exec 在远端执行 `[Environment]::OSVersion.VersionString`，告诉我主机名、系统版本和退出码。如果失败就停下来，不要在本地重试。
+
+<details>
+<summary>查看公共服务器连接面板</summary>
+
+![公共服务器连接表单，隔离测试环境使用演示数据](docs/images/quick-connect.png)
+
+</details>
+
+## 连接方式与限制
+
+- **自动模式**支持 Linux x64 和 ARM64。首次使用从 GitHub 下载并校验第三方 [rdcli v0.2.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.2.0)。设备密码通过子进程环境变量传入。公共服务器可能要求已登录的 RustDesk 账户。
+- **手动模式**使用 RustDesk 客户端建立 TCP 隧道。只保存主机设置，展开「手动隧道」即可使用已有映射，无需给插件输入设备密码。
+- **文件和任务**每次传输一个文件，最大 64 MiB。命令默认超时 120 秒，上限 900 秒。每路输出保留末尾 24 KiB。需要完整输出时，请写文件后下载。
+- **适用范围**声明的 dsh 版本下限是 `0.2.2-rc.5`。目前只在这一版的隔离 Web 环境验证过侧栏和配置接口。未逐版测试新版 dsh。插件和运行器要求 Node.js 22 或更新，开发验证使用 Node.js 24。
+
+远端 PowerShell 继承 Windows 账户权限。请勿连接存有生产凭据的机器。了解 [密码和输出的处理方式](SECURITY.md) 以及 [外部依赖](THIRD_PARTY.md)。
+
+## 反馈和许可
+
+请在 [Issues](https://github.com/ulooln/dsh-rustdesk-use/issues) 提供脱敏后的版本、复现步骤和实际结果。安全问题请按 [安全说明](SECURITY.md) 私下报告。
+
+[MIT](LICENSE) · ulooln · [更新记录](CHANGELOG.md) · [重新打包](docs/releasing.md)
+
+本项目为独立社区插件。

@@ -1,0 +1,57 @@
+name: 测试版问题反馈
+description: 反馈安装、连接、文件传输或命令执行问题
+title: "[Beta] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请勿粘贴真实 ID、密码、密钥、服务器地址、完整日志或未经检查的截图。
+        安全问题请按 [安全说明](https://github.com/ulooln/dsh-rustdesk-use/security/policy) 私下报告。
+  - type: input
+    id: version
+    attributes:
+      label: 插件与 dsh 版本
+      placeholder: v0.2.0-beta.1 / dsh Web 0.2.2-rc.5
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 两端环境
+      description: 请提供 Linux 发行版及架构、Windows 版本、两端 Node.js 版本和 RustDesk 版本。未知项可留空。
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 连接方式
+      options:
+        - 尚未连接
+        - 自动隧道
+        - 手动隧道
+        - 两种模式均可复现
+    validations:
+      required: true
+  - type: dropdown
+    id: server
+    attributes:
+      label: 服务器设置
+      options:
+        - 官方公共
+        - 自建服务器
+        - 跟随客户端
+        - 不适用
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 从哪个步骤开始出现异常？请使用示例值替代真实主机信息。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 预期与实际结果
+      description: 可附脱敏后的错误片段和退出码。
+    validations:
+      required: true

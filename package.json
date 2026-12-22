@@ -1,0 +1,81 @@
+{
+  "name": "dsh-rustdesk-use",
+  "version": "0.2.0-beta.1",
+  "description": "Use a Windows test workspace from a DeepSeek Harness chat through a RustDesk TCP tunnel and SSH.",
+  "author": "ulooln",
+  "license": "MIT",
+  "homepage": "https://github.com/ulooln/dsh-rustdesk-use#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ulooln/dsh-rustdesk-use.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ulooln/dsh-rustdesk-use/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "rustdesk",
+    "windows",
+    "powershell",
+    "remote-testing"
+  ],
+  "icon": "./icon.svg",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "workspace.mjs",
+    "transport.mjs",
+    "managed.mjs",
+    "wire.mjs",
+    "runner.mjs",
+    "cordis.patch.yml",
+    "targets.example.json",
+    "icon.svg",
+    "locale/en.json",
+    "locale/zh.json",
+    "README.md",
+    "README.en.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "THIRD_PARTY.md",
+    "docs/setup.md",
+    "docs/testing.md",
+    "docs/releasing.md",
+    "docs/images/sidebar.png",
+    "docs/images/quick-connect.png"
+  ],
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.5"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    }
+  },
+  "dsh": {
+    "client": {
+      "platform": "web"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/managed.test.mjs test/vm.test.mjs"
+  }
+}

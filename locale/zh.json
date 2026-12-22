@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "RustDesk Use · Windows 测试工作区",
+    "description": "在同一个 dsh 对话里连接 Windows 测试机，传输文件、运行 PowerShell 构建与测试，并取回结果。"
+  }
+}

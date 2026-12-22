@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "RustDesk Use · Windows workspaces",
+    "description": "Connect a DSH conversation to a Windows test machine over RustDesk. Transfer files, run PowerShell and retrieve test results."
+  }
+}
