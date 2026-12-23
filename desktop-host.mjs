@@ -1,0 +1,44 @@
+import { spawn } from 'node:child_process'
+import { Duplex } from 'node:stream'
+import { sshBaseArgs } from './transport.mjs'
+import { desktopPort, pairChannel } from './desktop-channel.mjs'
+
+// OpenSSH direct-tcpip uses the verified host and account from this link.
+// No desktop credentials, pairing code or test command appears in argv.
+export async function pairDesktop(target, project, code, signal, launch = spawn) {
+  signal.throwIfAborted()
+  if (typeof code !== 'string' || !/^[0-9a-f]{32}$/i.test(code)) throw new Error('请输入桌面助手显示的 32 位一次性配对码。')
+  const child = launch('ssh', [...sshBaseArgs(target), '-i',target.identityFile,'-o','BatchMode=yes',
+    '-o','PreferredAuthentications=publickey','-W','127.0.0.1:' + desktopPort,'127.0.0.1'],
+    {windowsHide:true, stdio:['pipe','pipe','pipe']})
+  let log = '', channel
+  const stream = Duplex.from({ readable:child.stdout, writable:child.stdin })
+  stream.on('error', () => {})
+  child.stdin.on('error', () => stream.destroy())
+  child.stderr.on('data', chunk => { log = (log + chunk).slice(-1500) })
+  child.once('error', () => stream.destroy())
+  child.once('exit', () => { stream.destroy(); channel?.close() })
+  function stop() {
+    stream.destroy()
+    if (child.exitCode === null && !child.killed) child.kill()
+  }
+  try {
+    channel = await pairChannel(stream, code, signal)
+    channel.signal.addEventListener('abort',stop,{once:true})
+    const {meta} = await channel.request({op:'open',project},undefined,signal)
+    signal.throwIfAborted()
+    if (meta.state === 'blocked') throw Object.assign(new Error(meta.message),{blocked:true})
+    if (meta.state !== 'ready' || meta.os !== 'Windows' || !meta.root || !meta.user ||
+        !Number.isInteger(meta.sessionId) || meta.sessionId <= 0 || meta.interactive !== true)
+      throw new Error('Invalid desktop')
+    return {...channel, machine:{user:meta.user, root:meta.root, hostname:meta.hostname, sessionId:meta.sessionId}}
+  } catch (err) {
+    channel?.close()
+    stop()
+    signal.throwIfAborted()
+    if (err.blocked) throw err
+    if (/administratively prohibited/i.test(log))
+      throw new Error('SSH 账户不允许转发至本机桌面助手，请核对 OpenSSH 的 AllowTcpForwarding 和 PermitOpen。')
+    throw new Error('桌面配对失败。请检查 SSH 转发权限，确认桌面助手正在等待配对，并使用新的配对码。')
+  }
+}

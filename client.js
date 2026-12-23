@@ -98,6 +98,7 @@ window.__ModuleLoader__.load({
 .rdvm .access{display:grid;gap:8px;border-top:1px solid var(--vm-line);padding-top:12px;font-size:13px}
 .rdvm .access .segment{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
 @media(max-width:500px){.rdvm .access .segment{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.rdvm .access .segment.execution{grid-template-columns:1fr 1fr}
 .rdvm .access .line small{font-size:12px}
 .rdvm .access>button{justify-self:start}
 .rdvm .code{font-size:12px;font-family:ui-monospace,monospace;letter-spacing:0}
@@ -288,6 +289,9 @@ window.__ModuleLoader__.load({
         '确认两端使用相同的公共或自建服务器。', '自建服务请核对 hbbs 地址和服务器公钥。跟随客户端时确认本机能读取网络设置。'],
       [/rdcli|自动隧道需要 Linux|自动配置登录密钥需要 Linux/i, '主控端组件不可用', '自动连接依赖 Linux 环境和对应架构的工具，下载或执行权限可能受限。',
         '确认 dsh Host 的系统、架构和执行权限。', '若下载或校验失败，请按部署指南核对固定版本和文件摘要。'],
+      [/桌面配对|桌面助手|交互桌面|配对码|输入桌面/, '检查交互桌面', '桌面测试需要另一个已登录的普通 Windows 账户及其可用的输入桌面。',
+        '在桌面账户中运行测试助手，解锁并保持该桌面处于活动状态。', '在助手窗口按 P 并回车，再把新配对码粘贴到本面板。',
+        '确认 SSH 服务允许该 SSH 账户转发到 127.0.0.1:49579。无需向局域网开放此端口。'],
       [/远程操作权限|审批策略|授权本次连接|连接已变化/, '检查工作区授权', '同一工作区的对话共享本次连接的授权。实际操作仍受各自的 dsh 权限限制，never 会阻止逐次审批。',
         '刷新状态并核对当前对话的 dsh 权限模式。', '需要逐次审批时，请切换到「工作区内修改」等支持审批的模式。'],
       [/确认已|配置已变化|正在连接|没有绑定|dsh 工作区/, '检查工作区连接', '同一 dsh 工作区中的对话共用连接。首次登录或指纹确认只能在发起连接的对话中完成。',
@@ -482,6 +486,46 @@ window.__ModuleLoader__.load({
         canConnect && button(busy === 'auto' ? '正在连接…' : '连接', undefined, { type: 'submit', value: 'auto', className: 'primary', disabled: !!busy })))
     }
 
+    function ExecutionMode({ active, host, busy, run }) {
+      const [editing, setEditing] = useState(false)
+      const code = useRef(null)
+      const { revision, scope, canWorkspace } = active.access
+      const desktop = active.desktop
+      const paired = !!desktop?.connected
+      const disabled = !!busy || !canWorkspace
+      function submit(event) {
+        event.preventDefault()
+        const value = code.current.value.trim()
+        code.current.value = ''
+        if (!window.isSecureContext || disabled || !value) return
+        setEditing(false)
+        run('execution', { mode:'desktop', scope, revision, code:value })
+      }
+      return box('access',
+        box('line', h('strong', null, '执行环境'),
+          h('small', { className:'push' }, busy === 'execution' ? '正在切换…' :
+            paired ? '交互桌面 · Session ' + desktop.sessionId : desktop ? '桌面已断开' : 'SSH 命令 · ' + host.user)),
+        box('segment execution', button('SSH 命令', () => {
+          setEditing(false)
+          if (desktop) run('execution', { mode:'ssh', scope, revision })
+        }, { 'aria-pressed': !desktop && !editing, disabled:!!busy }),
+        button('交互桌面', () => setEditing(!editing), {
+          'aria-pressed': !!desktop || editing, disabled:disabled || paired,
+          title: !canWorkspace ? '请在完全权限或工作区内修改的主对话中操作' : undefined })),
+        editing && (window.isSecureContext ? h('form', { className:'sub', onSubmit:submit },
+          hint('首次使用时，在另一 Windows 账户的桌面运行 Install-Desktop.cmd。登录后，在助手窗口按 P 并回车，生成两分钟有效的配对码。'),
+          h('label', { className:'field' }, '一次性配对码',
+            h('input', { ref:code, type:'password', autoComplete:'off', maxLength:32, pattern:'[0-9a-fA-F]{32}',
+              required:true, autoFocus:true, placeholder:'仅在此处粘贴，不要发到对话里' })),
+          hint('配对后，同一工作区的对话都使用桌面账户。原有文件不会复制，完整授权将清除。桌面命令可操作界面，不受写入沙箱限制。'),
+          box('line', button('取消', () => setEditing(false), { disabled:!!busy }),
+            button('配对并切换', undefined, { type:'submit', className:'primary', disabled }))) :
+          hint('请使用 HTTPS 或 localhost 打开 dsh 后再配对。')),
+        !editing && (paired ? hint('当前账户 ' + desktop.user + '。切回 SSH 将结束配对并清除完整授权。')
+          : desktop ? hint('不会自动切回 SSH。请选择交互桌面重新配对，或手动切回 SSH 命令。')
+          : hint('命令行测试使用 SSH。窗口、键鼠或输入法测试请选择交互桌面。')))
+    }
+
     function GrantDialog({ host, active, workspace, cancel, confirm }) {
       const ref = useRef(null)
       useEffect(() => {
@@ -496,7 +540,7 @@ window.__ModuleLoader__.load({
         h('dl', { className: 'facts' },
           h('dt', null, 'dsh 工作区'), h('dd', null, workspace.title),
           h('dt', null, '主机'), h('dd', null, host.name + ' · ' + active.hostname),
-          h('dt', null, 'Windows 用户'), h('dd', null, host.user),
+          h('dt', null, active.desktop ? '桌面账户' : 'Windows 用户'), h('dd', null, active.desktop?.user ?? host.user),
           h('dt', null, '远端目录'), h('dd', null, active.root),
           h('dt', null, '本地工作区'), h('dd', null, workspace.path),
           h('dt', null, '本地交换目录'), h('dd', null, host.exchangeDir)),
@@ -520,7 +564,7 @@ window.__ModuleLoader__.load({
             title: id === 'ask' && policy === 'never' ? '当前对话禁止审批弹窗'
               : id === 'workspace' && !canWorkspace ? '需使用工作区内修改或完全权限的主对话' : undefined }))),
         h('small', { className: effect === 'authorized' ? 'ok' : undefined }, message),
-        effect === 'workspace' && hint('首次运行命令会自动部署 dsh 写入沙箱。文件传输可用本地 dsh 工作区，区外交换目录需审批。'),
+        effect === 'workspace' && !active.desktop && hint('首次运行命令会自动部署 dsh 写入沙箱。文件传输可用本地 dsh 工作区，区外交换目录需审批。'),
         granted ? button('撤销授权', () => change('revoke'), { disabled: !!busy, className: 'warn' })
           : canGrant && button('授权本次连接', () => setReview(true), { disabled: !!busy, className: 'primary' }),
         review && h(GrantDialog, { host, active, workspace, cancel: () => setReview(false),
@@ -622,6 +666,7 @@ window.__ModuleLoader__.load({
         try {
           const response = api(action, sessionId, action === 'list' ? payload : { ...payload, expectedWorkspaceId })
           if (action === 'login' || action === 'adminLogin') delete payload.windowsPassword
+          if (action === 'execution') delete payload.code
           const value = await response
           receive(value)
           if (action === 'save') choose(payload.host.name)
@@ -630,7 +675,7 @@ window.__ModuleLoader__.load({
           if (action === 'disconnect') setNote({ text: active.automatic ? '已断开当前工作区的连接并关闭自动隧道。Windows 文件已保留。' : '已断开当前工作区的连接。请在 RustDesk 中关闭不再使用的手动隧道。' })
           if (action === 'list' && value.active) setKey(value.active.name)
         } catch (err) {
-          if (action === 'access') {
+          if (action === 'access' || action === 'execution') {
             // Another tab may have changed the shared setting. Refresh, never replay.
             try { receive(await api('list', sessionId)) } catch { /* keep the original error */ }
           }
@@ -671,7 +716,7 @@ window.__ModuleLoader__.load({
           ['dsh 工作区', workspace ? h('span', null, workspace.title, hint(workspace.path)) : '尚未选择'],
           ['RustDesk ID', t.rustdeskId],
           ['服务器', t.serverMode === 'custom' ? t.server : modes[t.serverMode]],
-          ['Windows 用户', t.user], ['文件交换目录', t.exchangeDir],
+          [here && active.desktop ? 'SSH 账户' : 'Windows 用户', t.user], ['文件交换目录', t.exchangeDir],
           ['运行时来源', t.runtimeSource === 'windows' ? 'Windows 直接下载' : 'SSH 上传'],
           ['Windows 运行器', here && active.runner ? active.runner.path + (active.runner.installed ? ' · 已部署' : ' · 已复用') : t.runnerDir || '自动选择']
         ]
@@ -680,6 +725,9 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'sub' },
           box('line', h('strong', null, t.name), button('复制连接 ID', copy, { className: 'push plain' }),
             button('编辑', () => { setDraft({ ...t }); setNote(null); setRemoving(false) }, { disabled: !!busy })),
+          here && visible && active.access && h(ExecutionMode, {
+            key: 'execution-' + active.access.revision, active, host: t, busy, run
+          }),
           here && active.access && h(RemoteAccess, {
             key: active.access.revision, active, workspace, host: t, busy, run
           }),

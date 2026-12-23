@@ -1,12 +1,19 @@
 # DSH RustDesk Use · Windows 测试端
 
-这是 DSH RustDesk Use 的 Windows 端脚本。请仅在已获授权的测试机上部署。项目按需维护，尚未完成真实跨主机联调。
+此包用于专用的 Windows x64 或 ARM64 测试机。脚本来自同一版本，请完整解压到只有测试用户及受信管理员能写入的位置。包内不含 Node.js 可执行文件。
 
-1. 准备一台运行 RustDesk 的 Windows 测试机，允许获准的 TCP 隧道连接。为普通本地测试账户配置 OpenSSH Server。自动配置登录密钥需要允许该用户使用密码和公钥登录。若只允许密钥登录，请使用已授权的密钥。管理员账户只在确实需要时使用，确认后公钥会进入 Windows 的共享管理员授权文件。主控端隧道目标为 `127.0.0.1:22`。
-2. 使用 beta.13 时，保持 Windows PowerShell 5.1 可用，插件会在 SSH 登录后自动部署。默认安装在 `%USERPROFILE%\DshVM\runtime`，可在主机高级设置里指定目录。若要手动安装，将 `runner.mjs` 和 `wire.mjs` 以及匹配 Windows 架构的官方 Node.js 22 或 24 的 `node.exe` 一起放入设置的目录。脚本包不含 Node.js 可执行文件。
-3. 自动部署需要测试账户能创建目录和写入缺失文件。请使用仅受信账户可写的专用目录。如果由管理员手动预装，测试账户对这三个文件仅需读取和执行权限。运行器由 SSH 按次调用，不需要单独启动服务或添加入站端口。
-4. 在 Linux 的 dsh 对话里连接。首次连接时，在可信的 Windows 控制台运行指纹弹窗中显示的命令。两边 SHA256 指纹完全一致后点击「信任并连接」，再核对实际主机名和 Windows 版本。
-5. 工作目录位于 `%USERPROFILE%\DshVM\work\<工作区>`，任务记录位于其下的 `_dsh_results`。断开不会清理文件或保证远端程序终止。请勿在命令和输出中放入密码或密钥。
+## SSH 账户 A
+
+RustDesk TCP 隧道的目标仍为 `127.0.0.1:22`。用普通测试账户配置 Windows OpenSSH Server，首次连接时通过可信控制台核对主机指纹。保留 Windows PowerShell 5.1。插件会在 SSH 连接时自动检查并部署运行器，默认目录为 `%USERPROFILE%\DshVM\runtime`。若要手动预装，请把 `runner.mjs`、`wire.mjs` 和对应架构的官方 Node.js 22 或更新版 `node.exe` 放入面板指定的专用目录。只跑命令行任务，无需安装助手。
+
+## 桌面账户 B（可选）
+
+1. 用另一个普通测试账户登录同一台 Windows 的桌面。B 无需 SSH 密钥或管理员权限。让 SSH 账户 A 通过已获准的转发访问本机 `127.0.0.1:49579` 即可。请勿对外开放该端口。
+2. 在 B 下运行 `Install-Desktop.cmd`，核对提示后输入 `YES`。脚本将助手安装到 `%LOCALAPPDATA%\DshDesktop`，为 B 创建登录启动快捷方式 `DSH Desktop Tests.lnk`，并立即打开助手终端。更新前请在旧助手里输入 `Q` 并回车。
+3. 安装优先使用 `%ProgramFiles%\nodejs\node.exe`（22 或更新）。缺少时从 nodejs.org 下载固定的 Node.js 24.22.1 并校验 SHA-256。离线时，可将同版本同架构的官方 `node.exe` 放到 `Install-Desktop.cmd` 同目录。若组织策略限制 PowerShell 脚本，请联系管理员，也可在已安装 Node.js 的受信目录中手动运行 `node .\desktop-helper.mjs`，手动方式不配置登录启动。
+4. 用 A 连接后，在 B 的助手窗口输入 `P` 并回车。把两分钟内有效的一次性配对码填到 dsh 的「RustDesk 连接 → 执行环境 → 交互桌面」，点击「配对并切换」。仅使用受信的 HTTPS 或 localhost 页面。不要把配对码发到对话里。
+5. 核对面板中显示的 B 账户和会话号，按需重新授权。桌面命令可操作 B 的界面和文件，请保持桌面解锁，不要在该账户存放凭据。两个账户各自使用自己的 `%USERPROFILE%\DshVM\work\<工作区>`，文件需分别上传。任务保存在 `_dsh_results`。
+6. 输入 `D` 并回车断开配对，输入 `Q` 并回车退出。运行 `Remove-Desktop.cmd` 可取消本账户的登录启动。程序和测试数据会保留。断开不保证已经启动的程序终止。
 
 [完整部署指南](https://github.com/ulooln/dsh-rustdesk-use/blob/main/docs/setup.md) · [安全说明](https://github.com/ulooln/dsh-rustdesk-use/blob/main/SECURITY.md)
 

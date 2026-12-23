@@ -73,7 +73,11 @@ def main():
                   "workspace.mjs", "transport.mjs", "managed.mjs", "deploy.mjs", "locale/zh.json", "locale/en.json"):
         if entry not in plugin:
             raise ValueError(f"Missing plugin file: {entry}")
-    windows = {name: plugin[name] for name in ("runner.mjs", "wire.mjs", "LICENSE")}
+    windows = {name: plugin[name] for name in (
+        "runner.mjs", "wire.mjs", "desktop-channel.mjs", "desktop-helper.mjs",
+        "desktop-setup.ps1", "Install-Desktop.cmd", "Remove-Desktop.cmd", "LICENSE")}
+    for script in ("Install-Desktop.cmd", "Remove-Desktop.cmd"):
+        windows[script] = windows[script].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
     windows["README.md"] = read_source("docs/windows.md")
     assets = {
         f"dsh-rustdesk-use-{version}.tgz": plugin_archive(plugin),

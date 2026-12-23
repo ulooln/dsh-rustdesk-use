@@ -118,5 +118,10 @@ export function connectionAccess(sessions, policyOf, signal) {
     return { recheck, confined: workspace && !outside, canAsk: info.policy === 'ask' }
   }
 
-  return { describe, change, authorize, invalidate }
+  function retarget() {
+    // A grant for one Windows account cannot be reused on another account.
+    state = setting(state.mode)
+  }
+
+  return { describe, change, authorize, invalidate, retarget }
 }

@@ -6,6 +6,7 @@
 
 | 项目 | 本版证据 |
 | --- | --- |
+| 交互桌面 | 本机交互桌面下经助手运行 PowerShell，创建 WinForms 文本框句柄并核对会话号、二进制往返、退出码和任务记录。真实 dsh Web 与 OpenSSH 客户端通过回环测试 SSH 服务配对并从模拟侧聊执行 Get-Date。锁屏和权限切换使用模拟状态。不同 Windows 账户及真实 RustDesk 路径仍待实机验证 |
 | Windows PowerShell、中文和二进制文件、退出码、超时、重新读取任务 | 本机真实 Windows 子进程 |
 | Windows 运行器启动 | 本机回环 OpenSSH 客户端与隔离测试服务，通过 cmd.exe 在临时目录分别测试缺少运行器和文件齐全两种情况，核对退出码 1、中文路径错误及成功时的 ready 响应 |
 | 运行器自动部署 | 本机回环 SSH 测试首次传输三个文件、重连复用、缺失单文件时补传和二进制文件往返。Windows PowerShell 测试自定义中文和空格目录、传输校验失败后的恢复和冲突保护。x64 下载与缓存已验证，ARM64 仅模拟架构选择 |
@@ -43,6 +44,13 @@
 2. 切换到同工作区的另一个完全权限对话或可调用工具的侧聊。无参数 `vm_status` 应显示 `access.granted` 为 `true`，用 `vm_exec` 运行 `Get-Date` 应无需再次授权。
 3. 从同区另一对话撤销授权，确认原对话无法继续免审批执行。在主对话重新授权，断开再连接同一主机，检查 `access.granted` 为 `false`。
 
+## 验证交互桌面
+
+1. 按[部署指南](setup.md#交互桌面测试)使用两个账户。先记下默认 SSH 模式的 `vm_status.root`。配对后核对 `desktop.user`、`desktop.sessionId` 和新的 `root`。检查旧完整授权已清除。
+2. 在 B 中上传一个测试文件。用 `vm_exec` 执行 `whoami; [Environment]::UserInteractive; [Diagnostics.Process]::GetCurrentProcess().SessionId`，核对 B、`True` 和面板中的会话号。用 `vm_pull` 取回测试结果。
+3. 锁定 B 的桌面再提交一个无副作用的桌面命令，预期环境阻塞。解锁后再测试窗口和输入法。环境阻塞时不能据此判断待测程序失败。
+4. 在 B 中输入 `D` 并回车，检查新命令未改到 A 执行。手动切回 SSH 后核对路径和权限。断开重连，确认旧配对码不能重复使用。
+
 ## 实际项目验证
 
 要比较 Windows 10、Windows 11 或不同运行库版本，用同一份构建产物和不同工作区。先记录输入摘要，完成后再核对系统、架构、输出和日志。以下示例假设已经通过 `vm_push` 上传 `app.zip`，压缩包根目录包含支持 `--version` 的 `app.exe`，且该工作区尚无 run 目录。
@@ -75,5 +83,7 @@ npm test
 ```
 
 可选的 Windows 沙箱测试从 `VM_TEST_KOFFI_DIR` 读取通过 `npm pack @koromix/koffi-win32-x64@3.1.1 @koromix/koffi-win32-arm64@3.1.1 --ignore-scripts` 预先下载的两个官方 TGZ。测试只对临时目录设置工作区 ACL，未提供压缩包时跳过依赖它的用例。
+
+在已解锁的普通 Windows 测试桌面中设置 `VM_TEST_DESKTOP=1` 可运行原生交互桌面测试。它使用临时工作区，不注册登录启动。
 
 测试不需要真实 RustDesk 密码，也不主动连接任何测试主机。

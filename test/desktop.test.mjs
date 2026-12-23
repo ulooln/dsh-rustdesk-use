@@ -1,0 +1,201 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { connect } from 'node:net'
+import { once } from 'node:events'
+import { setTimeout as wait } from 'node:timers/promises'
+import { mkdtemp, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { desktopBlock, desktopState, serveDesktop } from '../desktop-helper.mjs'
+import { pairingCode, listenForPair, pairChannel } from '../desktop-channel.mjs'
+import { pairDesktop } from '../desktop-host.mjs'
+import { encode } from '../wire.mjs'
+import { handle } from '../runner.mjs'
+import { createWorkspace } from '../workspace.mjs'
+import { registry } from './registry.mjs'
+
+const home=()=>mkdtemp(join(resolve(process.env.VM_TEST_DIR||tmpdir()),'lab-desktop-'))
+const signal=new AbortController().signal
+const active={interactive:true,active:true,sessionId:1,user:'LAB\\desktop',elevated:false}
+
+test('noninteractive, locked, elevated and unverifiable desktops fail closed',()=>{
+  assert.equal(desktopBlock(active),undefined)
+  for(const change of [{sessionId:0},{interactive:false},{active:false},{user:''},{elevated:true},{active:undefined}])
+    assert.match(desktopBlock({...active,...change}),/环境阻塞/)
+  assert.match(desktopBlock(null),/环境阻塞/)
+})
+
+async function listen(t,options={}) {
+  const code=pairingCode()
+  const server=await listenForPair(code,socket=>serveDesktop(socket,options),()=>{},{port:0,ttl:15000})
+  t.after(server.stop)
+  async function enter(secret=code) {
+    const stream=connect(server.port,'127.0.0.1')
+    t.after(()=>stream.destroy())
+    const client=await pairChannel(stream,secret,AbortSignal.timeout(4000))
+    t.after(client.close)
+    return (op,extra={},data)=>client.request({op,project:'demo',...extra},data,signal)
+  }
+  return {enter,port:server.port}
+}
+
+test('single-use desktop pairing rejects wrong keys, cross-project input, protected paths and locked executions',async t=>{
+  let calls=0, state=active
+  const {enter,port}=await listen(t,{inspect:async()=>state,run:async({meta,data})=>{
+    calls++
+    return encode({state:'ready',os:'Windows',root:'test',op:meta.op},data)
+  }})
+  await assert.rejects(enter(pairingCode()))
+  assert.equal(calls,0)
+  const request=await enter()
+  const opened=await request('open')
+  assert.equal(opened.meta.sessionId,1)
+  const retry=connect(port,'127.0.0.1')
+  t.after(()=>retry.destroy())
+  await assert.rejects(once(retry,'connect'))
+  assert.equal((await request('exec',{project:'another'})).meta.state,'error')
+  assert.equal((await request('push',{remote:'_dsh_results/file'})).meta.state,'error')
+  state={...active,active:false}
+  const locked=(await request('exec',{command:'Get-Date'})).meta
+  assert.equal(locked.state,'blocked')
+  assert.equal(locked.executed,false)
+  assert.equal(calls,1)
+  state=active
+  const bytes=Buffer.alloc(2_000_000,0xa5)
+  assert.deepEqual((await request('push',{remote:'bin/test.exe'},bytes)).data,bytes)
+  assert.equal(calls,2)
+})
+
+test('a locked desktop at pairing time returns a block without opening the project',async t=>{
+  let called=false
+  const {enter}=await listen(t,{inspect:async()=>({...active,active:false}),run:async()=>{called=true}})
+  const request=await enter()
+  const {meta}=await request('open')
+  assert.equal(meta.reason,'desktop_unavailable')
+  assert.equal(meta.executed,false)
+  assert.equal(called,false)
+})
+
+test('a second command cannot replace a pending desktop request or start another test',async t=>{
+  let start, finish
+  const started=new Promise(resolve=>{start=resolve})
+  const finished=new Promise(resolve=>{finish=resolve})
+  const {enter}=await listen(t,{inspect:async()=>active,run:async({meta})=>{
+    if(meta.op==='open')return encode({state:'ready'})
+    start()
+    await finished
+    return encode({state:'finished',job:meta.job})
+  }})
+  const request=await enter()
+  await request('open')
+  const running=request('exec',{job:'first'})
+  await started
+  try { await assert.rejects(request('exec',{job:'second'}),{beforeLaunch:true}) }
+  finally { finish() }
+  assert.equal((await running).meta.job,'first')
+})
+
+test('pairing expiry closes the loopback listener and invalid codes never launch SSH',async t=>{
+  let expired=false, launched=false
+  const server=await listenForPair(pairingCode(),()=>assert.fail(),()=>{expired=true},{port:0,ttl:30})
+  t.after(server.stop)
+  await wait(70)
+  assert.ok(expired)
+  await assert.rejects(pairDesktop({},'demo','bad',signal,()=>{launched=true}),/配对码/)
+  assert.equal(launched,false)
+})
+
+test('execution target and desktop pairing belong to the workspace, with distinct directories and grants',async t=>{
+  const dir=await home()
+  const host={name:'test',rustdeskId:'123456789',user:'sshuser',identityFile:join(dir,'key'),port:22011,exchangeDir:dir}
+  const sessions=new Map(['a','b'].map(id=>[id,{id,header:{}}]))
+  const ssh=[], desktop=[], approvals=[]
+  let stop, root='A-root'
+  const vm=createWorkspace(dir,{
+    sessions,workspaceRegistry:registry(['a','b']),
+    policyOf:s=>s.id==='a'?{policy:'never',preset:'danger-full-access',sandbox:'danger-full-access'}:
+      {policy:'ask',preset:'workspace-write',sandbox:'workspace-write'},
+    async pair(target,project,code){
+      assert.equal(code,secret)
+      stop=new AbortController()
+      const link=stop
+      return {machine:{hostname:'test',root,user:active.user,sessionId:1},signal:link.signal,close:()=>link.abort(),
+        async request(m){desktop.push(m);return {meta:{state:'finished',job:m.job,exitCode:0}}}}
+    },
+    async send(_,m){ssh.push(m);return {meta:{state:'ready',hostname:'test',os:'Windows',root:'A-root'}}}
+  })
+  t.after(()=>vm.dispose())
+  const secret=pairingCode()
+  const ui=(action,params={})=>vm.ui({action,sessionId:'a',expectedWorkspaceId:'workspace-0',...params},signal)
+  const switchTo=async (action,params)=>ui(action,{...params,scope:'workspace',revision:(await ui('list')).active.access.revision})
+  const tool=(id,cmd,allow=false)=>vm.tool(cmd?'exec':'status',cmd?{command:cmd}:{},{agent:{session:sessions.get(id)},signal},{
+    request:async q=>{approvals.push(q);return allow?'allowed-once':'rejected'}
+  })
+  const grant=()=>switchTo('access',{setting:'grant'})
+  const pair=()=>switchTo('execution',{mode:'desktop',code:secret})
+  await ui('save',{host})
+  await ui('connect',{name:'test',project:'demo'})
+  assert.equal((await tool('a')).execution,'ssh')
+  await grant()
+  await assert.rejects(pair(),/同一用户目录/)
+  assert.ok(stop.signal.aborted)
+  assert.equal((await tool('a')).execution,'ssh')
+  root='B-root'
+  const old=(await ui('list')).active.access
+  await pair()
+  const status=await tool('b')
+  assert.equal(status.execution,'desktop')
+  assert.equal(status.desktop.user,active.user)
+  assert.equal(status.root,'B-root')
+  assert.equal(status.access.granted,false)
+  assert.ok(!JSON.stringify(status).includes(secret))
+  assert.ok(!(await readFile(join(dir,'targets.json'),'utf8')).includes(secret))
+  await assert.rejects(ui('access',{scope:'workspace',setting:'grant',revision:old.revision}),/变化/)
+  await assert.rejects(tool('a','Get-Date'),/never/)
+  await grant()
+  assert.equal((await tool('a','Get-Date')).sessionId,1)
+  await assert.rejects(tool('b','Get-Date'),/未批准/)
+  await tool('b','Get-Date',true)
+  assert.equal(approvals.length,2)
+  assert.match(approvals[0].reason,/交互桌面.*Session 1.*B-root/)
+  assert.deepEqual(desktop.map(m=>m.op),['exec','exec'])
+  stop.abort()
+  assert.equal((await tool('a','Get-Date')).state,'blocked')
+  assert.equal((await tool('b')).desktop.connected,false)
+  assert.deepEqual(ssh.map(m=>m.op),['open'])
+  await switchTo('execution',{mode:'ssh'})
+  assert.equal((await tool('a')).root,'A-root')
+  assert.equal((await tool('a')).access.granted,false)
+  await pair()
+  await ui('disconnect')
+  assert.ok(stop.signal.aborted)
+})
+
+test('native desktop worker roundtrips a binary, PowerShell environment, exit code and job record',
+  {skip:process.platform!=='win32' || !process.env.VM_TEST_DESKTOP}, async t=>{
+    const dir=await home()
+    const state=await desktopState()
+    assert.equal(desktopBlock(state),undefined)
+    const {enter}=await listen(t,{run:packet=>handle(packet,dir)})
+    const request=await enter()
+    const opened=(await request('open')).meta
+    assert.equal(opened.interactive,true)
+    assert.equal(opened.sessionId,state.sessionId)
+    const input=Buffer.from([0,255,11,42])
+    assert.equal((await request('push',{remote:'input.bin'},input)).meta.state,'uploaded')
+    const job='test'
+    const command=[
+      'Copy-Item input.bin output.bin',
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$edit = [Windows.Forms.TextBox]::new()',
+      'try { if ($edit.Handle -eq [IntPtr]::Zero) { exit 5 } } finally { $edit.Dispose() }',
+      'Write-Output ([Environment]::UserInteractive)',
+      'Write-Output ([Diagnostics.Process]::GetCurrentProcess().SessionId)',
+      'exit 7'
+    ].join('\n')
+    const result=(await request('exec',{job,seconds:15,command})).meta
+    assert.equal(result.exitCode,7,JSON.stringify(result))
+    assert.equal(result.stdout.text.trim().replaceAll('\r',''),'True\n'+state.sessionId)
+    assert.equal((await request('status',{job})).meta.exitCode,7)
+    assert.deepEqual((await request('pull',{remote:'output.bin'})).data,input)
+  })

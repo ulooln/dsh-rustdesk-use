@@ -2,11 +2,11 @@
 
 # DSH RustDesk Use
 
-[English](README.en.md) · [下载测试版](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1) · [部署与连接](docs/setup.md) · [测试步骤](docs/testing.md) · [安全说明](SECURITY.md)
+[English](README.en.md) · [旧版 beta.1 下载](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1) · [部署与连接](docs/setup.md) · [测试步骤](docs/testing.md) · [安全说明](SECURITY.md)
 
 在 Linux 上用 DeepSeek Harness 开发，把需要原生 Windows 的构建和测试交给另一台机器。同一 dsh 工作区只需连接一次，就能在不同对话中传输程序、运行测试和取回报告。
 
-> **开发版 0.2.0-beta.17 · 实验性插件**
+> **开发版 0.2.0-beta.18 · 实验性插件**
 >
 > 适合在专用 Windows 测试机或可还原的虚拟机上试用。自动隧道还没有完成真实 Linux 到 Windows 的端到端验证。项目按需维护，暂不承诺持续更新、性能优化或长期兼容。
 
@@ -22,7 +22,7 @@
 | 查上一次执行记录 | `vm_status` 加任务 ID | 已知任务状态，便于断线后核对 |
 | 取回日志或报告 | `vm_pull` | Linux 交换目录下的新文件 |
 
-插件连接已有主机，保留远端工作目录。每次执行都会启动独立的 PowerShell 5.1 进程。Linux 自带工具仍在本地执行。此版本不创建虚拟机，不管理快照，也不提供图形桌面操作。
+插件连接已有主机，保留远端工作目录。每次执行都会启动独立的 PowerShell 5.1 进程。Linux 自带工具仍在本地执行。默认通过 SSH 构建和测试。需要运行窗口或输入法测试时，可切换到已登录的 Windows 交互桌面。虚拟机、快照和屏幕查看仍由外部工具管理。
 
 ## 安装
 
@@ -35,7 +35,7 @@ dsh plugin --profile web add "$PWD"
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-本次修订应输出 `0.2.0-beta.17`。重启对应的 dsh Web 服务，强制刷新网页。左侧栏的 **RustDesk 连接** 应在 **自动化任务** 下方。若未显示，参阅[安装检查](docs/setup.md#检查侧栏入口)。如果使用单独下载的新版 TGZ，将第一条命令中的 `"$PWD"` 换成该 TGZ 的绝对路径。
+本次修订应输出 `0.2.0-beta.18`。重启对应的 dsh Web 服务，强制刷新网页。左侧栏的 **RustDesk 连接** 应在 **自动化任务** 下方。若未显示，参阅[安装检查](docs/setup.md#检查侧栏入口)。如果使用单独下载的新版 TGZ，将第一条命令中的 `"$PWD"` 换成该 TGZ 的绝对路径。
 
 ### 已发布的 beta.1
 
@@ -70,9 +70,17 @@ dsh plugin --profile web add ./dsh-rustdesk-use-0.2.0-beta.1.tgz
 
 </details>
 
+## 交互桌面测试
+
+保留 SSH 账户 A，在同一台 Windows 上用另一个普通账户 B 登录桌面。首次在 B 下解压本版源码或 Windows ZIP，运行 `Install-Desktop.cmd`，输入 `YES` 后助手会随 B 登录启动。仅跑命令行任务可跳过这一步。
+
+每次用 A 连接后，在 B 的助手窗口输入 `P` 并回车。在 **RustDesk 连接 → 执行环境 → 交互桌面** 填入两分钟有效的配对码，点击 **配对并切换**。核对账户和会话号，再把测试文件上传到 B 的工作目录。切换会清除完整授权。配对中断后不会改用 SSH 重试。详见[双账户配置](docs/setup.md#交互桌面测试)。
+
+桌面命令可操作 B 的界面，按沙箱外操作处理。`ask` 下每次需要批准。使用「完全权限 + never」时需在配对后手动授权本次连接。
+
 ## 远程操作权限
 
-连接后，打开 **RustDesk 连接 → 远程操作权限**。同一 dsh 工作区的现有对话、新对话和可调用工具的侧聊共享本次连接的权限设置。建议把 dsh 会话设为「工作区内修改」，再选 **工作区操作**。在 Windows 工作区内执行测试、查询任务、与本地工作区传输文件无需逐次审批。区外写入要单独申请。首次运行自动部署 dsh Windows 写入沙箱。它允许私有临时目录，不隔离读取和联网。
+连接后，打开 **RustDesk 连接 → 远程操作权限**。同一 dsh 工作区的现有对话、新对话和可调用工具的侧聊共享本次连接的权限设置。建议把 dsh 会话设为「工作区内修改」，再选 **工作区操作**。在默认 SSH 模式下，在 Windows 工作区内执行测试、查询任务、与本地工作区传输文件无需逐次审批。区外写入要单独申请。首次运行自动部署 dsh Windows 写入沙箱。它允许私有临时目录，不隔离读取和联网。
 
 `never` 不会弹出审批。在「完全权限」的主对话里，可以使用「工作区操作」并拒绝区外操作，或选「跟随会话 → 授权本次连接」明确允许本次连接使用登录账户的完整权限。同区只需授权一次，切换或关闭对话不会撤销。撤销、切换远程操作模式或断开连接后，旧授权立即失效。各对话仍受自身 dsh 权限约束。详见[权限与传输范围](docs/setup.md#远程操作权限)。
 
