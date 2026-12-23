@@ -128,7 +128,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.1-beta.1.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.1-beta.2.tgz"
 ```
 
 ### 检查侧栏入口
@@ -138,7 +138,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.1-beta.1`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.1-beta.2`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -166,7 +166,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 **精简模式**是每次连接的起点。SSH 账户 A 可以在没有用户登录桌面的情况下构建、读写文件和运行命令。**完整模式**保留 SSH 连接，统一使用账户 B 的桌面助手执行命令、读写文件和查询任务，可用来测试窗口、输入法和编辑控件。
 
 1. **准备两个账户。** 保留同一台测试机上已有的 SSH 账户 A。用另一个普通账户 B 登录桌面并保持解锁。确认 A 获准使用 [OpenSSH 转发](https://man.openbsd.org/ssh#W) 到该机的 `127.0.0.1:49579`。如果组织限制了 `AllowTcpForwarding` 或 `PermitOpen`，请让管理员核对这一目标。无需对外开放端口，也无需为 B 配置 SSH。
-2. **准备助手。** 本版停用从 A 向 B 自动准备安装文件。请在 B 下使用受信的[Windows 包](windows.md)。已安装的助手可以直接配对，能力以配对结果为准。
+2. **安装或更新助手。** 选择「完整模式」，蓝色高亮随选择变化，右上角显示当前账户。展开桌面助手，可直接下载配套 ZIP。非本机 HTTPS 页面还可复制五分钟有效的一次性链接，在可访问同一 dsh Web 的 Windows 浏览器中打开。工作区可写时可点「发送到 Windows」，核对面板返回的当前账户和文件路径。若 B 无权打开 A 的目录请改用下载。按 [Windows 说明](windows.md)核对摘要并在 B 下确认安装。已配对的新版助手会显示版本，更新时先退出旧助手。
 3. **每次连接配对一次。** 用 A 连接。从 HTTPS 或 localhost 打开的 dsh 主对话进入「RustDesk 连接 → 运行模式 → 完整模式」。在 B 的可见助手中输入 `P` 并回车，在两分钟内把一次性配对码填入面板，选择「配对并切换」。请勿把配对码发到聊天中。
 4. **核对账户。** 无参数 `vm_status` 返回 `mode`、`user`、`root`、`capabilities` 和 `access`。配对成功后应显示 `full`、B 的用户名和 B 的目录。同一工作区的主聊和侧聊共享目标。账户切换后文件不会迁移，完整授权和最近任务列表清空。配对断开时停止新操作，需重新配对或手动确认切回精简模式。
 

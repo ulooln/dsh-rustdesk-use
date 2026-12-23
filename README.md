@@ -1,110 +1,92 @@
-<p align="center"><img src="icon.svg" width="76" height="76" alt="DSH RustDesk Use"></p>
+<p align="center"><img src="icon.svg" width="72" height="72" alt="DSH RustDesk Use"></p>
 
 # DSH RustDesk Use
 
-[English](README.en.md) · [旧版 0.2.0-beta.1 下载](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1) · [部署与连接](docs/setup.md) · [测试步骤](docs/testing.md) · [安全说明](SECURITY.md)
+[English](README.en.md) · [部署指南](docs/setup.md) · [Windows 助手](docs/windows.md) · [验证清单](docs/testing.md) · [更新记录](CHANGELOG.md)
 
-在 Linux 上用 DeepSeek Harness 开发，把需要原生 Windows 的构建和测试交给另一台机器。同一 dsh 工作区只需连接一次，就能在不同对话中传输程序、运行测试和取回报告。
+在 Linux 上用 DeepSeek Harness 开发，把构建、程序运行和兼容性测试交给原生 Windows。连接一次后，主聊可以上传程序，侧聊可以运行测试，任一有权限的同工作区对话都能取回报告。
 
-> **开发版 0.2.1-beta.1 · 实验性插件**
->
-> 适合在专用 Windows 测试机或可还原的虚拟机上试用。自动隧道还没有完成真实 Linux 到 Windows 的端到端验证。项目按需维护，暂不承诺持续更新、性能优化或长期兼容。
+**当前源码版本 `0.2.1-beta.2`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
 
-![dsh 左侧栏的 RustDesk 连接面板，演示自建服务器设置](docs/images/sidebar.png)
+## 选择运行模式
 
-## 一轮测试如何进行
-
-| 在对话里做什么 | 工具 | 结果 |
+| | 精简模式 | 完整模式 |
 | --- | --- | --- |
-| 核对当前主机和工作区 | `vm_status` | 上次验证的主机名、Windows 版本和工作目录 |
-| 传入构建产物或源码压缩包 | `vm_push` | 远端文件路径、大小与 SHA-256 |
-| 执行原生 Windows 命令 | `vm_exec` | 任务 ID、退出码、标准输出与错误输出 |
-| 读写或查找单个 UTF-8 文件 | `vm_read`、`vm_write`、`vm_search`、`vm_apply_patch` | 最多 1 MiB，支持分页、字面搜索和唯一片段替换 |
-| 查看最近 50 条命令或按 ID 查结果 | `vm_process`、`vm_status` 加任务 ID | 当前连接的任务列表或远程任务记录 |
-| 取回日志或报告 | `vm_pull` | Linux 交换目录下的新文件 |
+| 适合 | 编译、命令行测试、无人值守任务 | 还需要窗口、编辑控件或输入法的测试 |
+| Windows 账户 | SSH 账户 A | 同机已登录的另一个普通桌面账户 B |
+| 需要准备 | SSH 运行器，首次连接自动检查并补齐 | 保留 SSH 连接，另外打开助手并配对 |
+| 无人登录桌面 | 可以执行 | 需要 B 登录 |
+| 锁屏 | 可以执行 | 新版助手已配对且会话仍连接时，可运行普通命令 |
+| 工作区写入沙箱 | 首次受限执行时部署 | 需在 B 本地准备 [Koffi 组件](docs/windows.md#完整模式下的工作区写入沙箱) |
 
-插件连接已有主机，保留远端工作目录。每次执行都会启动独立的 PowerShell 5.1 进程。Linux 自带工具仍在本地执行。默认通过 SSH 构建和测试。需要运行窗口或输入法测试时，可切换到已登录的 Windows 交互桌面。虚拟机、快照和屏幕查看仍由外部工具管理。
+**两种模式共用同一套工具。** 切换时，命令、文件和任务查询一起切到账户对应的目录。文件不会迁移。完整模式断开后，新操作暂停，直到重新配对或手动确认切回精简模式。
 
-## 安装
+![完整模式配对前的面板，演示账户和设备 ID](docs/images/helper.png)
 
-### 从当前源码安装
+蓝色按钮表示正在选择的模式，右上角「当前」显示仍在使用的账户。上图中已点选完整模式，配对成功前仍使用 SSH 账户。取消会恢复原来的高亮。
 
-在 Linux 上使用运行 dsh Web 的同一账户和 `DSH_HOME`，进入含有本项目 `package.json` 的目录。以下命令会将源码目录链接到 Web profile，请保留该目录。
+## 在 Linux 上安装或更新
+
+使用运行 dsh Web 的账户、`DSH_HOME` 和 profile。需要 Node.js 22 或更新版本，建议使用 Node.js 24。首次安装可执行以下命令。
 
 ```sh
+git clone https://github.com/ulooln/dsh-rustdesk-use.git
+cd dsh-rustdesk-use
 dsh plugin --profile web add "$PWD"
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-本次修订应输出 `0.2.1-beta.1`。重启对应的 dsh Web 服务，强制刷新网页。左侧栏的 **RustDesk 连接** 应在 **自动化任务** 下方。若未显示，参阅[安装检查](docs/setup.md#检查侧栏入口)。如果使用单独下载的新版 TGZ，将第一条命令中的 `"$PWD"` 换成该 TGZ 的绝对路径。
+已从本地源码链接安装的用户，在原仓库的 `main` 分支执行 `git pull --ff-only`，再核对版本。保留源码目录，重启相应的 dsh Web 服务并强制刷新浏览器。左侧栏的 **RustDesk 连接** 位于 **自动化任务** 下方。旧版 Release 与当前源码版本不同。其他安装方式见[安装检查](docs/setup.md#检查侧栏入口)。
 
-### 已发布的 0.2.0-beta.1
+## 首次连接
 
-旧标签 `v0.2.0-beta.1` 的入口叫「Windows 主机」，位于侧栏底部。需要新位置时请使用上面的源码或新版 TGZ。已部署的 Windows 运行器可继续使用。首次部署可从 [GitHub Releases](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1) 下载以下附件和 `SHA256SUMS`。
+1. **准备测试机。** 在 Windows x64 或 ARM64 上开启 RustDesk 的 TCP 隧道权限，配置 OpenSSH Server 和 Windows PowerShell 5.1。先用普通测试账户 A。Linux 端需要 OpenSSH 客户端和用于交换文件的目录。[详细前置条件](docs/setup.md#1-准备-windows)
+2. **打开一个工作区。** 选择 **RustDesk 连接 → 添加主机**。输入设备 ID、设备密码和 Windows 用户名。使用自建服务器时填入对应的服务器地址和公钥。点击 **连接** 自动建立映射，也可使用已有的[手动隧道](docs/setup.md#4-选择服务器与连接方式)。
+3. **核对身份。** 首次连接时对照目标主机[核实 SSH 指纹](docs/setup.md#首次确认指纹)。确认后插件保存主机公钥。如果需要配置登录密钥，按弹窗提示输入 Windows 账户和密码。设备密码与 Windows 密码用途不同，均不要发到聊天中。
+4. **等待运行器就绪。** 面板会显示隧道、SSH、检查、部署和启动进度。可在 **编辑 → 高级设置** 中指定目录或改用 Windows 直接下载 Node.js。遇到错误可点击 **查看原因** 展开脱敏日志。
+5. **选择远程操作权限。** 推荐使用 dsh 的「工作区内修改」并在插件中选择「工作区操作」。先跑一条无副作用的命令确认目标。
 
-| 文件 | 放在哪里 |
+下面是一条可以直接发给模型的测试请求。
+
+> 用 vm_status 核对 Windows 主机、当前账户和工作区。用 vm_exec 在远端运行 Get-Date，告诉我退出码。如果没有连接就停下来，不要在本地重试。
+
+## 安装或更新桌面助手
+
+只跑命令行可以跳过这一步。在 **RustDesk 连接 → 运行模式 → 完整模式** 展开桌面助手。面板提供与当前插件配套的 ZIP，已配对的新版助手会报告运行版本。
+
+| 面板操作 | 用途 |
 | --- | --- |
-| `dsh-rustdesk-use-0.2.0-beta.1.tgz` | Linux 上运行 dsh Host 的机器 |
-| `dsh-rustdesk-use-windows-0.2.0-beta.1.zip` | Windows 测试机。内含运行器脚本，另需 Node.js |
+| 下载到本机 | 浏览器校验并保存 ZIP。可在能访问 dsh 的 Windows 浏览器中直接获取 |
+| 复制下载链接 | 使用非本机地址的 HTTPS 面板时可用。桌面账户可在能访问同一 dsh 站点的浏览器打开，5 分钟内限用一次 |
+| 发送到 Windows | 已获工作区写入权限时，把 ZIP 发到面板显示的当前账户目录。相同内容可复用，不覆盖冲突文件 |
 
-在准备长期保留的目录核验两个文件，然后安装到 Web profile 并重启 dsh。此安装方式会在 profile 中记录本地 TGZ 路径。请保留原文件，方便后续重装。
+更新前在旧助手输入 `Q` 退出。在 B 自己的目录中核对 ZIP 的 SHA-256，完整解压后打开 `Install-Desktop.cmd`，确认版本和路径，输入 `YES`。安装器会为 B 启用可见的登录启动。若 B 无权读取 A 的目录，请使用下载链接或本机下载，无需修改账户权限。
 
-```sh
-sha256sum -c SHA256SUMS
-dsh plugin --profile web add ./dsh-rustdesk-use-0.2.0-beta.1.tgz
-```
+每次连接时，在 B 的助手中输入 `P` 并回车，把两分钟内有效的配对码填入面板，点击 **配对并切换**。窗口测试用 `vm_exec` 并设置 `interactive=true`，需要解锁桌面和区外操作权限。查看屏幕或手动控制键鼠仍请使用 RustDesk 客户端。[安装、更新与退出](docs/windows.md)
 
-## 连接测试机
+## 权限和工具
 
-1. 按 [部署指南](docs/setup.md) 配好 Windows 测试账户、RustDesk TCP 隧道权限、OpenSSH 服务和 Linux 交换目录。Windows x64 和 ARM64 可在连接时自动部署运行器。
-2. 在目标 dsh 工作区中打开对话，选择左侧栏 **RustDesk 连接 → 添加主机**。核对服务器与高级设置，输入设备 ID 和密码后点击 **连接**。
-3. 首次连接时，对照目标主机[核实 SHA256 指纹](docs/setup.md#首次确认指纹)，点 **信任并连接**。插件会保存 SSH 主机公钥，后续自动校验。已登记的主机公钥发生变化时会停止连接。
-4. 如果现有密钥无法登录且服务器允许密码和公钥认证，按弹窗提示输入 Windows 用户名和密码，点击[配置密钥并连接](docs/setup.md#配置-windows-登录密钥)。之后使用专用密钥登录。插件不保存 Windows 密码，管理员共享授权需要单独确认。
-5. SSH 登录后，插件会检查并补齐运行器。要指定安装位置，在 **编辑 → 高级设置 → Windows 运行器目录** 填写例如 `D:\Tools\DshVM`，或留空[自动选择](docs/setup.md#运行器目录和自动部署)。默认由 Linux 准备运行时并分块上传。如果 SSH 反复停传，可以在[运行时来源](docs/setup.md#选择运行时来源)中选择「Windows 直接下载」。核对返回的主机名、运行器和工作区后再测试。遇到红色报错时可点击 **查看原因**。
+运行模式决定使用哪个账户，远程操作权限决定该对话可以做什么。权限选项和本次连接的授权由同一工作区共享，包括支持工具调用的侧聊。每个对话仍受自身 dsh 权限限制。
 
-> 用 vm_status 核对目标，用 vm_exec 在远端执行 `[Environment]::OSVersion.VersionString`，告诉我主机名、系统版本和退出码。如果失败就停下来，不要在本地重试。
+- **工作区操作**允许在工作区内直接操作。沙箱限制写入和删除，允许私有临时目录，不限制读取和联网。缺少沙箱时受限命令会停止，工作区文件工具仍可用。
+- **跟随会话**和**逐次确认**按 dsh 的审批能力处理。`never` 无法弹出逐次审批。在「完全权限 + never」主对话中，可通过「跟随会话 → 授权本次连接」允许同工作区的完全权限对话以当前 Windows 账户运行命令。
+- **只读**仅允许无参数 `vm_status`。切换账户会清除完整授权和最近任务列表。断开连接会撤销整个工作区的授权，已经启动的进程可能继续运行。[权限详情](docs/setup.md#远程操作权限)
 
-<details>
-<summary>查看公共服务器连接面板</summary>
+| 工具 | 能做什么 |
+| --- | --- |
+| `vm_status` | 查看模式、账户、工作目录、能力和实际权限。传入任务 ID 可查询远端记录 |
+| `vm_exec` | 启动独立 PowerShell，返回任务 ID、退出码和输出。默认 120 秒，最多 900 秒 |
+| `vm_process` | 列出本次连接当前账户最近 50 个插件任务，或按 ID 查结果 |
+| `vm_read`、`vm_search` | 分页读取或在一个 UTF-8 文件内按字面搜索，最大 1 MiB |
+| `vm_write`、`vm_apply_patch` | 新建、按摘要覆盖或替换唯一匹配的原文 |
+| `vm_push`、`vm_pull` | 传输单个文件，最大 64 MiB。用 `localBase=workspace` 指定本地工作区 |
 
-![公共服务器连接表单，隔离测试环境使用演示数据](docs/images/quick-connect.png)
+远端文件默认保存在各自的 `%USERPROFILE%\DshVM\work\<工作区>`。每路命令输出保留末尾 24 KiB，需要完整日志时请写入文件后取回。
 
-</details>
+## 兼容性和反馈
 
-## 运行模式
+自动隧道面向 Linux x64 和 ARM64，首次使用会下载并校验 [rdcli](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.2.0)。公共服务器可能需要已登录的 RustDesk 账户。dsh 版本下限为 `0.2.2-rc.5`。真实 Linux 到 Windows 的双账户连接和不同定制版仍需实机验证。
 
-在 **RustDesk 连接 → 运行模式** 选择工作环境。同一工作区中的主聊和侧聊共享选择，模型始终使用同一套工具。
+请在 [Issues](https://github.com/ulooln/dsh-rustdesk-use/issues) 提供脱敏后的版本、复现步骤和实际结果。安全问题请按[安全说明](SECURITY.md)私下报告。
 
-| 模式 | 命令、文件和任务所在账户 | 适合的任务 |
-| --- | --- | --- |
-| 精简模式 `lite` | SSH 账户 A | 构建、命令行测试、无人登录时运行任务 |
-| 完整模式 `full` | 配对的桌面账户 B | 上述工具，以及需要已登录桌面的窗口和输入法测试 |
-
-先用 A 连接。完整模式还需要在同一台机器上用独立普通账户 B 登录，打开[桌面助手](docs/windows.md)。本版停用通过 A 自动准备助手安装文件。按 `P` 并回车，把两分钟内有效的一次性配对码填到面板，选择「配对并切换」。请在配对后核对 `vm_status` 的 `mode`、`user`、`root` 和 `capabilities`。权限以 `access.effect` 为准。
-
-窗口测试使用 `vm_exec` 加 `interactive=true`，需要解锁且按区外操作授权。两种模式都不提供独立的屏幕、鼠标和键盘控制工具。完整模式配对中断会暂停操作，用户可重新配对或确认切回精简模式。切换保留权限选项，清除完整授权及最近任务列表。两个账户的文件和任务记录分别保留。
-
-## 远程操作权限
-
-连接后，打开 **RustDesk 连接 → 远程操作权限**。同一 dsh 工作区的现有对话、新对话和可调用工具的侧聊共享本次连接的权限设置。建议把 dsh 会话设为「工作区内修改」，再选 **工作区操作**。在支持写入沙箱的环境中，在 Windows 工作区内执行测试、查询任务、与本地工作区传输文件无需逐次审批。区外写入要单独申请。精简模式首次执行受限命令时自动部署沙箱。完整模式要求 B 预先备好[沙箱组件](docs/windows.md#完整模式下的工作区写入沙箱)，缺失时仍能用文件工具，受限命令会停止。沙箱允许私有临时目录，不隔离读取和联网。
-
-`never` 不会弹出审批。在「完全权限」的主对话里，可以使用「工作区操作」并拒绝区外操作，或选「跟随会话 → 授权本次连接」明确允许本次连接使用登录账户的完整权限。同区只需授权一次，切换或关闭对话不会撤销。撤销、切换远程操作模式或断开连接后，旧授权立即失效。各对话仍受自身 dsh 权限约束。详见[权限与传输范围](docs/setup.md#远程操作权限)。
-
-## 连接方式与限制
-
-同一工作区中支持调用工具的对话和侧聊共享连接。切换到其他工作区时，原连接保留，其他工作区需要单独连接。点「断开」会影响当前工作区中的所有对话。详见[工作区和断开](docs/setup.md#5-工作区和断开)。
-
-- **自动模式**支持 Linux x64 和 ARM64。首次使用从 GitHub 下载并校验第三方 [rdcli v0.2.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.2.0)。设备密码通过子进程环境变量传入。公共服务器可能要求已登录的 RustDesk 账户。
-- **手动模式**使用 RustDesk 客户端建立 TCP 隧道。只保存主机设置，展开「手动隧道」即可使用已有映射，无需给插件输入设备密码。
-- **文件和任务**每次传输一个文件，最大 64 MiB。命令默认超时 120 秒，上限 900 秒。每路输出保留末尾 24 KiB。需要完整输出时，请写文件后下载。
-- **适用范围**声明的 dsh 版本下限是 `0.2.2-rc.5`。使用隔离 Web 环境检查过 `0.2.2-rc.5` 和 `0.3.0-rc.3`，定制分支仍需实机确认。插件和运行器要求 Node.js 22 或更新，开发验证使用 Node.js 24。
-
-不受沙箱限制的 PowerShell 拥有 Windows 账户的全部权限。请勿连接存有生产凭据的机器。了解 [密码和输出的处理方式](SECURITY.md) 以及 [外部依赖](THIRD_PARTY.md)。
-
-## 反馈和许可
-
-请在 [Issues](https://github.com/ulooln/dsh-rustdesk-use/issues) 提供脱敏后的版本、复现步骤和实际结果。安全问题请按 [安全说明](SECURITY.md) 私下报告。
-
-[MIT](LICENSE) · ulooln · [更新记录](CHANGELOG.md) · [重新打包](docs/releasing.md)
-
-本项目为独立社区插件。
+[MIT](LICENSE) · [第三方依赖](THIRD_PARTY.md) · [本地打包](docs/releasing.md) · 独立社区插件，作者 ulooln

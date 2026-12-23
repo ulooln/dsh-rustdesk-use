@@ -12,6 +12,7 @@ import { createHostKeys, hostAlias } from './hostkey.mjs'
 import { errorWithDiagnostic } from './diagnostic.mjs'
 import { connectionAccess } from './access.mjs'
 import { pairDesktop } from './desktop-host.mjs'
+import { desktopKit, kitVersion } from './desktop-kit.mjs'
 
 function inside(root, path) {
   const child = relative(root, path)
@@ -159,7 +160,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       access.message = '当前助手没有可用的写入沙箱。工作区文件工具可用，受限命令将停止。'
     }
     return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname, runner: l.runner,
-      mode, user:desktop?.machine.user ?? l.target.user,
+      mode, user:desktop?.machine.user ?? l.target.user, kitVersion,
       capabilities: { commands:!offline, files:!offline, jobs:!offline, workspaceSandbox,
         interactive:!!desktop && !offline, computerUse:false,
         commandsWhenLocked:!offline && (!desktop || desktop.machine.commandsWhenLocked === true),
@@ -378,6 +379,78 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     link.lastJob = link.lastError = link.lastDiagnostic = undefined
   }
 
+  // A ticket serves only our static helper package. Keep it out of status,
+  // chat tools and persisted settings. A newer request invalidates the old link.
+  function takeKit(ticket) {
+    if (typeof ticket !== 'string' || !ticket) return
+    pruneRemovedWorkspaces()
+    for (const link of links.values()) {
+      if (link.download?.ticket !== ticket) continue
+      const download = link.download
+      delete link.download
+      if (!link.abort.signal.aborted && download.expires > Date.now() &&
+          link.access.describe(undefined,true).revision === download.revision) return download.kit
+    }
+  }
+
+  async function helperPackage(id, link, body, signal) {
+    const session = sessions?.get(body.sessionId)
+    const desktop = link.desktop
+    const transfer = body.action === 'sendKit'
+    function check() {
+      signal.throwIfAborted()
+      const access = link.access.describe(session,true)
+      if (!session || session.id !== body.sessionId || !access.canWorkspace ||
+          body.scope !== 'workspace' || body.revision !== access.revision ||
+          links.get(id) !== link || link.abort.signal.aborted || link.pairing || desktop !== link.desktop)
+        throw new Error('连接或权限已变化，请刷新后从主对话重新操作。')
+      if (transfer && (desktop?.signal.aborted || !['workspace','authorized'].includes(access.effect)))
+        throw new Error('当前不能向 Windows 工作区写入。请检查连接和工作区权限，或下载助手包。')
+    }
+    check()
+    const kit = await desktopKit()
+    async function guard() {
+      if ((await workspaceOf(body.sessionId,session))?.id !== id || sessions.get(body.sessionId) !== session)
+        throw new Error('工作区已变化，请刷新。')
+      check()
+    }
+    await guard()
+    const { filename, sha256:digest, version } = kit
+    const info = { filename, sha256:digest, version }
+    if (!transfer) {
+      const ticket = randomUUID()
+      link.download = {kit,ticket,expires:Date.now()+300000,revision:body.revision}
+      return {...info,ticket}
+    }
+
+    // User-initiated file transfer only. Fixed name and bytes, no remote execution.
+    const combined = AbortSignal.any([signal,link.abort.signal,shutdown.signal])
+    const root = desktop?.machine.root ?? link.machine.root
+    const remote = filename.replace(/\.zip$/, '-' + digest.slice(0,12) + '.zip')
+    const request = async (op,bytes) => {
+      await guard()
+      const meta = {op,project:link.project,remote,replace:false}
+      const reply = desktop ? await desktop.request(meta,bytes,combined)
+        : await send(link.target,meta,bytes,combined,link.runner,undefined,guard)
+      await guard()
+      if (reply.meta.state === 'error') throw new Error(reply.meta.message)
+      return reply
+    }
+    let reused = false
+    try {
+      const {meta} = await request('push',kit.bytes)
+      if (meta.state !== 'uploaded' || meta.fileSha256 !== digest)
+        throw new Error('助手包传输校验失败，未启动任何程序。')
+    } catch (err) {
+      if (!/\bEEXIST\b/.test(err.message)) throw err
+      const {meta,data} = await request('pull')
+      if (meta.state !== 'downloaded' || meta.file !== remote || !Buffer.isBuffer(data) || sha256(data)!==digest)
+        throw new Error('Windows 工作区有同名文件且内容不同，已保留原文件。请下载助手包。')
+      reused = true
+    }
+    return {...info,path:win32.join(root,remote),reused}
+  }
+
   async function ui(body, signal) {
     const { action, sessionId } = body
     if (sessionId != null && (typeof sessionId !== 'string' || sessionId.length > 256)) throw new Error('无效会话')
@@ -393,6 +466,10 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       await serialize(() => change(key, action === 'save' ? body.host : null, body.createOnly, id))
     } else if (action === 'trust' || action === 'login' || action === 'adminLogin' || action === 'cancelTrust') {
       Object.assign(result, await decide(id, body, signal))
+    } else if (action === 'kitLink' || action === 'sendKit') {
+      const link = links.get(id)
+      if (!id || id !== body.expectedWorkspaceId || !link) throw new Error('请在已连接的工作区重新操作。')
+      return helperPackage(id,link,body,signal)
     } else if (action === 'access' || action === 'execution') {
       const link = links.get(id)
       if (!id || id !== body.expectedWorkspaceId || !link || link.abort.signal.aborted)
@@ -599,7 +676,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     for (const link of links.values()) link.access.invalidate(session)
   }
 
-  return { ui, tool, invalidateAccess, dispose() {
+  return { ui, tool, takeKit, invalidateAccess, dispose() {
     shutdown.abort()
     for (const id of links.keys()) detach(id)
     for (const id of pending.keys()) detach(id)

@@ -49,8 +49,59 @@ async function fixture(t, {sandbox=true, beforeSend}={}) {
   const tool=(op,args={})=>vm.tool(op,args,{agent:{session:sessions.get('side')},signal},{
     request:async q=>{approvals.push(q);return 'rejected'}
   })
-  return {tool,ui,change,calls,approvals,files,stop}
+  return {tool,ui,change,calls,approvals,files,stop,takeKit:vm.takeKit}
 }
+
+test('helper links expire, are single use, follow the connection revision and never appear in status',async t=>{
+  const {ui,change,tool,takeKit,calls}=await fixture(t)
+  const first=await change('kitLink')
+  const second=await change('kitLink')
+  assert.equal(takeKit(first.ticket),undefined)
+  const kit=takeKit(second.ticket)
+  assert.equal(kit.bytes.readUInt32LE(0),0x04034b50)
+  assert.equal(sha256(kit.bytes),second.sha256)
+  assert.equal(second.version,(await tool('status')).kitVersion)
+  assert.equal(takeKit(second.ticket),undefined)
+  const {ticket}=await change('kitLink')
+  assert.ok(!JSON.stringify(await ui('list')).includes(ticket))
+  assert.ok(!JSON.stringify(await tool('status')).includes(ticket))
+  await change('access',{setting:'workspace'})
+  assert.equal(takeKit(ticket),undefined)
+  const expired=await change('kitLink')
+  const now=Date.now()
+  const clock=t.mock.method(Date,'now',()=>now+301000)
+  assert.equal(takeKit(expired.ticket),undefined)
+  clock.mock.restore()
+  const last=await change('kitLink')
+  await ui('disconnect')
+  assert.equal(takeKit(last.ticket),undefined)
+  assert.deepEqual(calls,[['A','open']])
+})
+
+test('helper transfers only the packaged ZIP to the active account with workspace write access',async t=>{
+  const {change,ui,calls,files,stop}=await fixture(t)
+  await assert.rejects(change('sendKit'),/不能向 Windows/)
+  await change('access',{setting:'readonly'})
+  await assert.rejects(change('sendKit'),/不能向 Windows/)
+  await change('access',{setting:'workspace'})
+  const old=(await ui('list')).active.access.revision
+  const first=await change('sendKit',{remote:'forbidden.ps1',replace:true})
+  assert.ok(first.path.startsWith('A-root\\dsh-rustdesk-use-windows-'))
+  const [key]=files.keys()
+  assert.ok(key.endsWith('.zip'))
+  assert.equal(sha256(files.get(key)),first.sha256)
+  assert.equal((await change('sendKit')).reused,true)
+  files.set(key,Buffer.from('conflict'))
+  await assert.rejects(change('sendKit'),/同名文件/)
+  assert.equal(files.get(key).toString(),'conflict')
+  await change('execution',{mode:'full',code:'c'.repeat(32)})
+  await assert.rejects(ui('sendKit',{scope:'workspace',revision:old}),/变化/)
+  assert.ok((await change('sendKit')).path.startsWith('B-root\\'))
+  assert.deepEqual(calls.at(-1),['B','push'])
+  assert.ok(calls.every(([,op])=>['open','push','pull'].includes(op)))
+  stop.abort()
+  await assert.rejects(change('sendKit'),/不能向 Windows/)
+})
 
 test('mode is workspace-wide, orthogonal to access, and never switches accounts on failure',async t=>{
   const {tool,change,calls,stop,approvals}=await fixture(t)

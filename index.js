@@ -65,8 +65,17 @@ export function apply(ctx, config) {
   ctx.on?.('session/disposed', session => vm.invalidateAccess(session))
   ctx.effect(() => () => vm.dispose(), 'rustdesk-use: disconnect')
   ctx.effect(() => ctx.connection.fetch.register({
-    path: '/api/rustdesk-use', methods: ['POST'], requestBody: 'buffered',
+    path: '/api/rustdesk-use', methods: ['POST','GET'], requestBody: 'buffered',
     async fetch(request) {
+      if (request.method === 'GET') {
+        const kit = vm.takeKit(new URL(request.url).searchParams.get('desktopKit'))
+        if (!kit) return new Response('助手下载链接已失效，请在 dsh 中重新获取。', {status:404})
+        return new Response(kit.bytes, {headers:{
+          'content-type':'application/zip', 'cache-control':'private, no-store',
+          'content-disposition':'attachment; filename="' + kit.filename + '"',
+          'x-content-type-options':'nosniff', 'referrer-policy':'no-referrer'
+        }})
+      }
       if (request.headers.get('x-dsh-rustdesk-use') !== '1' ||
           !/^application\/json\b/i.test(request.headers.get('content-type') ?? '') ||
           request.headers.get('sec-fetch-site') === 'cross-site') return new Response(null, { status: 403 })

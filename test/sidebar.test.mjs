@@ -9,7 +9,7 @@ const { name } = JSON.parse(await readFile(new URL('../package.json', import.met
 assert.match(code, /查看具体错误日志/)
 assert.match(code, /diagnostic/)
 
-function register(layout, overlay = true) {
+function register(layout, overlay = true, react) {
   const entries = new Map()
   const slots = {
     inject(key, fn) { if (overlay || key !== 'shell.overlay') fn() },
@@ -26,12 +26,12 @@ function register(layout, overlay = true) {
   if (layout) ctx.layout = layout
   const load = ({ id, factory }) => {
     assert.equal(id, name)
-    const plugin = factory(() => ({ createElement: (type, props) => ({ type, props }) }))
+    const plugin = factory(() => react ?? ({ createElement: (type, props) => ({ type, props }) }))
     assert.ok(plugin.inject.every(dep => ctx[dep]), 'sidebar must load with slots alone')
     plugin.apply(ctx)
   }
   runInNewContext(code, {
-    window: { __ModuleLoader__: { load } },
+    window: { isSecureContext:true, __ModuleLoader__: { load } },
     document: { createElement: () => ({ dataset: {} }), head: { appendChild() {} } }
   })
   return entries
@@ -61,3 +61,48 @@ for (const [label, service, overlay] of [
     }
   })
 }
+
+test('runtime buttons follow the pending choice immediately and return on cancel', () => {
+  const host={name:'demo',user:'test'}
+  const access={scope:'workspace',revision:'r1',canWorkspace:true}
+  const active={...host,mode:'lite',access,verifiedAt:1,kitVersion:'test'}
+  let selection=false, panelMode
+  const buttons=new Map()
+  const ui=register(null,false,{
+    useEffect(){},
+    useRef:current=>({current}),
+    useState(value) {
+      if (value?.hosts) return [{hosts:[host],active,workspace:{id:'demo'}},()=>{}]
+      if (panelMode) return [selection,v=>{selection=v}]
+      return [value,()=>{}]
+    },
+    createElement(type,props,...children) {
+      if (type.name==='RuntimeMode') panelMode={type,props}
+      if (type==='button') buttons.set(children[0],props)
+      return {type,props,children}
+    }
+  })
+  const panel=ui.get('main').render({useSessions:()=> 's'})
+  panel.type(panel.props)
+  function check(label) {
+    buttons.clear()
+    const row=panelMode.type(panelMode.props)
+    const keys=row.children.map(c=>c?.props?.key).filter(Boolean)
+    assert.equal(new Set(keys).size,keys.length)
+    for (const name of ['精简模式','完整模式']) assert.equal(buttons.get(name)['aria-pressed'],name===label)
+  }
+  check('精简模式')
+  buttons.get('完整模式').onClick()
+  check('完整模式')
+  assert.equal(active.mode,'lite')
+  buttons.get('取消').onClick()
+  check('精简模式')
+  active.mode='full'
+  active.desktop={connected:true,user:'B',sessionId:2}
+  check('完整模式')
+  buttons.get('精简模式').onClick()
+  check('精简模式')
+  assert.equal(active.mode,'full')
+  buttons.get('取消').onClick()
+  check('完整模式')
+})

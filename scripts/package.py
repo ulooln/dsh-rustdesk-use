@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import re
+import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
@@ -41,19 +42,25 @@ def plugin_archive(files):
     return buf.getvalue()
 
 
-def windows_archive(files):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as archive:
-        for name, data in files.items():
-            entry = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
-            entry.create_system = 3
-            entry.external_attr = 0o100644 << 16
-            archive.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED)
-    buf.seek(0)
-    with zipfile.ZipFile(buf) as check:
-        if check.namelist() != list(files) or any(check.read(k) != v for k, v in files.items()):
+def windows_archive(files, version):
+    # Use exactly the same bundle as the Web panel. Verify it with a different ZIP implementation.
+    data = subprocess.run(
+        ["node", "--input-type=module", "-e",
+         "import {desktopKit} from './desktop-kit.mjs'; process.stdout.write((await desktopKit()).bytes)"],
+        cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout
+    with zipfile.ZipFile(io.BytesIO(data)) as check:
+        manifest = json.loads(check.read("desktop-manifest.json"))
+        expected = {*files, "package.json", "desktop-manifest.json"}
+        if set(check.namelist()) != expected or len(check.namelist()) != len(expected):
+            raise ValueError("Unexpected Windows archive layout")
+        if any(check.read(k) != v for k, v in files.items()):
             raise ValueError("Windows archive verification failed")
-    return buf.getvalue()
+        if (json.loads(check.read("package.json"))["version"] != version
+                or manifest["version"] != version or manifest["hashes"] != {
+                    k: hashlib.sha256(check.read(k)).hexdigest()
+                    for k in expected if k != "desktop-manifest.json"}):
+            raise ValueError("Windows helper manifest mismatch")
+    return data
 
 
 def main():
@@ -84,7 +91,7 @@ def main():
     windows["THIRD_PARTY.md"] = plugin["THIRD_PARTY.md"]
     assets = {
         f"dsh-rustdesk-use-{version}.tgz": plugin_archive(plugin),
-        f"dsh-rustdesk-use-windows-{version}.zip": windows_archive(windows),
+        f"dsh-rustdesk-use-windows-{version}.zip": windows_archive(windows, version),
     }
     output.mkdir(parents=True, exist_ok=True)
     sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in assets.items())

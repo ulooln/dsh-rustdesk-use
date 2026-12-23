@@ -7,6 +7,7 @@ import { listenForPair, packets, pairingCode, writePacket } from './desktop-chan
 import { encode, identifier, partsOf, receive } from './wire.mjs'
 import { handle } from './runner.mjs'
 import { desktopSandbox } from './sandbox.mjs'
+import pkg from './package.json' with { type: 'json' }
 
 const localSandbox = () => desktopSandbox(fileURLToPath(new URL('.',import.meta.url)))
 
@@ -105,7 +106,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           if (info.state !== 'ready') throw new Error('桌面工作区尚未准备好。')
           project = meta.project
           paired = {sessionId,user}
-          result = encode({...info,sessionId,user,interactive,commandsWhenLocked:true,workspaceExec:!!(await sandbox())})
+          result = encode({...info,sessionId,user,interactive,helperVersion:pkg.version,commandsWhenLocked:true,workspaceExec:!!(await sandbox())})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
         }
       }
@@ -144,7 +145,7 @@ async function main() {
   function menu() {
     console.log('\n  P  生成配对码     D  断开     Q  退出\n')
   }
-  console.log('\n  DSH · Windows 桌面测试助手\n')
+  console.log('\n  DSH · Windows 桌面测试助手 ' + pkg.version + '\n')
   console.log('  配对将允许 dsh 工作区在当前账户下运行 PowerShell、操作桌面和传输文件。')
   console.log('  仅在专用测试机中使用。不要把配对码发到聊天里。')
   console.log('  配对后锁屏仍允许运行普通命令。停止新请求请按 D 并回车。')
@@ -176,7 +177,7 @@ async function main() {
           }
         }, () => { pending = null; log('配对码已过期。'); menu() })
         log(state.user + ' · Session ' + state.sessionId)
-        console.log('\n  在 dsh 的「交互桌面」中输入下方配对码，2 分钟内有效。\n\n  ' + code + '\n')
+        console.log('\n  在 dsh 的「运行模式 → 完整模式」中输入下方配对码，2 分钟内有效。\n\n  ' + code + '\n')
       } catch (err) { log(err.code === 'EADDRINUSE' ? '已有助手正在等待配对，请先关闭它。' : '无法启动配对，请检查交互桌面及 PowerShell。') }
     }
   } finally { stop(); cli.close() }

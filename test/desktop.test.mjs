@@ -50,6 +50,7 @@ test('single-use desktop pairing rejects wrong keys, cross-project input, protec
   const request=await enter()
   const opened=await request('open')
   assert.equal(opened.meta.sessionId,1)
+  assert.equal(opened.meta.helperVersion,JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8')).version)
   const retry=connect(port,'127.0.0.1')
   t.after(()=>retry.destroy())
   await assert.rejects(once(retry,'connect'))

@@ -102,6 +102,11 @@ window.__ModuleLoader__.load({
 @media(max-width:450px){.rdvm .top{gap:6px;padding:10px}.rdvm .top .signal{max-width:32%;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}}
 .rdvm .setup button{font-size:12px;padding:5px 8px}
 .rdvm .access .segment.execution{grid-template-columns:1fr 1fr}
+.rdvm .segment.execution button[aria-pressed=true]{background:var(--vm-accent);color:#fff;box-shadow:none}
+.rdvm .kit{display:block}
+.rdvm .kit code{overflow-wrap:anywhere;user-select:all;font:12px/1.55 ui-monospace,monospace}
+.rdvm .kit .line{gap:6px}
+.rdvm .kit .sub{gap:7px;min-width:0}
 .rdvm .access .line small{font-size:12px}
 .rdvm .access>button{justify-self:start}
 .rdvm .code{font-size:12px;font-family:ui-monospace,monospace;letter-spacing:0}
@@ -489,40 +494,118 @@ window.__ModuleLoader__.load({
         canConnect && button(busy === 'auto' ? '正在连接…' : '连接', undefined, { type: 'submit', value: 'auto', className: 'primary', disabled: !!busy })))
     }
 
-    function RuntimeMode({ active, host, busy, run }) {
+    function DesktopKit({active,sessionId,workspaceId,busy}) {
+      const [result,setResult] = useState(null)
+      const [pending,setPending] = useState('')
+      const desktop = active.desktop
+      const version = active.kitVersion
+      const current = desktop?.helperVersion
+      const installed = current === version
+      const {scope,revision,canWorkspace,effect} = active.access
+      const canSend = (!desktop || desktop.connected) && ['workspace','authorized'].includes(effect)
+      const disabled = !!busy || !!pending || !canWorkspace
+      const title = !desktop ? '安装或更新桌面助手' : installed ? '桌面助手已是配套版本' :
+        current ? '桌面助手版本不同，查看更新' : '旧助手未报告版本，查看更新'
+      async function copy(value,ok) {
+        try { await navigator.clipboard.writeText(value); return ok }
+        catch { return '请手动复制下方内容。' }
+      }
+      async function prepare(kind) {
+        if (disabled) return
+        if (!window.isSecureContext) {
+          setResult({error:true,message:'请通过 HTTPS 或 localhost 访问 dsh 后再获取安装包。'})
+          return
+        }
+        setPending(kind)
+        setResult(null)
+        try {
+          const send = kind === 'send'
+          const info = await api(send ? 'sendKit' : 'kitLink',sessionId,{expectedWorkspaceId:workspaceId,revision,scope})
+          if (send) {
+            setResult({value:info.path,digest:info.sha256,
+              message:info.reused ? '已核对并复用 Windows 上的安装包。' : '已发送到当前 Windows 工作区。'})
+            return
+          }
+          const url = new URL('api/rustdesk-use',document.baseURI)
+          if (url.origin !== window.location.origin) throw new Error('助手下载链接与当前 dsh 站点不一致。')
+          url.searchParams.set('desktopKit',info.ticket)
+          if (kind === 'link') {
+            const message = await copy(url.href,'已复制下载链接。')
+            setResult({message:message+' 5 分钟内有效一次，请用能访问同一 dsh Web 的 Windows 浏览器打开。',
+              value:url.href,digest:info.sha256})
+          } else {
+            const response = await fetch(url,{credentials:'same-origin',cache:'no-store',redirect:'error'})
+            if (!response.ok || !response.headers.get('content-type')?.startsWith('application/zip'))
+              throw new Error('下载链接已失效，请重新下载。')
+            const data = await response.arrayBuffer()
+            const hash = await window.crypto.subtle.digest('SHA-256',data)
+            const hex = Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('')
+            if (hex !== info.sha256) throw new Error('助手包校验失败，请重新下载。')
+            const a = document.createElement('a')
+            a.href = URL.createObjectURL(new Blob([data],{type:'application/zip'}))
+            a.download = info.filename
+            a.click()
+            setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+            setResult({message:'已通过校验，正在下载 ' + info.filename,digest:info.sha256})
+          }
+        } catch (err) { setResult({error:true,message:err.message}) }
+        finally { setPending('') }
+      }
+      return h('details',{className:'setup kit'},
+        h('summary',null,title + ' · ' + version),
+        box('sub',
+          current && hint('当前运行 ' + current + '，插件配套 ' + version + '。'),
+          hint('在桌面账户下解压 ZIP，打开 Install-Desktop.cmd 确认。更新前请在旧助手中输入 Q 退出，然后重新配对。'),
+          box('line',
+            button('下载到本机',()=>prepare('download'),{disabled}),
+            !['localhost','127.0.0.1','[::1]'].includes(window.location.hostname) &&
+              window.location.protocol === 'https:' && button('复制下载链接',()=>prepare('link'),{disabled}),
+            button('发送到 Windows',()=>prepare('send'),{disabled:disabled||!canSend})),
+          hint(canSend ? '发送到 ' + active.user + ' 的工作区，仅传 ZIP。桌面账户无权读取时请直接下载。'
+            : '发送到 Windows 需要可写的工作区和有效连接。也可以直接下载安装包。'),
+          pending && hint(pending==='send' ? '正在发送并校验…' : '正在准备安装包…'),
+          result && box('sub',
+            h('small',{role:'status',className:result.error?'warn':'ok'},result.message),
+            result.value && h('code',null,result.value),
+            result.value && button('复制',async()=>setResult({...result,message:await copy(result.value,'已复制。')}),{disabled}),
+            result.digest && h('details',null,h('summary',null,'核对 ZIP 的 SHA-256'),h('code',null,result.digest)))))
+    }
+
+    function RuntimeMode({ active, host, busy, run, sessionId, workspaceId }) {
       const [selecting, setSelecting] = useState(false)
       const code = useRef(null)
       const { revision, scope, canWorkspace } = active.access
       const desktop = active.desktop
       const full = active.mode === 'full'
       const paired = full && desktop?.connected
+      const selectedMode = selecting || active.mode
       const disabled = !!busy || !canWorkspace
       function submit(event) {
         event.preventDefault()
         const value = code.current.value.trim()
         code.current.value = ''
         if (!window.isSecureContext || disabled || !value) return
-        setSelecting(false)
         run('execution', { mode:'full', scope, revision, code:value })
       }
       return box('access',
         box('line', h('strong', null, '运行模式'),
           h('small', { className:'push' }, busy === 'execution' ? '正在切换…' :
-            paired ? desktop.user + ' · Session ' + desktop.sessionId :
-            full ? '完整模式已断开' : 'SSH · ' + host.user)),
+            paired ? '当前 · ' + desktop.user + ' · Session ' + desktop.sessionId :
+            full ? '完整模式已断开' : '当前 · SSH · ' + host.user)),
         box('segment execution',
           button('精简模式', () => setSelecting(full ? 'lite' : false),
-            { 'aria-pressed':!full, disabled:!!busy }),
+            { 'aria-pressed':selectedMode === 'lite', disabled:!!busy }),
           button('完整模式', () => setSelecting(paired ? false : 'full'), {
-            'aria-pressed':full, disabled:disabled && !paired,
+            'aria-pressed':selectedMode === 'full', disabled:!!busy || (disabled && !paired),
             title: disabled ? '请在受支持的主对话中配对桌面助手' : undefined })),
         selecting === 'lite' && box('setup',
           h('strong', null, '切换到精简模式？'),
           hint('将结束整个工作区的桌面配对，改用 SSH 账户 ' + host.user + '。文件不会迁移，本次完整授权会清除。'),
-          box('line', button('取消', () => setSelecting(false)),
+          box('line', button('取消', () => setSelecting(false),{disabled:!!busy}),
             button('确认切换', () => run('execution', {mode:'lite',scope,revision}), {className:'primary',disabled:!!busy}))),
-        selecting === 'full' && (window.isSecureContext ? h('form', { className:'sub', onSubmit:submit },
-          hint('使用另一 Windows 账户已安装的桌面助手。按 P 并回车，在两分钟内输入配对码。自动准备安装文件已停用。'),
+        selectedMode === 'full' && active.kitVersion && h(DesktopKit,{key:'kit-'+revision,active,sessionId,workspaceId,busy}),
+        selecting === 'full' && (window.isSecureContext ? h('form', { key:'pair-'+revision, className:'sub', onSubmit:submit },
+          hint('在另一个 Windows 账户的助手中按 P 并回车，输入两分钟内有效的配对码。配对成功后才会切换账户。'),
           h('label', { className:'field' }, '一次性配对码',
             h('input', { ref:code, type:'password', autoComplete:'off', maxLength:32, pattern:'[0-9a-fA-F]{32}',
               required:true, autoFocus:true, placeholder:'仅在此处粘贴，不要发到对话里' })),
@@ -741,7 +824,8 @@ window.__ModuleLoader__.load({
           box('line', h('strong', null, t.name), button('复制连接 ID', copy, { className: 'push plain' }),
             button('编辑', () => { setDraft({ ...t }); setNote(null); setRemoving(false) }, { disabled: !!busy })),
           here && visible && active.access && h(RuntimeMode, {
-            key: 'execution-' + active.access.revision, active, host: t, busy, run
+            key: JSON.stringify([expectedWorkspaceId,t.name,active.mode,active.desktop?.connected,active.desktop?.sessionId]),
+            active, host: t, busy, run, sessionId, workspaceId:expectedWorkspaceId
           }),
           here && active.access && h(RemoteAccess, {
             key: active.access.revision, active, workspace, host: t, busy, run

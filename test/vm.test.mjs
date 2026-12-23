@@ -245,6 +245,7 @@ test('real DSH defineTool, route header and no remote tools before attachment',
       method: 'POST', headers, body: JSON.stringify({ action: 'list' })
     }))
     assert.equal((await call({})).status, 403)
+    assert.equal((await route.fetch(new Request('http://localhost/api/rustdesk-use?desktopKit=bad'))).status,404)
     assert.equal((await (await call({ 'content-type': 'application/json', 'x-dsh-rustdesk-use': '1' })).json()).ok, true)
     assert.match(await registered.get('vm_status').execute({}, exec), /没有绑定/)
   })

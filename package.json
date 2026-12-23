@@ -1,6 +1,6 @@
 {
   "name": "dsh-rustdesk-use",
-  "version": "0.2.1-beta.1",
+  "version": "0.2.1-beta.2",
   "description": "Share a Windows test connection across chats in a DeepSeek Harness workspace through a RustDesk TCP tunnel and SSH.",
   "author": "ulooln",
   "license": "MIT",
@@ -39,6 +39,7 @@
     "desktop-channel.mjs",
     "desktop-host.mjs",
     "desktop-helper.mjs",
+    "desktop-kit.mjs",
     "desktop-setup.ps1",
     "Install-Desktop.cmd",
     "Remove-Desktop.cmd",
@@ -68,6 +69,7 @@
     "docs/testing.md",
     "docs/releasing.md",
     "docs/images/sidebar.png",
+    "docs/images/helper.png",
     "docs/images/trust.png",
     "docs/images/login.png",
     "docs/images/diagnosis.png",
