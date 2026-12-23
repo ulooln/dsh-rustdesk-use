@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
+import { desktopKit } from './desktop-kit.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { gzip, gzipSync } from 'node:zlib'
@@ -436,6 +437,93 @@ try {
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 finally { if ($owned) { [IO.File]::Delete($tmp) } }
 `)
+}
+
+// Prepare only the matching helper distribution under the already verified
+// runner directory. Nothing here runs the installer or changes Windows ACLs.
+export async function prepareDesktopKit(target, runner, signal, report, run = runSSH) {
+  const kit = await desktopKit()
+  const leaf = 'desktop-' + kit.manifestHash.slice(0,24)
+  const archive = leaf + '.zip'
+  const inspect = async () => {
+    signal.throwIfAborted()
+    const source = `& {
+${guard}
+try {
+  $dir = ${directoryExpr(runner.path)}
+  CheckPath $dir
+  if (!(Test-Path -LiteralPath $dir -PathType Container)) { throw 'KIT_DIRECTORY' }
+  $zip = Join-Path $dir '${archive}'
+  $cache = Join-Path $dir '${leaf}'
+  CheckPath $cache
+  function VerifyKit($folder) {
+    $file = Join-Path $folder 'desktop-manifest.json'
+    CheckPath $file
+    if ((FileHash $file) -ne '${kit.manifestHash}') { throw 'KIT_CONFLICT' }
+    $manifest = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+    $props = @($manifest.hashes.PSObject.Properties)
+    if ($manifest.version -ne '${kit.version}' -or @(Get-ChildItem -LiteralPath $folder -Force).Count -ne ($props.Count + 1)) { throw 'KIT_CONFLICT' }
+    foreach ($prop in $props) {
+      $file = Join-Path $folder $prop.Name
+      CheckPath $file
+      if ((FileHash $file) -ne $prop.Value) { throw 'KIT_CONFLICT' }
+    }
+  }
+  if (!(Test-Path -LiteralPath $cache)) {
+    CheckPath $zip
+    if (!(Test-Path -LiteralPath $zip)) { Write-Output 'DSH_KIT_MISSING'; return }
+    $tmp = Join-Path $dir ('desktop-part-' + [guid]::NewGuid().ToString('N'))
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $stream = [IO.File]::Open($zip,'Open','Read','Read')
+    try {
+      if ((StreamHash $stream) -ne '${kit.sha256}') { throw 'KIT_CONFLICT' }
+      [IO.Compression.ZipFile]::ExtractToDirectory($zip,$tmp)
+      VerifyKit $tmp
+      try { [IO.Directory]::Move($tmp,$cache) }
+      catch { if (!(Test-Path -LiteralPath $cache -PathType Container)) { throw } }
+    } finally { $stream.Dispose() }
+  }
+  CheckPath $cache
+  VerifyKit $cache
+  $entry = Join-Path $cache 'Install-Desktop.cmd'
+  Write-Output ('DSH_KIT_READY ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($entry)))
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+}
+
+`.replaceAll('\n','\r\n')
+    const {stdout} = await run(target,ps+'-Command -',source,signal,45000,65536)
+    const response = stdout.toString().trim()
+    if (response === 'DSH_KIT_MISSING') return
+    const match = /^DSH_KIT_READY ([a-zA-Z0-9+/]+=*)$/.exec(response)
+    if (!match) throw new Error('Invalid helper response')
+    const path = Buffer.from(match[1],'base64').toString('utf8')
+    const parent = win32.dirname(win32.dirname(path))
+    if (path.length>255 || /[\x00-\x1f"<>|&%`$!^]/.test(path) || win32.normalize(path)!==path ||
+        (runner.path === userPath ? !/^[a-z]:\\.+\\DshVM\\runtime$/i.test(parent) : win32.relative(runner.path,parent)!=='') ||
+        path !== win32.join(parent,leaf,'Install-Desktop.cmd')) throw new Error('Invalid helper path')
+    return path
+  }
+  try {
+    report?.('helperProbe')
+    let path = await inspect()
+    const reused = !!path
+    if (!path) {
+      signal.throwIfAborted()
+      report?.('helperTransfer',{file:archive,bytes:0,total:kit.bytes.length})
+      const cmd = installCommand(runner.path,archive,kit.sha256)
+      const ack = await step(run,target,archive,cmd,await compress(kit.bytes),signal,kit.bytes.length)
+      if (ack !== 'DSH_INSTALLED') throw new Error('No helper acknowledgement')
+      report?.('helperVerify')
+      path = await inspect()
+      if (!path) throw new Error('Missing helper package')
+    }
+    return {state:'ready',path,version:kit.version,reused}
+  } catch (err) {
+    signal.throwIfAborted()
+    if (/KIT_CONFLICT|DSH_LINK/i.test(err.diagnostic || err.message))
+      err.userMessage = '助手目录或文件校验异常，已停止准备并保留现有文件。精简模式可用。'
+    throw err
+  }
 }
 
 // Only the fixed program and the validated project identifier appear in

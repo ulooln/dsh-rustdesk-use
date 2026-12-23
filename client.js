@@ -157,7 +157,10 @@ window.__ModuleLoader__.load({
       cache: [3, '正在校验本地运行时', '检查 Linux 端缓存的 node.exe。'],
       windowsDownload: [3, 'Windows 正在直接下载 node.exe'],
       verify: [3, '正在校验 node.exe', '等待 Windows 确认完整文件的 SHA-256。'],
-      launch: [4, '正在启动 Windows 运行器', '等待运行器返回主机信息和工作区。']
+      launch: [4, '正在启动 Windows 运行器', '等待运行器返回主机信息和工作区。'],
+      helperProbe: [4, '正在检查桌面助手', '检查配套版本和 Windows 安装文件。'],
+      helperTransfer: [4, '正在传输桌面助手'],
+      helperVerify: [4, '正在解包并校验桌面助手', '完成后请在桌面账户中确认安装。']
     }
     function amount(bytes, total) {
       if (total >= 1048576 && bytes > 0 && bytes < 1048576)
@@ -205,7 +208,7 @@ window.__ModuleLoader__.load({
       const duration = Math.floor(elapsed / 60) + ' 分 ' + String(elapsed % 60).padStart(2, '0') + ' 秒'
       const [current, title, info] = stage === 'download' ? [file === 'rdcli' ? 0 : 3, '正在下载 ' + file]
         : stage === 'upload' ? [3, (offset ? '正在续传 ' : '正在上传 ') + file] : phases[stage] || phases[fallback]
-      const script = stage === 'upload' && file !== 'node.exe'
+      const script = stage === 'helperTransfer' || (stage === 'upload' && file !== 'node.exe')
       const measured = !script && Number.isFinite(bytes) && total > 0
       const percent = measured ? (bytes > 0 && bytes * 100 < total
         ? Math.floor(10000 * bytes / total) / 100 : Math.floor(100 * bytes / total)) : undefined
@@ -485,6 +488,9 @@ window.__ModuleLoader__.load({
       hint(draft.runtimeSource === 'windows'
         ? '缺少 node.exe 时，由 Windows 从 nodejs.org 下载并校验。两个脚本仍通过 SSH 传输。'
         : 'Linux 准备 node.exe，通过 SSH 分块上传并支持续传。测试机无需联网下载。'),
+      h('label',{className:'line'},h('input',{type:'checkbox',checked:draft.desktopSetup!==false,
+        onChange:e=>update({desktopSetup:e.target.checked}),style:{minHeight:0,width:'auto'}}),'连接时自动准备桌面助手'),
+      hint('将配套版本备到 Windows 运行器目录。桌面账户需已有读取权限。只使用精简模式可以关闭。'),
       field('Linux SSH 私钥路径', 'identityFile', '/home/dev/.ssh/dsh_win11'),
       field('Linux 文件交换目录', 'exchangeDir', '/home/dev/project/vm-exchange'),
       hint('请预先建立交换目录。首次连接可使用 Windows 账户密码自动配置登录密钥。已有密钥可在上方填写路径。'))),
@@ -494,18 +500,22 @@ window.__ModuleLoader__.load({
         canConnect && button(busy === 'auto' ? '正在连接…' : '连接', undefined, { type: 'submit', value: 'auto', className: 'primary', disabled: !!busy })))
     }
 
-    function DesktopKit({active,sessionId,workspaceId,busy}) {
+    function DesktopKit({active,sessionId,workspaceId,busy,run}) {
       const [result,setResult] = useState(null)
       const [pending,setPending] = useState('')
       const desktop = active.desktop
       const version = active.kitVersion
       const current = desktop?.helperVersion
-      const installed = current === version
+      const installed = current === version && desktop?.connected
+      const setup = active.helperSetup
+      const ready = setup?.state === 'ready'
+      const [copied,setCopied] = useState('')
       const {scope,revision,canWorkspace,effect} = active.access
       const canSend = (!desktop || desktop.connected) && ['workspace','authorized'].includes(effect)
       const disabled = !!busy || !!pending || !canWorkspace
-      const title = !desktop ? '安装或更新桌面助手' : installed ? '桌面助手已是配套版本' :
-        current ? '桌面助手版本不同，查看更新' : '旧助手未报告版本，查看更新'
+      const title = installed ? '桌面助手已是配套版本' :
+        desktop?.connected ? (current ? '桌面助手版本不同，查看更新' : '旧助手未报告版本，查看更新') :
+        setup?.state === 'error' ? '未能自动准备助手' : ready ? '桌面助手安装文件已备好' : '安装或更新桌面助手'
       async function copy(value,ok) {
         try { await navigator.clipboard.writeText(value); return ok }
         catch { return '请手动复制下方内容。' }
@@ -551,24 +561,39 @@ window.__ModuleLoader__.load({
         } catch (err) { setResult({error:true,message:err.message}) }
         finally { setPending('') }
       }
-      return h('details',{className:'setup kit'},
-        h('summary',null,title + ' · ' + version),
+      const fallback = h('details',{className:'sub'},
+        h('summary',null,'手动获取 ZIP'),
         box('sub',
-          current && hint('当前运行 ' + current + '，插件配套 ' + version + '。'),
-          hint('在桌面账户下解压 ZIP，打开 Install-Desktop.cmd 确认。更新前请在旧助手中输入 Q 退出，然后重新配对。'),
+          hint('备用方式需要在桌面账户下解压后打开 Install-Desktop.cmd。'),
           box('line',
             button('下载到本机',()=>prepare('download'),{disabled}),
             !['localhost','127.0.0.1','[::1]'].includes(window.location.hostname) &&
               window.location.protocol === 'https:' && button('复制下载链接',()=>prepare('link'),{disabled}),
             button('发送到 Windows',()=>prepare('send'),{disabled:disabled||!canSend})),
           hint(canSend ? '发送到 ' + active.user + ' 的工作区，仅传 ZIP。桌面账户无权读取时请直接下载。'
-            : '发送到 Windows 需要可写的工作区和有效连接。也可以直接下载安装包。'),
+            : '发送到工作区需要有效连接和写入权限。'),
           pending && hint(pending==='send' ? '正在发送并校验…' : '正在准备安装包…'),
           result && box('sub',
             h('small',{role:'status',className:result.error?'warn':'ok'},result.message),
             result.value && h('code',null,result.value),
             result.value && button('复制',async()=>setResult({...result,message:await copy(result.value,'已复制。')}),{disabled}),
             result.digest && h('details',null,h('summary',null,'核对 ZIP 的 SHA-256'),h('code',null,result.digest)))))
+      return h('details',{className:'setup kit',open:setup && !installed ? true : undefined},
+        h('summary',null,title + ' · ' + version),
+        box('sub',
+          current && hint('当前运行 ' + current + '，插件配套 ' + version + '。'),
+          !current && setup?.lastPaired && hint('上次配对版本 ' + setup.lastPaired + '，本次配对后核实当前版本。'),
+          ready && !installed && box('sub',
+            hint('首次使用或从旧版升级时，在桌面账户按 Win + R，粘贴入口并回车，核对来源后点「确定」。'),
+            h('code',{'aria-label':'助手安装入口'},'"'+setup.path+'"'),
+            box('line',button('复制安装入口',async()=>setCopied(await copy('"'+setup.path+'"','已复制。')),{disabled:!!busy}),
+              copied && hint(copied)),
+            hint((setup.reused ? '已复用校验过的文件。' : '已自动传输并解包。')+'通过此入口安装后，助手会在桌面解锁且空闲时提示新版。'),
+            hint('若桌面账户看不到入口，请核对运行器目录的读取权限。')),
+          setup?.state === 'error' && h('small',{className:'warn'},setup.message),
+          setup && !installed && button(busy==='checkKit'?'正在复查…':'重新检查助手',
+            ()=>run('checkKit',{revision,scope}),{disabled}),
+          fallback))
     }
 
     function RuntimeMode({ active, host, busy, run, sessionId, workspaceId }) {
@@ -603,7 +628,7 @@ window.__ModuleLoader__.load({
           hint('将结束整个工作区的桌面配对，改用 SSH 账户 ' + host.user + '。文件不会迁移，本次完整授权会清除。'),
           box('line', button('取消', () => setSelecting(false),{disabled:!!busy}),
             button('确认切换', () => run('execution', {mode:'lite',scope,revision}), {className:'primary',disabled:!!busy}))),
-        selectedMode === 'full' && active.kitVersion && h(DesktopKit,{key:'kit-'+revision,active,sessionId,workspaceId,busy}),
+        selectedMode === 'full' && active.kitVersion && h(DesktopKit,{key:'kit-'+revision,active,sessionId,workspaceId,busy,run}),
         selecting === 'full' && (window.isSecureContext ? h('form', { key:'pair-'+revision, className:'sub', onSubmit:submit },
           hint('在另一个 Windows 账户的助手中按 P 并回车，输入两分钟内有效的配对码。配对成功后才会切换账户。'),
           h('label', { className:'field' }, '一次性配对码',

@@ -31,7 +31,7 @@ function profile(t) {
 }
 
 export function createWorkspace(home, { send = createTransport(home), tunnel = openTunnel, manage = startManaged,
-  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, workspaceRegistry, sessions, policyOf } = {}) {
+  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, prepareKit, workspaceRegistry, sessions, policyOf } = {}) {
   const file = join(home, 'targets.json')
   const links = new Map()
   const pending = new Map()
@@ -169,6 +169,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       ...(desktop ? { desktop: { ...desktop.machine, connected: !offline } } : {}),
       windows: l.machine.release, arch: l.machine.arch, root: desktop?.machine.root ?? l.machine.root,
       automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError,
+      ...(sidebar && l.helperSetup && {helperSetup:l.helperSetup}),
       ...(sidebar && l.lastDiagnostic ? { lastDiagnostic: l.lastDiagnostic } : {}), lastJob: l.lastJob }
   }
 
@@ -192,6 +193,30 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (type === 'login') return { login: { ...common, user: shown.user } }
     if (type === 'admin') return { admin: { ...common, user: shown.user } }
     return { trust: { ...common, alias: candidate.alias, kind: candidate.kind, fingerprint: candidate.fingerprint } }
+  }
+
+  function pairingRecord(link) {
+    const {name,user,rustdeskId,server} = link.target
+    const key = sha256(JSON.stringify([name,user,rustdeskId,server,link.machine.hostname]))
+    return join(home,'desktop-'+key+'.version')
+  }
+
+  async function ensureKit(link, signal) {
+    if (!prepareKit || link.target.desktopSetup === false) return
+    const timeout = AbortSignal.timeout(90000)
+    const combined = AbortSignal.any([signal,link.abort.signal,timeout])
+    try {
+      const lastPaired = (await readFile(pairingRecord(link),'utf8').catch(()=> '')).trim()
+      const setup = await prepareKit(link.target,link.runner,combined,link.report)
+      if (/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?$/.test(lastPaired)) setup.lastPaired = lastPaired
+      combined.throwIfAborted()
+      return setup
+    } catch (err) {
+      signal.throwIfAborted()
+      link.abort.signal.throwIfAborted()
+      return {state:'error',message:timeout.aborted ? '桌面助手准备超时，精简模式可用。'
+        : err.userMessage || '桌面助手准备失败，请检查 SSH 连接和运行器目录的读写权限。精简模式可用。'}
+    }
   }
 
   async function openSession(id, link, signal, firstAttempt, configured) {
@@ -239,6 +264,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     signal.throwIfAborted()
     Object.assign(link, { machine: meta, runner: reply.runner, verifiedAt: Date.now(),
       access: connectionAccess(sessions, policyOf, abort.signal) })
+    link.helperSetup = await ensureKit(link,signal)
+    signal.throwIfAborted()
     abort.signal.addEventListener('abort', () => link.desktop?.close(), { once: true })
     managed?.signal.addEventListener('abort', () => {
       link.lastError = managed.error()
@@ -377,6 +404,15 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     link.access.retarget()
     link.jobs = new Map()
     link.lastJob = link.lastError = link.lastDiagnostic = undefined
+    if (desktop?.machine.helperVersion && link.helperSetup) {
+      const version = desktop.machine.helperVersion
+      link.helperSetup.lastPaired = version
+      const path = pairingRecord(link), tmp = path+'.'+randomUUID()+'.tmp'
+      try {
+        await writeFile(tmp,version,{flag:'wx',mode:0o600})
+        await rename(tmp,path)
+      } catch { /* Last paired version is only a hint and never a permission. */ }
+    }
   }
 
   // A ticket serves only our static helper package. Keep it out of status,
@@ -466,6 +502,20 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       await serialize(() => change(key, action === 'save' ? body.host : null, body.createOnly, id))
     } else if (action === 'trust' || action === 'login' || action === 'adminLogin' || action === 'cancelTrust') {
       Object.assign(result, await decide(id, body, signal))
+    } else if (action === 'checkKit') {
+      const link = links.get(id)
+      const caller = sessions?.get(sessionId)
+      const revision = link?.access.describe(caller,true)
+      if (!id || id !== body.expectedWorkspaceId || !link || link.abort.signal.aborted || !caller ||
+          !revision.canWorkspace || revision.revision !== body.revision || body.scope !== 'workspace' ||
+          link.checking || link.target.desktopSetup === false || !prepareKit)
+        throw new Error('请在已连接的主对话刷新后重试。')
+      link.checking = true
+      try {
+        const setup = await ensureKit(link,signal)
+        if (links.get(id) !== link) throw new Error('连接已变化。')
+        link.helperSetup = setup
+      } finally { link.checking = false }
     } else if (action === 'kitLink' || action === 'sendKit') {
       const link = links.get(id)
       if (!id || id !== body.expectedWorkspaceId || !link) throw new Error('请在已连接的工作区重新操作。')

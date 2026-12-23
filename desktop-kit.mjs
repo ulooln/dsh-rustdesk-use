@@ -61,7 +61,8 @@ async function build() {
   const hashes = Object.fromEntries([...entries].map(([name,data]) => [name,sha256(data)]))
   entries.set('desktop-manifest.json',Buffer.from(JSON.stringify({version:kitVersion,hashes},null,2)+'\n'))
   const bytes = zip(entries)
-  return { filename, version:kitVersion, sha256:sha256(bytes), bytes }
+  return { filename, version:kitVersion, sha256:sha256(bytes), bytes,
+    manifestHash:sha256(entries.get('desktop-manifest.json')) }
 }
 
 let cached

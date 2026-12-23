@@ -1,21 +1,44 @@
-﻿param([switch]$Remove, [switch]$VerifyOnly)
+﻿param([switch]$Remove, [switch]$VerifyOnly, [string]$PackageDirectory)
 $ErrorActionPreference = 'Stop'
-$files = 'package.json','desktop-helper.mjs','desktop-channel.mjs','runner.mjs','wire.mjs','sandbox.mjs','LICENSE','windows-acl-ed8a775ed6f36afb.mjs'
+$fromUpdate = !!$PackageDirectory
+$source = $PSScriptRoot
+$sourceFile = Join-Path $PSScriptRoot 'update-source.txt'
+if ($fromUpdate) {
+  if ($Remove -or !(Test-Path -LiteralPath $sourceFile -PathType Leaf)) { throw '未设置助手更新目录。' }
+  $trusted = [IO.File]::ReadAllText($sourceFile).Trim()
+  $source = [IO.Path]::GetFullPath($PackageDirectory)
+  if ($trusted -notmatch '^[a-z]:\\' -or [IO.Path]::GetDirectoryName($source) -ne $trusted -or
+      [IO.Path]::GetFileName($source) -notmatch '^desktop-[a-f0-9]{24}$') { throw '更新来源与首次确认的目录不一致。' }
+}
+$folder = [IO.Path]::GetFileName($source)
+$managed = $folder -match '^desktop-[a-f0-9]{24}$'
+$parent = [IO.Path]::GetDirectoryName($source)
+$files = 'package.json','desktop-setup.ps1','desktop-helper.mjs','desktop-channel.mjs','runner.mjs','wire.mjs','sandbox.mjs','LICENSE','windows-acl-ed8a775ed6f36afb.mjs'
 if (!$Remove) {
-  $manifestPath = Join-Path $PSScriptRoot 'desktop-manifest.json'
+  $manifestPath = Join-Path $source 'desktop-manifest.json'
   if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
     throw '请先从 dsh 的「完整模式」下载配套 Windows ZIP 并完整解压。'
   }
+  if ($managed) {
+    if ($source -notmatch '^[a-z]:\\') { throw '自动更新只支持本机目录。' }
+    $part = $source
+    while ($part) {
+      if ((Get-Item -LiteralPath $part -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '助手来源不能是链接。' }
+      $part = [IO.Path]::GetDirectoryName($part)
+    }
+    $hash = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash
+    if ($folder -ne ('desktop-' + $hash.Substring(0,24))) { throw '助手清单与来源不一致。' }
+  }
   $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
   foreach ($file in $files) {
-    $src = Join-Path $PSScriptRoot $file
+    $src = Join-Path $source $file
     if (!(Test-Path -LiteralPath $src -PathType Leaf) -or
         ((Get-Item -LiteralPath $src -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
         (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash -ne $manifest.hashes.$file) {
       throw "文件缺失或校验失败 $file，请重新下载并解压。"
     }
   }
-  $package = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  $package = Get-Content -LiteralPath (Join-Path $source 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
   if ($package.name -ne 'dsh-rustdesk-use' -or $package.version -ne $manifest.version -or
       $package.version -notmatch '^\d+\.\d+\.\d+(-beta\.\d+)?$') { throw '助手版本信息不一致。' }
   Write-Host '已核对桌面助手文件' $package.version
@@ -53,12 +76,25 @@ if (Test-Path -LiteralPath $entry) {
     $installed = Get-Content -LiteralPath $previous -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($installed.name -ne 'dsh-rustdesk-use') { throw '目标目录中存在其他程序，请检查目录。' }
     $current = $installed.version
-    if ($current -eq $package.version) { $action = '重新安装' }
+    if ($current -eq $package.version) {
+      if ($fromUpdate) { return }
+      $action = '重新安装'
+    } elseif ($current -match '^\d+\.\d+\.\d+(-beta\.\d+)?$') {
+      $a = $current -split '-beta\.'
+      $b = $package.version -split '-beta\.'
+      $cmp = ([version]$a[0]).CompareTo([version]$b[0])
+      if ($cmp -gt 0 -or ($cmp -eq 0 -and ($a.Count -eq 1 -or
+        ($b.Count -eq 2 -and [int]$a[1] -gt [int]$b[1])))) { throw '本机助手版本更新，已停止降级。' }
+    }
   }
-  Write-Host '当前版本' $current '。请先在旧助手中输入 Q 并回车，正在运行的测试可能被中断。'
+  if (!$fromUpdate) { Write-Host '当前版本' $current '。请先在旧助手中输入 Q 并回车，正在运行的测试可能被中断。' }
 }
 Write-Host $action $package.version '到' $dest
-if ((Read-Host "输入 YES $action 并启用登录启动，其他输入取消") -cne 'YES') { return }
+$message = "将$action DSH 桌面测试助手 $($package.version) 到 $dest。"
+if ($current) { $message += "`n当前版本 $current。" }
+if ($managed) { $message += "`n仅信任自己的测试主机。以后从下列目录检查更新，每次仍需你确认。`n$parent" }
+$message += "`n`n助手随当前用户登录可见启动。配对后允许该工作区执行命令、操作桌面和传输文件。`n`n是否确认$action？"
+if ($wsh.Popup($message,0,"DSH 桌面助手 · $action",305) -ne 1) { return }
 
 [void][IO.Directory]::CreateDirectory($dest)
 if ((Get-Item -LiteralPath $dest -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '安装目录不能是链接。' }
@@ -70,12 +106,22 @@ switch ($cpu) {
   default { throw '需要 Windows x64 或 ARM64。' }
 }
 $node = Join-Path $env:ProgramFiles 'nodejs\node.exe'
-if (!(Test-Path -LiteralPath $node -PathType Leaf) -or (Get-Item -LiteralPath $node).VersionInfo.ProductMajorPart -lt 22) {
+$systemNode = $false
+if ((Test-Path -LiteralPath $node -PathType Leaf) -and (Get-Item -LiteralPath $node).VersionInfo.ProductMajorPart -ge 22) {
+  $signature = Get-AuthenticodeSignature -LiteralPath $node
+  $systemNode = $signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match '^CN=OpenJS Foundation,'
+  if (!$systemNode) { Write-Warning '系统 Node.js 未通过签名检查，将使用固定版本并核对摘要。' }
+}
+if (!$systemNode) {
   $node = Join-Path $dest 'node-v24.22.1.exe'
   if (!(Test-Path -LiteralPath $node)) {
     $tmp = Join-Path $dest ([Guid]::NewGuid().ToString() + '.part')
     try {
-      $local = Join-Path $PSScriptRoot 'node.exe'
+      $local = Join-Path $source 'node.exe'
+      if ($managed) {
+        $candidate = Join-Path $parent 'node.exe'
+        if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -eq $digest) { $local = $candidate }
+      }
       if (Test-Path -LiteralPath $local -PathType Leaf) { [IO.File]::Copy($local,$tmp) }
       else {
         Write-Host '正在从 nodejs.org 下载 Node.js 24.22.1 …'
@@ -99,8 +145,17 @@ foreach ($file in $files) {
 }
 foreach ($file in $files) {
   $to = Join-Path $dest $file
-  [IO.File]::Copy((Join-Path $PSScriptRoot $file),$to,$true)
+  [IO.File]::Copy((Join-Path $source $file),$to,$true)
   if ((Get-FileHash -LiteralPath $to -Algorithm SHA256).Hash -ne $manifest.hashes.$file) { throw "安装后校验失败 $file" }
+}
+$record = Join-Path $dest 'update-source.txt'
+if ((Test-Path -LiteralPath $record) -and ((Get-Item -LiteralPath $record -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+  throw '更新目录记录不能是链接。'
+}
+if ($managed) {
+  [IO.File]::WriteAllText($record,$parent,[Text.UTF8Encoding]::new($false))
+} elseif (Test-Path -LiteralPath $record -PathType Leaf) {
+  [IO.File]::WriteAllText($record,'',[Text.UTF8Encoding]::new($false))
 }
 $shortcut.TargetPath = $node
 $shortcut.Arguments = '"' + $entry + '"'
@@ -110,3 +165,4 @@ $shortcut.WindowStyle = 1
 $shortcut.Save()
 Write-Host "$action 完成。" '以后登录此账户时会自动打开助手。运行 Remove-Desktop.cmd 可取消。'
 Start-Process -FilePath $link -WindowStyle Normal
+if ($fromUpdate) { Write-Output 'DSH_UPDATED' }

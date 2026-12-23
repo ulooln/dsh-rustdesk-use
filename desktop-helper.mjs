@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process'
+import { readFile, readdir, lstat, realpath } from 'node:fs/promises'
 import { promisify } from 'node:util'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
 import { listenForPair, packets, pairingCode, writePacket } from './desktop-channel.mjs'
-import { encode, identifier, partsOf, receive } from './wire.mjs'
+import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
 import { handle } from './runner.mjs'
 import { desktopSandbox } from './sandbox.mjs'
 import pkg from './package.json' with { type: 'json' }
@@ -129,6 +130,50 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
   }
 }
 
+function versionParts(version) {
+  const match = /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-beta\.(\d{1,6}))?$/.exec(version)
+  return match && [+match[1],+match[2],+match[3],match[4]===undefined ? Infinity : +match[4]]
+}
+
+export function newerHelper(candidate, current) {
+  const a = versionParts(candidate), b = versionParts(current)
+  if (!a || !b) return false
+  const i = a.findIndex((n,i)=>n!==b[i])
+  return i !== -1 && a[i] > b[i]
+}
+
+// Check only the directory approved by the desktop user during installation.
+// No network listener, pairing code, or remote command is involved.
+export async function availableUpdate(dir, current = pkg.version) {
+  if (!(await lstat(dir)).isDirectory() || relative(await realpath(dir),dir) !== '') return
+  let best
+  for (const entry of await readdir(dir,{withFileTypes:true})) {
+    if (!entry.isDirectory() || !/^desktop-[a-f0-9]{24}$/.test(entry.name)) continue
+    try {
+      const folder = join(dir,entry.name)
+      const file = join(folder,'desktop-manifest.json')
+      const stat = await lstat(file)
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > 32768) continue
+      const bytes = await readFile(file)
+      if ('desktop-'+sha256(bytes).slice(0,24)!==entry.name) continue
+      const {version} = JSON.parse(bytes)
+      if (typeof version==='string' && newerHelper(version,best?.version ?? current))
+        best = {version,folder}
+    } catch { /* Incomplete packages never trigger a prompt. */ }
+  }
+  return best
+}
+
+async function reviewUpdate(folder) {
+  // Invoke the already installed, local review dialog. It verifies the complete
+  // package before prompting. No program in the new package is launched here.
+  const script = fileURLToPath(new URL('./desktop-setup.ps1',import.meta.url))
+  const shell = join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe')
+  const {stdout} = await promisify(execFile)(shell,['-NoProfile','-File',script,'-PackageDirectory',folder],
+    {maxBuffer:65536})
+  return /^DSH_UPDATED\r?$/m.test(stdout)
+}
+
 async function main() {
   if (process.platform !== 'win32' || !process.stdin.isTTY || !process.stdout.isTTY)
     throw new Error('请在 Windows 测试账户的可见终端中运行。')
@@ -151,14 +196,42 @@ async function main() {
   console.log('  配对后锁屏仍允许运行普通命令。停止新请求请按 D 并回车。')
   console.log('  断开会禁止新请求。已经启动的程序可能继续运行。')
   menu()
+  let reviewing = false, checking = false, declined, closed = false
+  const source = await readFile(new URL('./update-source.txt',import.meta.url),'utf8').catch(()=> '')
+  let pairing = false
+  const idle = () => !closed && !pending && !current && !pairing
+  async function checkUpdate() {
+    if (checking || !idle() || !/^[a-z]:\\/i.test(source)) return
+    checking = true
+    try {
+      const candidate = await availableUpdate(source)
+      if (!candidate || candidate.version === declined || !idle()) return
+      const state = await desktopState()
+      if (desktopBlock(state) || !idle()) return
+      reviewing = true
+      declined = candidate.version
+      log('可更新至 ' + candidate.version + '。请在桌面核对来源并确认，取消将保留当前版本。')
+      if (await reviewUpdate(candidate.folder)) {
+        closed = true
+        log('新助手已启动，当前窗口即将退出。')
+        cli.close()
+      } else log('本次未更新，继续使用 ' + pkg.version + '。')
+    } catch (err) {
+      if (err.code!=='ENOENT') log('无法检查或完成更新，请从 dsh 面板核对助手目录和权限。')
+    } finally { reviewing = checking = false }
+  }
+  const timer = source && setInterval(checkUpdate,20000)
+  if (source) void checkUpdate()
   try {
     for await (const input of cli) {
       const cmd = input.trim().toLowerCase()
+      if (reviewing) { log('请先完成或取消桌面更新确认。'); continue }
       if (cmd === 'q') break
       if (cmd === 'd') { stop(); log('已断开。'); menu(); continue }
       if (cmd !== 'p') { menu(); continue }
       if (current) { log('已有连接。如要更换，请先按 D 并回车。'); continue }
       stop()
+      pairing = true
       try {
         const state = await desktopState()
         const message = desktopBlock(state)
@@ -179,8 +252,9 @@ async function main() {
         log(state.user + ' · Session ' + state.sessionId)
         console.log('\n  在 dsh 的「运行模式 → 完整模式」中输入下方配对码，2 分钟内有效。\n\n  ' + code + '\n')
       } catch (err) { log(err.code === 'EADDRINUSE' ? '已有助手正在等待配对，请先关闭它。' : '无法启动配对，请检查交互桌面及 PowerShell。') }
+      finally { pairing = false }
     }
-  } finally { stop(); cli.close() }
+  } finally { closed = true; if (timer) clearInterval(timer); stop(); cli.close() }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)

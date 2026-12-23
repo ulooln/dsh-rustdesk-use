@@ -2,7 +2,7 @@
 
 [中文](README.md) · [Setup guide](docs/setup.md) · [Windows helper](docs/windows.md) · [Changes](CHANGELOG.md)
 
-Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.1-beta.2`** is experimental. Install this version from source. The older GitHub Release has a different interface.
+Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.1-beta.3`** is experimental. Install this version from source. The older GitHub Release has a different interface.
 
 ## Choose a runtime
 
@@ -39,13 +39,12 @@ For a linked checkout on `main`, use `git pull --ff-only`, verify the version, r
 
 ## Install or update the helper
 
-Skip this for lite mode. Open **RustDesk 连接 → 运行模式 → 完整模式** and expand the helper section. The panel shows the matching version and the running helper's version when available.
+After SSH authentication, DSH checks for the matching kit in the Windows runner directory. It transfers, verifies and extracts missing kits, then verifies and reuses them on reconnect. For a lite-only setup, turn off **连接时自动准备桌面助手** under **编辑 → 高级设置**.
 
-- **下载到本机** downloads a verified ZIP in your browser.
-- **复制下载链接** copies a single-use link valid for five minutes. This option appears on HTTPS sites outside localhost. Windows must be able to reach the same DSH Web instance.
-- **发送到 Windows** transfers only the ZIP to the currently active account's remote project when workspace writes are authorized. If B cannot read A's directory, use the browser download.
+1. For the first install or an upgrade from beta.2 or earlier, quit any old helper with `Q`. Open **RustDesk 连接 → 运行模式 → 完整模式** and select **复制安装入口**. As desktop user B, press **Win + R**, paste the path, press Enter and check the source, version and visible logon startup setting before clicking **OK**.
+2. Helpers installed this way check for updates while unlocked, idle and unpaired. Confirm to update and reopen, or cancel to keep the current version. Before pairing, DSH can show the prepared files and last paired version. Pair to verify the running version.
 
-For an update, enter `Q` in the old helper first. As B, verify the ZIP digest shown in the panel and extract into a private directory. Open `Install-Desktop.cmd`, review the version and path, then enter `YES` to install and enable visible logon startup. Use `Remove-Desktop.cmd` to disable startup. Transfers never launch the installer.
+Use a dedicated local runner directory writable only by trusted accounts and already readable by B. DSH leaves permissions unchanged. If B cannot open the entry, choose an appropriate **Windows 运行器目录** in advanced settings or use **手动获取 ZIP**. Use `Remove-Desktop.cmd` to disable logon startup.
 
 A needs SSH forwarding to `127.0.0.1:49579` on the same machine. Type `P` and press Enter in the unlocked helper. Enter the code in the panel within two minutes and select **配对并切换**. Check `mode`, `user`, `root`, `capabilities` and `access.effect` in `vm_status`. For window tests, use `vm_exec` with `interactive=true`. These require an unlocked desktop and permission to operate outside the write sandbox. Use the RustDesk client for direct screen, keyboard and mouse control.
 
