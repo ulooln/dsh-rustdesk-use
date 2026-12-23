@@ -1,14 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
 import { Writable } from 'node:stream'
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { promisify } from 'node:util'
 import { mkdir, mkdtemp, open, readFile, readdir, rename, writeFile, stat } from 'node:fs/promises'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { resolve, join } from 'node:path'
-import { exchangeLogin, loginKey, installScript, passwordArgs, withAskpass } from '../login.mjs'
+import { exchangeLogin, loginSession, loginKey, installScript, passwordArgs, withAskpass } from '../login.mjs'
 import { loginUser, loginMethods, sshArgs } from '../transport.mjs'
 import { createWorkspace } from '../workspace.mjs'
 import { registry } from './registry.mjs'
@@ -163,38 +163,51 @@ test('no account password prompt if the SSH server does not offer password auth'
 
 const aclReview = {file:'C:\\Users\\tester\\.ssh\\authorized_keys',users:['LAB\\other'],inherited:true}
 
-// This is a transport double. Only feed synthetic reports to the parser.
-const reportLine='DSH_KEY_ACCESS '+Buffer.from(JSON.stringify(aclReview)).toString('base64')
-const readyLine='DSH_KEY_READY'
+const fileId='A'.repeat(64), aclId='B'.repeat(64)
+const testKey='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI'+'a'.repeat(43)
+const reportLine='DSH_KEY_ACCESS '+Buffer.from(JSON.stringify({...aclReview,fileId,aclId})).toString('base64')
+const readyLine='DSH_KEY_REPAIRED '+fileId+' '+aclId
 const pqWarning='** WARNING: connection is not using a post-quantum key exchange algorithm.\r\n'
 
-function scriptedLogin(initial=[reportLine+'\r\n']) {
-  const stdout=new EventEmitter()
+function scriptedLogin(initial='\r\n'+reportLine+'\r\n\n',firstError=null) {
   const input=[]
-  const stdin=new Writable({write(data,_,cb){input.push(data.toString());cb()}})
   let finish
-  const result=exchangeLogin(callback=>{
-    finish=callback
-    return {stdout,stdin,kill(){throw Error('unexpected timeout')}}
-  },'request','fixture',signal)
-  for (const chunk of initial) stdout.emit('data',Buffer.from(chunk))
-  return {result,input,finish(tail,{err=null,stderr='',prefix=initial.join('')}={}){
-    finish(err,Buffer.from(prefix+tail),Buffer.from(pqWarning+stderr))
+  const result=exchangeLogin((callback,phase)=>{
+    const stdin=new Writable({write(data,_,cb){input.push([phase,data.toString()]);cb()}})
+    if (phase==='inspect') queueMicrotask(()=>callback(firstError,Buffer.from(initial),Buffer.from(pqWarning)))
+    else finish=callback
+    return {stdin,kill(){throw Error('unexpected timeout')}}
+  },plan=>plan ? plan.fileId+' '+plan.aclId : 'request','fixture',signal)
+  return {result,input,finish(tail,{err=null,stderr=''}={}){
+    finish(err,Buffer.from(tail),Buffer.from(pqWarning+stderr))
   }}
 }
 
-test('repair accepts split records and extra blank lines without sending a second confirmation',async()=>{
-  for(const initial of [[reportLine+'\r\n'],[' \t\r','\n',reportLine.slice(0,11),reportLine.slice(11)+'\r','\n\n']]) {
-    const login=scriptedLogin(initial)
-    const review=await login.result
-    assert.deepEqual(review.review,aclReview)
-    assert.deepEqual(login.input,['request'])
-    const completed=review.confirm(signal)
-    login.finish('\r\n  \t\n'+readyLine+'\r\n\r\n')
-    assert.equal(await completed,'fixture')
-    assert.deepEqual(login.input,['request','CONFIRM_KEY_ACCESS\r\n'])
-    assert.throws(()=>review.confirm(signal),/失效/)
+test('two independent commands accept blank lines and require a single snapshot-bound confirmation',async()=>{
+  const login=scriptedLogin()
+  const review=await login.result
+  assert.deepEqual(review.review,aclReview)
+  assert.deepEqual(login.input,[['inspect','request']])
+  const completed=review.confirm(signal)
+  login.finish('\r\n  \t\n'+readyLine+'\r\n\r\n')
+  assert.equal(await completed,'fixture')
+  assert.deepEqual(login.input,[['inspect','request'],['repair',fileId+' '+aclId]])
+  assert.throws(()=>review.confirm(signal),/失效/)
+})
+
+test('inspection must exit successfully with exactly one validated review',async()=>{
+  const bad='DSH_KEY_ACCESS '+Buffer.from(JSON.stringify({...aclReview,fileId,aclId:'tampered'})).toString('base64')
+  for(const [lines,err] of [[reportLine,{code:255}],[reportLine+'\n'+reportLine,null],[bad,null]]) {
+    const login=scriptedLogin(lines,err)
+    await assert.rejects(login.result,e=>!!e.diagnostic && !e.diagnostic.includes('LAB'))
+    assert.equal(login.input.length,1)
   }
+  const cancelled=scriptedLogin()
+  const review=await cancelled.result
+  review.cancel()
+  assert.throws(()=>review.confirm(signal),/失效/)
+  assert.equal(cancelled.input.length,1)
+  assert.throws(()=>installScript(testKey,'fixture',{plan:{phase:'repair',fileId,aclId:"'bad"}}),/检查记录/)
 })
 
 test('a missing, duplicated, mismatched or failed response cannot confirm a repair',async()=>{
@@ -202,7 +215,8 @@ test('a missing, duplicated, mismatched or failed response cannot confirm a repa
     ['\r\n',{},/缺少完成回执/],
     [readyLine+'\n'+readyLine,{},/回执异常/],
     ['unexpected private output\n'+readyLine,{},/回执异常/],
-    [readyLine,{prefix:reportLine+'x\n'},/记录不匹配/],
+    [readyLine.replace(fileId,aclId),{},/记录不匹配/],
+    ['DSH_KEY_READY',{},/记录不匹配/],
     [readyLine,{err:{code:255}},/exit code=255/],
     ['',{err:{killed:true,signal:'SIGTERM'}},/超时/],
     [readyLine,{stderr:'DSH_LOGIN_ERROR DSH_ACL_VERIFY RuntimeException 0x80131501 50\n'},/回读的权限/]
@@ -236,14 +250,71 @@ test('diagnostics include Windows stage, exception and error code without echoin
   })
 })
 
-test('SSH exit while waiting preserves the cause when the user subsequently confirms',async()=>{
-  const login=scriptedLogin()
-  const review=await login.result
-  login.finish('',{err:{code:255},stderr:'DSH_LOGIN_STEP WAIT\nConnection reset by peer\n'})
-  await assert.rejects(review.confirm(signal),err=>/等待用户确认/.test(err.diagnostic) &&
-    /连接被关闭或中断/.test(err.diagnostic) && /255/.test(err.diagnostic))
-  assert.deepEqual(login.input,['request'])
-})
+for (const outcome of ['ok','expired','cancel','lost','bad password','abort']) {
+  test('private SSH control socket and one password per review: '+outcome,async()=>{
+    const home=await dir()
+    const calls=[]
+    const launch=(exe,args,options,done)=>{
+      const op=args.includes('-O') ? args[args.indexOf('-O')+1] : args.includes('-M') ? 'inspect' : 'repair'
+      const chunks=[]
+      calls.push({exe,args,op,options,chunks})
+      const stdin=new Writable({write(chunk,_,cb){chunks.push(chunk.toString());cb()}})
+      stdin.on('finish',()=>{
+        const reply=(s='',code=0,stderr='')=>done(code?{code}:null,Buffer.from(s),Buffer.from(stderr))
+        if (op==='inspect' && outcome==='bad password') return reply('',255,denial)
+        if (op==='inspect') return reply(reportLine)
+        if (op==='check' && outcome==='expired') return reply('',255)
+        if (op==='repair' && outcome==='lost') return reply('',255,'Connection closed')
+        reply(op==='repair'?readyLine:'')
+      })
+      return {stdin}
+    }
+    const first=loginSession(home,base,secret,signal,{key:testKey,identityFile:'fixture'},launch)
+    if (outcome==='expired') await assert.rejects(first,/连接已失效/)
+    else if (outcome==='bad password') await assert.rejects(first,/Windows 登录失败/)
+    else {
+      const exchange=await first
+      assert.deepEqual(exchange.review,aclReview)
+      assert.deepEqual(calls.map(x=>x.op),['inspect','check'])
+      assert.ok(!(await readdir(home)).some(n=>n.startsWith('ask-')))
+      if (outcome==='cancel') await exchange.cancel()
+      if (outcome==='abort') await assert.rejects(exchange.confirm(AbortSignal.abort()),{name:'AbortError'})
+      if (outcome==='ok') {
+        const complete=exchange.confirm(signal)
+        await assert.rejects(exchange.confirm(signal),/失效/)
+        assert.equal(await complete,'fixture')
+      }
+      if (outcome==='lost') await assert.rejects(exchange.confirm(signal),/连接已失效/)
+      await assert.rejects(exchange.confirm(signal),/失效/)
+    }
+    assert.equal(calls.at(-1).op,'exit')
+    assert.equal(calls.filter(c=>c.op==='exit').length,1)
+    const socket=calls[0].args[calls[0].args.indexOf('-S')+1]
+    assert.ok(calls[0].args.includes('ControlPersist=150'))
+    assert.equal(calls[0].options.env.SSH_ASKPASS_REQUIRE,'force')
+    assert.equal(calls[0].chunks.length,1)
+    assert.match(calls[0].chunks[0],/\$phase = 'inspect'/)
+    assert.doesNotMatch(calls[0].chunks[0],/Console\]::ReadLine|CONFIRM_KEY_ACCESS/)
+    for (const {exe,op,args,options,chunks} of calls) {
+      assert.equal(exe,'ssh')
+      assert.ok(args.includes('StrictHostKeyChecking=yes') && args.includes(socket))
+      assert.ok(!JSON.stringify([args,chunks]).includes(secret))
+      if (op!=='inspect') {
+        assert.ok(args.includes('ProxyCommand=/bin/false') && args.includes('BatchMode=yes'))
+        assert.ok(!options.env?.DSH_LOGIN_SOCKET)
+      }
+      if (op==='repair') {
+        assert.equal(chunks.length,1)
+        assert.match(chunks[0],/\$phase = 'repair'/)
+        assert.ok(chunks[0].includes(fileId) && chunks[0].includes(aclId))
+        assert.doesNotMatch(chunks[0],/LAB\\other|C:\\Users\\tester/)
+      }
+    }
+    assert.equal(calls.filter(c=>c.op==='repair').length,['ok','lost'].includes(outcome)?1:0)
+    assert.deepEqual(await readdir(home),[])
+    await assert.rejects(stat(resolve(socket,'..')),{code:'ENOENT'})
+  })
+}
 
 async function repairFixture(t, rejectKey=false, trustTimeout=120000) {
   const calls={password:0, repair:0, cancel:0, close:0}
@@ -353,9 +424,10 @@ test('Windows reviews explicit and inherited grants, protects other entries and 
     ].join('; '))
     const parent=await ps(setup+'(Get-Acl -LiteralPath $dir).Sddl')
     // Simulate ordinary membership; fixtures never refer to a real user profile.
-    const script=installScript(key,'fixture')
+    const build=plan=>installScript(key,'fixture',{plan})
       .replaceAll('$env:USERPROFILE','$env:DSH_TEST_PROFILE')
       .replace('$identity.Groups.Value', '@()')
+    const script=build()
     assert.ok(!script.includes('USERPROFILE') && !script.includes('ProgramData'))
     let releaseBusyFile
     const start=finish=>{
@@ -386,7 +458,7 @@ test('Windows reviews explicit and inherited grants, protects other entries and 
         await (closing ?? held.close())
       }
     }
-    const login=()=>exchangeLogin(start,script,'fixture',signal)
+    const login=()=>exchangeLogin(start,build,'fixture',signal)
     const exclusive=()=>ps(setup+"$f=[IO.File]::Open($p,'Open','ReadWrite','None'); $f.Dispose(); 'released'")
     // An older PowerShell login can still have read/write access. Inspection
     // must be possible while the writer remains open, not after a retry.
@@ -440,27 +512,29 @@ test('Windows reviews explicit and inherited grants, protects other entries and 
     const grant="$a=Get-Acl -LiteralPath $p; $a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($other,'Read','Allow')); [IO.File]::SetAccessControl($p,$a)"
     await ps(setup+grant)
     const originalAcl=await ps(setup+'(Get-Acl -LiteralPath $p).Sddl')
-    for(const [kind,src,expected] of [
-      ['open pipe',script.replace('$decision.Wait(120000)','$decision.Wait(450)'),/DSH_ACL_TIMEOUT/],
-      ['disconnected pipe',script,/DSH_ACL_CANCELLED/],
-      ['invalid confirmation',script,/DSH_ACL_CANCELLED/]
-    ]) await t.test('Windows releases the pending login with '+kind,async()=>{
-      const finished=Promise.withResolvers()
-      let child
+    await t.test('Windows inspection exits before review and cancellation starts no second process',async()=>{
+      const children=[]
       const pending=await exchangeLogin(callback=>{
-        child=start((err,...rest)=>{ callback(err,...rest); finished.resolve(err) })
+        const child=start(callback)
+        children.push(child)
         return child
-      },src,'fixture',signal)
-      try {
-        // Do not signal cancellation or close stdin in the open-pipe case.
-        if(kind==='disconnected pipe') child.stdin.end()
-        if(kind==='invalid confirmation') child.stdin.end('CANCEL\r\n')
-        const err=await finished.promise
-        assert.equal(err?.code,1)
-        assert.ok(!err.killed)
-        await assert.rejects(pending.confirm(signal),e=>expected.test(e.diagnostic))
-      } finally { pending.cancel() }
+      },build,'fixture',signal)
+      assert.equal(children.length,1)
+      assert.equal(children[0].exitCode,0)
+      assert.ok(children[0].stdin.writableEnded)
+      pending.cancel()
+      assert.throws(()=>pending.confirm(signal),/失效/)
+      assert.equal(children.length,1)
       assert.equal(await exclusive(),'released')
+      assert.equal(await readFile(file,'utf8'),original)
+      assert.equal(await ps(setup+'(Get-Acl -LiteralPath $p).Sddl'),originalAcl)
+    })
+    await t.test('a different requested key cannot reuse the first inspection',async()=>{
+      const pending=await exchangeLogin(start,plan=>{
+        const source=build(plan)
+        return plan ? source.replace(key,key.slice(0,-1)+'b') : source
+      },'fixture',signal)
+      await assert.rejects(pending.confirm(signal),e=>/DSH_KEY_CHANGED/.test(e.diagnostic))
       assert.equal(await readFile(file,'utf8'),original)
       assert.equal(await ps(setup+'(Get-Acl -LiteralPath $p).Sddl'),originalAcl)
     })
@@ -474,7 +548,7 @@ test('Windows reviews explicit and inherited grants, protects other entries and 
         const child=start(cb)
         child.stderr.on('data',chunk=>{log+=chunk.toString()})
         return child
-      },stalled,'fixture',signal),e=>/运行时限/.test(e.message) && /exit code=124/.test(e.diagnostic))
+      },()=>stalled,'fixture',signal),e=>/运行时限/.test(e.message) && /exit code=124/.test(e.diagnostic))
       assert.match(log,/DSH_LOGIN_STEP STALLED/)
       assert.equal(await exclusive(),'released')
       assert.equal(await readFile(file,'utf8'),original)
@@ -547,7 +621,13 @@ test('Windows reviews explicit and inherited grants, protects other entries and 
     assert.equal(await readFile(file,'utf8'),original)
     await t.test('missing file uses create-new, then reviews inherited grants before writing',async()=>{
       await rename(file,join(folder,'previous'))
-      const created=await login()
+      const phases=[]
+      const created=await exchangeLogin((cb,phase)=>{
+        phases.push(phase)
+        if (phase==='create') assert.equal(existsSync(file),false)
+        return start(cb)
+      },build,'fixture',signal)
+      assert.deepEqual(phases,['inspect','create'])
       t.after(()=>created.cancel())
       assert.equal(created.review.inherited,true)
       assert.equal(await readFile(file,'utf8'),'')

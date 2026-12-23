@@ -57,13 +57,17 @@ export async function loginKey(home, target, signal) {
 }
 
 function loginSource(file) {
-  return readFileSync(new URL(file, import.meta.url),'utf8').trim().replace(/\r?\n/g,'\r\n')
+  return readFileSync(new URL(file, import.meta.url),'utf8').trim()
 }
 
-// Only the validated public key and a restricted label enter this fixed script.
-// Only the ordinary user path can request an ACL review.
-export function installScript(key, name, { admin = false } = {}) {
+// A follow-up carries only a fixed operation and hex digests. The remote
+// account determines the file, and Windows derives the ACL from it again.
+export function installScript(key, name, { admin = false, plan } = {}) {
   if (!publicKey.test(key)) throw new Error('SSH 公钥无效。')
+  const { phase, fileId = '', aclId = '' } = plan ?? {phase:'inspect'}
+  if (plan && (admin || !['create','append','repair'].includes(phase) ||
+      !validMark(fileId) || (phase === 'create' ? aclId !== '' : !validMark(aclId))))
+    throw new Error('公钥检查记录无效，请重新连接。')
   return [
     '& {',
     "$ErrorActionPreference = 'Stop'",
@@ -88,9 +92,7 @@ export function installScript(key, name, { admin = false } = {}) {
     "$key = '" + key + "'",
     "$line = $key + ' dsh-rustdesk-" + identifier(name) + "'",
     "LoginStep 'OPEN'",
-    `# The only writable open before review is creation of a missing file.
-# CreateNew cannot overwrite a file another process just created.
-$opened = Open-KeyFile 'Inspect'
+    admin ? `$opened = Open-KeyFile 'Inspect'
 if ($null -eq $opened) {
   LoginStep 'CREATE'
   Check-KeyPath
@@ -101,13 +103,60 @@ try {
   $before = $opened.Before
   $snapshot = $opened.Snapshot
   $append = -not ($opened.Text -split '\\s+' -ccontains $key.Split(' ')[1])
-  $review = ${admin ? '$null' : 'Get-KeyReview $opened $identity'}
+  $review = $null
+} finally {
+  $opened.Stream.Dispose()
+  $opened = $null
+}` : [
+      "$phase = '" + phase + "'",
+      "$expectedFile = '" + fileId + "'",
+      "$expectedAcl = '" + aclId + "'",
+      `# Inspection never creates directories or files. Bind even an absent file to
+# the same account, destination and requested public key.
+$binding = $identity.User.Value + [char]0 + $file + [char]0 + $line + [char]0
+$opened = Open-KeyFile 'Inspect'
+if ($null -eq $opened) {
+  $missing = Get-KeyMark ($binding + 'missing')
+  if ($phase -eq 'inspect') {
+    Write-Output ('DSH_KEY_MISSING ' + $missing)
+    exit 0
+  }
+  if ($phase -ne 'create' -or $missing -cne $expectedFile) { throw 'DSH_KEY_CHANGED' }
+  LoginStep 'CREATE'
+  Check-KeyPath
+  [void][IO.Directory]::CreateDirectory($dir)
+  $opened = Open-KeyFile 'Create'
+}
+try {
+  if ($phase -eq 'create' -and $null -eq $missing) { throw 'DSH_KEY_CHANGED' }
+  $before = $opened.Before
+  $snapshot = $opened.Snapshot
+  $append = -not ($opened.Text -split '\\s+' -ccontains $key.Split(' ')[1])
+  $fileId = Get-KeyMark ($binding + $snapshot)
+  $aclId = Get-KeyMark $before
+  if ($phase -in @('repair','append')) {
+    LoginStep 'PLAN'
+    if ($fileId -cne $expectedFile) { throw 'DSH_KEY_CHANGED' }
+    if ($aclId -cne $expectedAcl) { throw 'DSH_ACL_CHANGED' }
+  }
+  $review = Get-KeyReview $opened $identity
 } finally {
   $opened.Stream.Dispose()
   $opened = $null
 }
-${admin ? '' : 'if ($review) { Confirm-KeyAccess $review }'}
-if ($append -or $review) {
+if ($phase -in @('inspect','create') -and $review) {
+  Write-KeyReview $review $fileId $aclId
+  exit 0
+}
+if ($phase -eq 'inspect') {
+  if ($append) { Write-Output ('DSH_KEY_APPEND ' + $fileId + ' ' + $aclId) }
+  else { Write-Output 'DSH_KEY_READY' }
+  exit 0
+}
+if (($phase -eq 'repair') -ne [bool]$review) { throw 'DSH_ACL_CHANGED' }
+if ($phase -eq 'append' -and !$append) { throw 'DSH_KEY_CHANGED' }`
+    ].join('\n'),
+    `if ($append -or $review) {
   $purpose = if (!$review) { 'Append' } elseif ($append) { 'Both' } else { 'Repair' }
   if ($review) { LoginStep 'REOPEN' } else { LoginStep 'APPEND' }
   $opened = Open-KeyFile $purpose
@@ -128,10 +177,10 @@ if ($append -or $review) {
   } finally {
     $opened.Stream.Dispose()
   }
-}`.replaceAll('\n','\r\n'),
+}`,
     admin ? "  & icacls.exe $file /inheritance:r /grant:r 'Administrators:F' /grant:r 'SYSTEM:F' | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'DSH_ADMIN_PROTECT' }" : '',
     "LoginStep 'READY'",
-    "[Console]::WriteLine('DSH_KEY_READY')",
+    phase === 'repair' ? "[Console]::WriteLine('DSH_KEY_REPAIRED ' + $fileId + ' ' + $aclId)" : "[Console]::WriteLine('DSH_KEY_READY')",
     '[Console]::Out.Flush()',
     '} finally {',
     '  if ($null -ne $identity) { $identity.Dispose() }',
@@ -139,7 +188,7 @@ if ($append -or $review) {
     '}',
     'exit 0',
     '}', '', ''
-  ].join('\r\n')
+  ].join('\n').replace(/\r?\n/g,'\r\n')
 }
 
 // The short-lived askpass program contains no credentials. Only the first
@@ -185,10 +234,14 @@ export async function withAskpass(home, password, signal, fn) {
   }
 }
 
-export function passwordArgs(target) {
-  return [...sshBaseArgs(target), '-o', 'PreferredAuthentications=password', '-o', 'NumberOfPasswordPrompts=1',
+const loginCommand = 'powershell.exe -NoLogo -NoProfile -NonInteractive -Command -'
+const validMark = value => typeof value === 'string' && /^[0-9A-F]{64}$/.test(value)
+
+export function passwordArgs(target, socket) {
+  const mux = socket ? ['-M', '-S', socket, '-o', 'ControlPersist=150'] : []
+  return [...sshBaseArgs(target), ...mux, '-o', 'PreferredAuthentications=password', '-o', 'NumberOfPasswordPrompts=1',
     '-o', 'PubkeyAuthentication=no', '-o', 'KbdInteractiveAuthentication=no', '-o', 'PasswordAuthentication=yes',
-    '127.0.0.1', 'powershell.exe -NoLogo -NoProfile -NonInteractive -Command -']
+    '127.0.0.1', loginCommand]
 }
 
 function accessReport(line) {
@@ -199,9 +252,12 @@ function accessReport(line) {
   const valid = s => typeof s === 'string' && s.length > 0 && s.length <= 512 &&
     !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(s)
   if (!valid(value?.file) || !/^[a-z]:\\.+\\\.ssh\\authorized_keys$/i.test(value.file) ||
-      !Array.isArray(value.users) || !value.users.length || value.users.length > 32 ||
+      !validMark(value.fileId) || !validMark(value.aclId) || !Array.isArray(value.users) || !value.users.length || value.users.length > 32 ||
       !value.users.every(valid) || typeof value.inherited !== 'boolean') return
-  return { file:value.file, users:value.users, inherited:value.inherited }
+  return {
+    review: { file:value.file, users:value.users, inherited:value.inherited },
+    plan: {phase:'repair', fileId:value.fileId, aclId:value.aclId}
+  }
 }
 
 // Parse complete, non-empty protocol lines only. Never log the access report:
@@ -212,7 +268,7 @@ function replyLines(output) {
 
 const loginSteps = {
   INIT:'初始化 Windows 登录脚本', OPEN:'只读检查公钥文件', CREATE:'创建缺失的公钥文件',
-  APPEND:'重新打开文件以追加公钥', REOPEN:'确认后重新打开公钥文件', CHECK:'检查文件权限', WAIT:'等待用户确认',
+  APPEND:'重新打开文件以追加公钥', REOPEN:'确认后重新打开公钥文件', CHECK:'检查文件权限', REPORT:'返回公钥权限清单',
   PLAN:'复核原权限并准备修复', APPLY:'写入权限', VERIFY:'回读并核对权限',
   VERIFIED:'权限已核对', KEY:'检查或追加登录公钥', READY:'发送完成回执'
 }
@@ -228,8 +284,6 @@ const windowsFailures = {
   DSH_ACL_LIMIT:'冲突账户或组超过 32 个，请在 Windows 核对。',
   DSH_ACL_COMPLEX:'无法在保留其他规则的情况下安全移除全部冲突授权。',
   DSH_ACL_CHANGED:'检查后 authorized_keys 权限已变化，已停止修复，请重新连接并核对。',
-  DSH_ACL_TIMEOUT:'Windows 等待权限确认超时，未写入权限，请重新连接。',
-  DSH_ACL_CANCELLED:'Windows 未收到有效的修复确认，未写入权限。',
   DSH_ACL_VERIFY:'已尝试写入，但回读的权限与确认方案不一致，请在 Windows 核对。',
   '0x80070005':'当前 SSH 账户没有执行此操作所需的权限。',
   '0x80070020':'公钥文件正被其他进程占用。',
@@ -239,8 +293,8 @@ const windowsFailures = {
   '0x80070070':'目标磁盘空间不足。'
 }
 
-function loginFailure({err, stderr, stdout, elapsed, confirmed, waiting, timedOut, receipt, inputError}) {
-  const repair = confirmed || waiting
+function loginFailure({err, stderr, stdout, elapsed, phase, receipt, inputError}) {
+  const repair = phase === 'repair'
   const steps = Array.from(stderr.matchAll(/^DSH_LOGIN_STEP ([A-Z]+)\r?$/gm), m=>m[1])
   const retries = [...stderr.matchAll(/^DSH_KEY_RETRY ([1-5]) (\d{1,4})\r?$/gm)]
   const delay = retries.reduce((ms,m)=>ms+Number(m[2]),0)
@@ -252,24 +306,26 @@ function loginFailure({err, stderr, stdout, elapsed, confirmed, waiting, timedOu
   let reason
   if (fault) {
     reason = windowsFailures[fault[1]] ?? windowsFailures[fault[3]] ?? 'Windows 在「'+stage+'」阶段报告异常。'
-    if (['DSH_ACL_CHANGED','DSH_KEY_CHANGED','DSH_ACL_TIMEOUT'].includes(fault[1])) message = reason
+    if (['DSH_ACL_CHANGED','DSH_KEY_CHANGED'].includes(fault[1])) message = reason
     if (['OPEN','REOPEN','APPEND'].includes(steps.at(-1)) && retries.length && ['0x80070020','0x80070021'].includes(fault[3]))
       message = '公钥文件仍被占用，自动重试已结束。请关闭占用文件的程序后重新连接。'
   } else if (code === 124 && steps.length) {
     reason = message = 'Windows 登录脚本已达到运行时限，已退出。请核对公钥文件后重新连接。'
   } else if (/Host key verification failed|IDENTIFICATION HAS CHANGED|REVOKED/i.test(stderr)) {
     reason = message = 'SSH 主机指纹校验失败，已停止登录。请先核对目标主机。'
+  } else if (code === 255 && ['repair','append','create'].includes(phase) && !steps.length) {
+    reason = message = '原 SSH 登录连接已失效，无法确认后续命令结果，请核对公钥文件后重新连接。'
   } else if (!repair && /Permission denied/i.test(stderr)) {
     reason = message = 'Windows 登录失败。请核对本地用户名和账户密码（非 PIN），并确认 SSH 服务允许密码登录。'
-  } else if (timedOut || err?.killed || /timed out/i.test(stderr)) reason = '等待 SSH 或 Windows 响应超时。'
+  } else if (err?.killed || /timed out/i.test(stderr)) reason = '等待 SSH 或 Windows 响应超时。'
   else if (code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER') reason = 'SSH 返回的输出超过上限，无法核实完整回执。'
   else if (/Connection refused/i.test(stderr)) reason = 'SSH 连接被拒绝。'
   else if (/connection (?:reset|closed)|broken pipe/i.test(stderr)) reason = 'SSH 连接被关闭或中断。'
-  else if (waiting) reason = '确认前 SSH 进程已退出，修复确认未发送。'
   else if (inputError) reason = 'SSH 输入通道提前关闭，无法确认 Windows 是否收到了请求。'
   else if (err) reason = 'SSH 未正常退出，无法确认操作结果。'
   else reason = receipt + '，无法确认操作结果。'
   const diagnostic = [
+    '[命令] '+({ inspect:'检查公钥',create:'创建公钥文件',append:'追加公钥',repair:'确认后修复权限',admin:'管理员密钥配置' }[phase]),
     '[阶段] '+stage, '[原因] '+reason,
     '[SSH] exit code='+code+'，耗时 '+(elapsed/1000).toFixed(1)+' 秒',
     '[回执] '+receipt+'，收到 '+stdout.length+' 字节标准输出',
@@ -281,93 +337,148 @@ function loginFailure({err, stderr, stdout, elapsed, confirmed, waiting, timedOu
   return errorWithDiagnostic(message,diagnostic.filter(Boolean).join('\n'))
 }
 
-// The first reply is either a final result or an ACL review. Only this
-// authenticated process receives the decision, never a new password login.
-export function exchangeLogin(start, script, identityFile, signal, admin = false) {
+// Each invocation owns one child and sends exactly one complete script.
+// Only the exit callback can deliver a report to the sidebar.
+function commandResult(start, script, phase, signal) {
   signal.throwIfAborted()
-  const prompt = Promise.withResolvers()
-  const done = Promise.withResolvers()
-  const started = performance.now()
-  let waiting = false, confirmed = false, closed = false, timedOut = false
-  let prefix = '', reportLine, inputError
-  let activeSignal = signal
-  const cancel = () => {
-    if (closed) return
-    waiting = false
-    child.stdin.end()
-    child.kill()
-  }
-  const child = start((err, stdout, bytes) => {
-    closed = true
-    clearTimeout(firstReply)
-    activeSignal.removeEventListener('abort', cancel)
-    if (activeSignal.aborted) return done.reject(activeSignal.reason)
-    const lines = replyLines(stdout.toString('utf8'))
-    const actual = reportLine ? lines.slice(1) : lines
-    const matches = !reportLine || (confirmed && lines[0] === reportLine)
-    const ready = actual.length === 1 && actual[0] === 'DSH_KEY_READY'
-    const stderr = decodeStderr(bytes)
-    if (!err && !timedOut && matches && ready && !/^DSH_LOGIN_ERROR /m.test(stderr))
-      return done.resolve(identityFile)
-    if (!reportLine && lines.length === 1 && lines[0] === 'DSH_ADMIN_ACCOUNT' && !admin)
-      return done.reject(Object.assign(new Error('该账户属于管理员组。请确认后使用管理员共享授权。'),{adminAccount:true}))
-    const receipt = reportLine && lines[0] !== reportLine ? '权限确认记录不匹配'
-      : !actual.length ? '缺少完成回执'
-      : !ready ? '回执异常，收到 '+actual.length+' 行非空结果'
-      : '已收到完成回执'
-    done.reject(loginFailure({err, stderr, stdout, elapsed:performance.now()-started,
-      confirmed, waiting, timedOut, receipt, inputError}))
+  return new Promise((resolve, reject) => {
+    const began = performance.now()
+    let inputError
+    let child
+    const abort = () => child?.kill()
+    child = start((err, stdout, bytes) => {
+      signal.removeEventListener('abort', abort)
+      if (signal.aborted) return reject(signal.reason)
+      resolve({err, stdout, stderr:decodeStderr(bytes), elapsed:performance.now()-began, phase, inputError})
+    },phase)
+    signal.addEventListener('abort',abort,{once:true})
+    child.stdin.on('error', e => { inputError = e.code || 'unknown' })
+    child.stdin.end(script)
   })
-  const firstReply = setTimeout(()=>{ timedOut = true; cancel() },60000)
-  firstReply.unref()
-  child.stdin.on('error', e => { inputError = e.code || 'unknown' })
-  activeSignal.addEventListener('abort', cancel, {once:true})
-  if (admin) child.stdin.end(script)
-  else {
-    child.stdout.on('data', chunk => {
-      if (waiting || confirmed || closed || child.stdin.writableEnded) return
-      prefix += chunk.toString('latin1')
-      if (prefix.length > 33000) return cancel()
-      const end = prefix.lastIndexOf('\n')
-      if (end < 0) return
-      const lines = replyLines(prefix.slice(0,end))
-      if (!lines.length) return
-      const review = lines.length === 1 && accessReport(lines[0])
-      if (!review) return child.stdin.end()
-      reportLine = lines[0]
-      clearTimeout(firstReply)
-      waiting = true
-      // The HTTP request may end now. The connection owns cancellation
-      // until the original sidebar submits its one-time decision.
-      activeSignal.removeEventListener('abort', cancel)
-      prompt.resolve({review, cancel, confirm(nextSignal) {
-        if (closed && waiting) return done.promise
-        if (!waiting || closed || child.stdin.destroyed) throw new Error('权限确认已失效，请重新连接。')
-        nextSignal.throwIfAborted()
-        waiting = false
-        confirmed = true
-        activeSignal = nextSignal
-        nextSignal.addEventListener('abort', cancel, {once:true})
-        child.stdin.end('CONFIRM_KEY_ACCESS\r\n')
-        return done.promise
-      }})
-    })
-    child.stdin.write(script)
+}
+
+export async function exchangeLogin(start, build, identityFile, signal, admin = false) {
+  async function step(plan, active) {
+    const phase = plan?.phase ?? (admin ? 'admin' : 'inspect')
+    const result = await commandResult(start,build(plan),phase,active)
+    active.throwIfAborted()
+    const {err,stdout,stderr,inputError} = result
+    const lines = replyLines(stdout.toString('utf8'))
+    const line = lines.length === 1 ? lines[0] : ''
+    if (phase === 'inspect' && line === 'DSH_ADMIN_ACCOUNT' && (!err || err.code === 3))
+      throw Object.assign(new Error('该账户属于管理员组。请确认后使用管理员共享授权。'),{adminAccount:true})
+    const repair = phase === 'repair'
+    const expected = repair ? 'DSH_KEY_REPAIRED '+plan.fileId+' '+plan.aclId : 'DSH_KEY_READY'
+    if (!err && !inputError && !/^DSH_LOGIN_ERROR /m.test(stderr)) {
+      if (line === expected) return identityFile
+      if (phase === 'inspect') {
+        const missing = /^DSH_KEY_MISSING ([A-F0-9]{64})$/.exec(line)
+        if (missing) return step({phase:'create',fileId:missing[1]},active)
+        const append = /^DSH_KEY_APPEND ([A-F0-9]{64}) ([A-F0-9]{64})$/.exec(line)
+        if (append) return step({phase:'append',fileId:append[1],aclId:append[2]},active)
+      }
+      if (phase === 'inspect' || phase === 'create') {
+        const report = accessReport(line)
+        if (report) {
+          let pending = true
+          return {
+            review:report.review,
+            cancel() { pending = false },
+            confirm(nextSignal) {
+              if (!pending) throw new Error('权限确认已失效，请重新连接。')
+              pending = false
+              nextSignal.throwIfAborted()
+              return step(report.plan,nextSignal)
+            }
+          }
+        }
+      }
+    }
+    const receipt = !lines.length ? '缺少完成回执' : lines.length !== 1 ? '回执异常，收到 '+lines.length+' 行非空结果'
+      : line === expected ? '已收到完成回执' : repair ? '权限确认记录不匹配' : '公钥检查回执异常'
+    throw loginFailure({...result,receipt})
   }
-  return Promise.race([done.promise,prompt.promise])
+  return step(undefined,signal)
+}
+
+// OpenSSH normally falls back to a fresh connection if a socket vanishes.
+// Even in the race after a successful check, never make a new TCP connection.
+export function reuseArgs(target, socket, operation) {
+  const args = [...sshBaseArgs(target), '-S',socket, '-o','ControlMaster=no',
+    '-o','BatchMode=yes', '-o','ProxyCommand=/bin/false',
+    '-o','PasswordAuthentication=no', '-o','PubkeyAuthentication=no', '-o','KbdInteractiveAuthentication=no']
+  return operation ? [...args,'-O',operation,'127.0.0.1'] : [...args,'127.0.0.1',loginCommand]
+}
+
+export async function loginSession(home, target, password, signal, {key,identityFile,admin=false}, launch=execFile) {
+  // A private socket per attempt, never shared by profile, workspace or peer.
+  // Short, fixed Linux parent avoids path expansion and AF_UNIX length limits.
+  const dir = admin ? null : await mkdtemp(join(process.platform==='linux' ? '/tmp' : home, 'dsh-key-'))
+  const socket = dir && join(dir,'ctl')
+  const control = action => new Promise(resolve => {
+    const child = launch('ssh',reuseArgs(target,socket,action),
+      {timeout:3500, windowsHide:true, maxBuffer:16384},err=>resolve(!err))
+    child.stdin.on('error',()=>{})
+    child.stdin.end()
+  })
+  let closing, idle
+  function close() {
+    clearTimeout(idle)
+    if (!dir) return
+    return closing ??= (async()=>{
+      // ControlPersist also bounds the idle master if the host dies.
+      try { await control('exit') } catch {}
+      await remove(socket).catch(()=>{})
+      await rmdir(dir).catch(()=>{})
+    })()
+  }
+  let retained = false
+  try {
+    if (dir) await privatePath(dir,true)
+    const result = await withAskpass(home,password,signal,env=>{
+      const start = (finish,phase) => {
+        const first = phase === 'inspect' || phase === 'admin'
+        const args = first ? passwordArgs(target,socket) : reuseArgs(target,socket)
+        return launch('ssh',args,{
+          env:first ? {...process.env,...env} : {...process.env,LC_ALL:'C'},
+          timeout:first ? 60000 : 45000, maxBuffer:65536, windowsHide:true, encoding:'buffer'
+        },finish)
+      }
+      return exchangeLogin(start,plan=>installScript(key,target.name,{admin,plan}),identityFile,signal,admin)
+    })
+    password = undefined
+    signal.throwIfAborted()
+    if (!result?.review) return result
+    if (!await control('check')) throw errorWithDiagnostic(
+      '原 SSH 登录连接已失效，无法等待权限确认，请重新连接。',
+      '[阶段] 检查 SSH 连接复用\n[原因] 无法确认原登录连接仍然可用，未发送修复命令。')
+    signal.throwIfAborted()
+    let consumed = false
+    const cancel = () => { consumed = true; result.cancel(); return close() }
+    idle = setTimeout(cancel,125000)
+    idle.unref()
+    retained = true
+    return {
+      review:result.review, cancel,
+      async confirm(nextSignal) {
+        if (consumed) throw new Error('权限确认已失效，请重新连接。')
+        consumed = true
+        clearTimeout(idle)
+        try { return await result.confirm(nextSignal) }
+        finally { await close() }
+      }
+    }
+  } catch (err) {
+    if (err.diagnostic) err.diagnostic = redactDiagnostic(err.diagnostic,[password])
+    throw err
+  } finally {
+    password = undefined
+    if (!retained) await close()
+  }
 }
 
 export async function setupLogin(home, target, password, signal, { allowAdmin = false } = {}) {
   if (process.platform !== 'linux') throw new Error('自动配置登录密钥需要 Linux 端的 dsh Host。')
-  const { identityFile, key } = await loginKey(home, target, signal)
-  const script = installScript(key, target.name, { admin: allowAdmin })
-  try {
-    return await withAskpass(home, password, signal, env => exchangeLogin(
-      finish => execFile('ssh', passwordArgs(target), {
-        env: { ...process.env, ...env }, timeout: 185000, maxBuffer: 65536, windowsHide: true, encoding: 'buffer'
-      }, finish), script, identityFile, signal, allowAdmin))
-  } catch (err) {
-    if (err.diagnostic) err.diagnostic = redactDiagnostic(err.diagnostic, [password])
-    throw err
-  } finally { password = undefined }
+  const pair = await loginKey(home,target,signal)
+  return loginSession(home,target,password,signal,{...pair,admin:allowAdmin})
 }

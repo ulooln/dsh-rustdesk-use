@@ -1,5 +1,12 @@
-# Only the ordinary account's authorization file is reviewed. The snapshot
-# stays in this PowerShell process. No path or SID comes back from the UI.
+# The browser never supplies paths, principals or file/permission digests.
+# Recompute both digests from the live, authenticated account on each call.
+function Get-KeyMark([string]$value) {
+  $hash = [Security.Cryptography.SHA256]::Create()
+  try {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($value)
+    return [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '')
+  } finally { $hash.Dispose() }
+}
 function Get-KeyReview($opened, $identity) {
   $sid = $identity.User.Value
   $trusted = @($sid, 'S-1-5-18', 'S-1-5-32-544')
@@ -13,7 +20,7 @@ function Get-KeyReview($opened, $identity) {
   if (!$extra.Count) { return }
   return @{ Path=$opened.Stream.Name; Before=$opened.Before; Extra=$extra }
 }
-function Confirm-KeyAccess($review) {
+function Write-KeyReview($review, $fileId, $aclId) {
   $extra = $review.Extra
   $users = @()
   foreach ($rule in $extra) {
@@ -23,14 +30,10 @@ function Confirm-KeyAccess($review) {
   }
   if ($users.Count -gt 32) { throw 'DSH_ACL_LIMIT' }
   $inherited = $extra.IsInherited -contains $true
-  $report = @{ file=$review.Path; users=$users; inherited=$inherited } | ConvertTo-Json -Compress
-  LoginStep 'WAIT'
+  $report = @{ file=$review.Path; users=$users; inherited=$inherited; fileId=$fileId; aclId=$aclId } | ConvertTo-Json -Compress
+  LoginStep 'REPORT'
   [Console]::WriteLine('DSH_KEY_ACCESS ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($report)))
   [Console]::Out.Flush()
-  # A pipe that never closes must not keep this login alive indefinitely.
-  $decision = [DshLogin]::Decision()
-  if (!$decision.Wait(120000)) { throw 'DSH_ACL_TIMEOUT' }
-  if ($decision.Result -cne 'CONFIRM_KEY_ACCESS') { throw 'DSH_ACL_CANCELLED' }
 }
 function Repair-KeyAccess($stream, $identity, $review) {
   if ($stream.Name -cne $review.Path) { throw 'DSH_KEY_CHANGED' }

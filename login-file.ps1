@@ -4,16 +4,13 @@
 Add-Type -TypeDefinition @'
 using System;
 using System.Threading;
-using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 public static class DshLogin {
   public static Timer Deadline(int ms) {
     return new Timer(_ => Environment.Exit(124), null, ms, Timeout.Infinite);
   }
-  public static Task<string> Decision() {
-    return Task.Factory.StartNew<string>(Console.ReadLine);
-  }
+
 }
 [StructLayout(LayoutKind.Sequential)]
 public struct DshKeyFileInfo {
