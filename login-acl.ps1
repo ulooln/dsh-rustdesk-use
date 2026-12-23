@@ -5,13 +5,13 @@ function Confirm-KeyAccess($stream, $identity) {
   $trusted = @($sid, 'S-1-5-18', 'S-1-5-32-544')
   $sidType = [Security.Principal.SecurityIdentifier]
   $sections = [Security.AccessControl.AccessControlSections]'Owner,Access'
+  LoginStep 'CHECK'
   $acl = $stream.GetAccessControl()
   $before = $acl.GetSecurityDescriptorSddlForm($sections)
   $rules = @($acl.GetAccessRules($true, $true, $sidType))
   $extra = @($rules | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted })
-  if ($acl.GetOwner($sidType).Value -ne $sid -or !$acl.AreAccessRulesCanonical) {
-    throw 'DSH_ACL_OWNER'
-  }
+  if ($acl.GetOwner($sidType).Value -ne $sid) { throw 'DSH_ACL_OWNER' }
+  if (!$acl.AreAccessRulesCanonical) { throw 'DSH_ACL_ORDER' }
   if (!$extra.Count) { return }
   $users = @()
   foreach ($rule in $extra) {
@@ -19,12 +19,14 @@ function Confirm-KeyAccess($stream, $identity) {
     catch { $name = $rule.IdentityReference.Value }
     if ($users -notcontains $name) { $users += $name }
   }
-  if ($users.Count -gt 32) { throw 'DSH_ACL_COMPLEX' }
+  if ($users.Count -gt 32) { throw 'DSH_ACL_LIMIT' }
   $inherited = $extra.IsInherited -contains $true
   $report = @{ file=$stream.Name; users=$users; inherited=$inherited } | ConvertTo-Json -Compress
+  LoginStep 'WAIT'
   [Console]::WriteLine('DSH_KEY_ACCESS ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($report)))
   [Console]::Out.Flush()
   if ([Console]::ReadLine() -cne 'CONFIRM_KEY_ACCESS') { throw 'DSH_ACL_CANCELLED' }
+  LoginStep 'PLAN'
   # A changed descriptor requires a new review. Preserve every deny rule and
   # all grants to the account, SYSTEM and the local Administrators group.
   # Converting inherited entries must preserve their exact masks, including
@@ -50,9 +52,12 @@ function Confirm-KeyAccess($stream, $identity) {
     throw 'DSH_ACL_COMPLEX'
   }
   if ($stream.GetAccessControl().GetSecurityDescriptorSddlForm($sections) -cne $before) { throw 'DSH_ACL_CHANGED' }
+  LoginStep 'APPLY'
   $stream.SetAccessControl($acl)
+  LoginStep 'VERIFY'
   $actual = $stream.GetAccessControl()
   if ($actual.GetSecurityDescriptorSddlForm($sections) -cne $acl.GetSecurityDescriptorSddlForm($sections)) {
     throw 'DSH_ACL_VERIFY'
   }
+  LoginStep 'VERIFIED'
 }

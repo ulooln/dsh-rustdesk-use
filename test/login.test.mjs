@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { Writable } from 'node:stream'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { mkdir, mkdtemp, readFile, readdir, writeFile, stat } from 'node:fs/promises'
@@ -156,6 +158,88 @@ test('no account password prompt if the SSH server does not offer password auth'
 
 const aclReview = {file:'C:\\Users\\tester\\.ssh\\authorized_keys',users:['LAB\\other'],inherited:true}
 
+// This is a transport double. Only feed synthetic reports to the parser.
+const reportLine='DSH_KEY_ACCESS '+Buffer.from(JSON.stringify(aclReview)).toString('base64')
+const readyLine='DSH_KEY_READY'
+const pqWarning='** WARNING: connection is not using a post-quantum key exchange algorithm.\r\n'
+
+function scriptedLogin(initial=[reportLine+'\r\n']) {
+  const stdout=new EventEmitter()
+  const input=[]
+  const stdin=new Writable({write(data,_,cb){input.push(data.toString());cb()}})
+  let finish
+  const result=exchangeLogin(callback=>{
+    finish=callback
+    return {stdout,stdin,kill(){throw Error('unexpected timeout')}}
+  },'request','fixture',signal)
+  for (const chunk of initial) stdout.emit('data',Buffer.from(chunk))
+  return {result,input,finish(tail,{err=null,stderr='',prefix=initial.join('')}={}){
+    finish(err,Buffer.from(prefix+tail),Buffer.from(pqWarning+stderr))
+  }}
+}
+
+test('repair accepts split records and extra blank lines without sending a second confirmation',async()=>{
+  for(const initial of [[reportLine+'\r\n'],[' \t\r','\n',reportLine.slice(0,11),reportLine.slice(11)+'\r','\n\n']]) {
+    const login=scriptedLogin(initial)
+    const review=await login.result
+    assert.deepEqual(review.review,aclReview)
+    assert.deepEqual(login.input,['request'])
+    const completed=review.confirm(signal)
+    login.finish('\r\n  \t\n'+readyLine+'\r\n\r\n')
+    assert.equal(await completed,'fixture')
+    assert.deepEqual(login.input,['request','CONFIRM_KEY_ACCESS\r\n'])
+    assert.throws(()=>review.confirm(signal),/失效/)
+  }
+})
+
+test('a missing, duplicated, mismatched or failed response cannot confirm a repair',async()=>{
+  for(const [tail,options,expected] of [
+    ['\r\n',{},/缺少完成回执/],
+    [readyLine+'\n'+readyLine,{},/回执异常/],
+    ['unexpected private output\n'+readyLine,{},/回执异常/],
+    [readyLine,{prefix:reportLine+'x\n'},/记录不匹配/],
+    [readyLine,{err:{code:255}},/exit code=255/],
+    ['',{err:{killed:true,signal:'SIGTERM'}},/超时/],
+    [readyLine,{stderr:'DSH_LOGIN_ERROR DSH_ACL_VERIFY RuntimeException 0x80131501 50\n'},/回读的权限/]
+  ]) {
+    const login=scriptedLogin()
+    const completed=(await login.result).confirm(signal)
+    login.finish(tail,options)
+    await assert.rejects(completed,err=>{
+      assert.match(err.diagnostic,expected)
+      assert.match(err.diagnostic,/\[SSH\] exit code=/)
+      assert.doesNotMatch(err.diagnostic,/DSH_KEY_ACCESS|private output|post-quantum/)
+      return true
+    })
+  }
+})
+
+test('diagnostics include Windows stage, exception and error code without echoing input or output',async()=>{
+  const login=scriptedLogin()
+  const completed=(await login.result).confirm(signal)
+  login.finish('untrusted output',{err:{code:1},stderr:[
+    'DSH_LOGIN_STEP CHECK','DSH_LOGIN_STEP APPLY',
+    'DSH_LOGIN_ERROR DSH_EXCEPTION UnauthorizedAccessException 0x80070005 38',
+    'ssh-ed25519 example '+secret,reportLine,'C:\\Users\\tester'
+  ].join('\r\n')})
+  await assert.rejects(completed,err=>{
+    assert.match(err.diagnostic,/写入权限/)
+    assert.match(err.diagnostic,/没有执行此操作所需的权限/)
+    assert.match(err.diagnostic,/UnauthorizedAccessException.*0x80070005.*38/)
+    assert.doesNotMatch(err.diagnostic,/tester|other|ssh-ed25519|only-for-login|DSH_KEY_ACCESS|untrusted/)
+    return true
+  })
+})
+
+test('SSH exit while waiting preserves the cause when the user subsequently confirms',async()=>{
+  const login=scriptedLogin()
+  const review=await login.result
+  login.finish('',{err:{code:255},stderr:'DSH_LOGIN_STEP WAIT\nConnection reset by peer\n'})
+  await assert.rejects(review.confirm(signal),err=>/等待用户确认/.test(err.diagnostic) &&
+    /连接被关闭或中断/.test(err.diagnostic) && /255/.test(err.diagnostic))
+  assert.deepEqual(login.input,['request'])
+})
+
 async function repairFixture(t, rejectKey=false, trustTimeout=120000) {
   const calls={password:0, repair:0, cancel:0, close:0}
   const home=await dir()
@@ -290,7 +374,8 @@ test('Windows reviews explicit and inherited grants, protects other entries and 
     t.after(()=>stale.cancel())
     await ps(setup+grant.replace("'Read','Allow'","'Write','Allow'"))
     const changed=await ps(setup+'(Get-Acl -LiteralPath $p).Sddl')
-    await assert.rejects(stale.confirm(signal),/权限已变化/)
+    await assert.rejects(stale.confirm(signal),err=>/权限已变化/.test(err.message) &&
+      /DSH_ACL_CHANGED/.test(err.diagnostic) && /复核原权限/.test(err.diagnostic) && !err.diagnostic.includes(fake))
     assert.equal(await ps(setup+'(Get-Acl -LiteralPath $p).Sddl'),changed)
     const direct=await login()
     t.after(()=>direct.cancel())
