@@ -1,7 +1,7 @@
 {
   "name": "dsh-rustdesk-use",
-  "version": "0.2.0-beta.14",
-  "description": "Use a Windows test workspace from a DeepSeek Harness chat through a RustDesk TCP tunnel and SSH.",
+  "version": "0.2.0-beta.15",
+  "description": "Share a Windows test connection across chats in a DeepSeek Harness workspace through a RustDesk TCP tunnel and SSH.",
   "author": "ulooln",
   "license": "MIT",
   "homepage": "https://github.com/ulooln/dsh-rustdesk-use#readme",

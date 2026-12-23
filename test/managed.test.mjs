@@ -7,6 +7,7 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
 import { binary, serverArgs, startManaged } from '../managed.mjs'
 import { createWorkspace } from '../workspace.mjs'
+import { registry } from './registry.mjs'
 import { sshFailure } from '../transport.mjs'
 
 const base = resolve(process.env.VM_TEST_DIR || tmpdir())
@@ -50,7 +51,7 @@ test('listener, Windows verification, no credential on disk/argv/in tool status,
   const child = fakeProcess()
   let verified = false, launched
   const spawned = new Promise(resolve => { launched = resolve })
-  const vm = createWorkspace(dir, {
+  const vm = createWorkspace(dir, { workspaceRegistry: registry(['s','windows'], ['second']),
     manage: (home, t, pass, signal, hooks) => startManaged(home, t, pass, signal, {
       ...hooks,
       binary: async () => '/pinned/rdcli',
@@ -82,7 +83,7 @@ test('listener, Windows verification, no credential on disk/argv/in tool status,
     assert.ok(verified && snapshot.active.automatic)
     assert.ok(!JSON.stringify(snapshot).includes(secret))
     assert.ok(!(await readFile(join(dir, 'targets.json'), 'utf8')).includes(secret))
-    await assert.rejects(ui('connect', { ...args, sessionId: 'second' }), /另一个对话/)
+    await assert.rejects(ui('connect', { ...args, sessionId: 'second' }), /另一个 dsh 工作区/)
     await ui('disconnect')
     assert.equal(child.signalCode, 'SIGKILL')
     assert.equal((await ui('list')).active, null)
@@ -149,7 +150,7 @@ test('a remote exit with an OpenSSH warning and CP936 path error survives automa
   const child = fakeProcess()
   const warning = '** WARNING: connection is not using a post-quantum key exchange algorithm.\n** UTF-8 提示\n'
   const stderr = Buffer.concat([Buffer.from(warning), Buffer.from('cfb5cdb3d5d2b2bbb5bdd6b8b6a8b5c4c2b7beb6a1a30d0a', 'hex')])
-  const vm = createWorkspace(dir, {
+  const vm = createWorkspace(dir, { workspaceRegistry: registry(['s','windows'], ['second']),
     manage: (home, t, pass, signal, hooks) => startManaged(home, t, pass, signal, {
       ...hooks,
       binary: async () => 'fixture', spawn: () => { setImmediate(child.ready); return child }
@@ -184,10 +185,10 @@ test('remote script errors, SSH denial and missing local ssh are distinct', () =
   assert.equal(error(255, 'No ED25519 host key is known for dsh-vm-win11 and you have requested strict checking.\nHost key verification failed.').unknownKey, 'ED25519')
 })
 
-test('failed SSH verification never binds the session and stops the listener', async () => {
+test('failed SSH verification never binds the workspace and stops the listener', async () => {
   const dir = await mkdtemp(join(base, 'managed-'))
   let stopped = false
-  const vm = createWorkspace(dir, {
+  const vm = createWorkspace(dir, { workspaceRegistry: registry(['s','windows'], ['second']),
     manage: async () => ({ signal, close: () => { stopped = true } }),
     send: async () => { throw new Error('Host key verification failed') }
   })

@@ -4,6 +4,7 @@ import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createWorkspace } from '../workspace.mjs'
+import { registry } from './registry.mjs'
 import { createTransport, runtime } from '../deploy.mjs'
 import { encode, sha256 } from '../wire.mjs'
 
@@ -14,10 +15,10 @@ const host = { name: 'win11', port: 22011, user: 'tester', rustdeskId: '12345678
 const signal = new AbortController().signal
 const output = value => ({ stdout: Buffer.from(value), stderr: Buffer.alloc(0) })
 
-test('read progress concurrently, scoped to the pending session and cleared on attach', { timeout: 5000 }, async t => {
+test('read progress concurrently, shared within a workspace and cleared on attach', { timeout: 5000 }, async t => {
   const dir = await home()
   const uploading = Promise.withResolvers(), finish = Promise.withResolvers()
-  const vm = createWorkspace(dir, {
+  const vm = createWorkspace(dir, { workspaceRegistry: registry(['a','side'], ['b']),
     manage: async (_, target, password, sig, { report }) => {
       report('listen')
       return { signal: sig, close() {}, error: () => '已断开' }
@@ -51,6 +52,9 @@ test('read progress concurrently, scoped to the pending session and cleared on a
   const { elapsed, quiet, ...state } = progress
   assert.ok(elapsed >= quiet && quiet >= 0)
   assert.deepEqual(state, { stage: 'upload', file: 'node.exe', bytes: 32770, total: 98306, offset: 2, retry: false })
+  assert.equal((await ui('progress', { sessionId: 'side' })).progress.bytes, 32770)
+  assert.equal((await ui('list', { sessionId: 'side' })).connecting, host.name)
+  await assert.rejects(ui('auto', { sessionId: 'side', name: host.name, project: 'demo' }), /正在连接/)
   assert.deepEqual(await ui('progress', { sessionId: 'b' }), { progress: null })
   assert.equal((await ui('list')).connecting, host.name)
   emit(Buffer.from('\r\n'))
@@ -59,13 +63,16 @@ test('read progress concurrently, scoped to the pending session and cleared on a
   assert.equal((await ui('progress')).progress.stage, 'verify')
   finish.resolve()
   assert.equal((await connected).active.name, host.name)
+  assert.equal((await ui('list', { sessionId: 'side' })).active.name, host.name)
+  await ui('disconnect', { sessionId: 'side' })
+  assert.equal((await ui('list')).active, null)
   assert.deepEqual(await ui('progress'), { progress: null })
   assert.equal((await ui('list')).connecting, undefined)
 })
 
 test('cancelling a manual connection clears progress and ignores late stream events', async t => {
   const reached = Promise.withResolvers(), finish = Promise.withResolvers()
-  const vm = createWorkspace(await home(), { send: async (_, meta, data, sig, runner, report) => {
+  const vm = createWorkspace(await home(), { workspaceRegistry: registry(['a','side'], ['b']), send: async (_, meta, data, sig, runner, report) => {
     reached.resolve(report)
     await finish.promise
     sig.throwIfAborted()

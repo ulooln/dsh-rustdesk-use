@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createWorkspace } from '../workspace.mjs'
+import { registry } from './registry.mjs'
 import { hostAlias, unknownKeyType } from '../hostkey.mjs'
 
 const base = resolve(process.env.VM_TEST_DIR || tmpdir())
@@ -29,7 +30,7 @@ async function fixture(t, { timeout, change = false, refuse = false } = {}) {
   const stats = { opens: 0, starts: 0, stops: 0, writes: 0 }
   const remote = new AbortController()
   const candidate = { kind: 'ED25519', alias, key: 'test-key-not-for-the-browser', fingerprint }
-  const vm = createWorkspace(dir, {
+  const vm = createWorkspace(dir, { workspaceRegistry: registry(['one','two']),
     trustTimeout: timeout,
     manage: async (_, target, pass) => {
       assert.equal(pass, password)
@@ -70,6 +71,9 @@ test('approval consumes one session-bound token, reuses the tunnel and trusts on
   assert.equal(value.active, null)
   assert.equal((await ui('list')).trust, undefined)
   await assert.rejects(vm.tool('status', {}, { agent: { session: { id: 'one' } } }), /没有绑定/)
+  const other = await ui('progress', {}, 'two')
+  assert.equal(other.progress.stage, 'confirm')
+  assert.ok(!JSON.stringify(other).includes(token))
   await assert.rejects(ui('trust', { token }, 'two'), /失效/)
   await assert.rejects(ui('trust', { token: 'guess' }), /失效/)
   await assert.rejects(start(), /正在连接/)

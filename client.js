@@ -134,6 +134,7 @@ window.__ModuleLoader__.load({
       tunnel: [0, '正在准备 RustDesk 隧道', '检查服务器配置和隧道组件。'],
       listen: [0, '正在启动端口映射', '等待本地端口开始监听。'],
       ssh: [1, '正在验证 SSH 连接', '等待 Windows 响应并验证登录身份。'],
+      confirm: [1, '正在等待连接确认', '请回到发起连接的对话完成确认。'],
       fingerprint: [1, '正在读取 SSH 主机指纹'],
       trust: [1, '正在核对并保存主机公钥'],
       login: [1, '正在配置 Windows 登录密钥'],
@@ -276,14 +277,14 @@ window.__ModuleLoader__.load({
         '在 dsh 所在的机器或容器里检查 ssh、ssh-keygen 和 ssh-keyscan。', '核对运行账户、文件路径和权限。不要把私钥发到对话里。'],
       [/RustDesk 设备密码|wrong password/i, 'RustDesk 设备密码不匹配', '设备密码用于建立隧道，和 Windows 登录密码分开验证。',
         '核对 RustDesk ID 和被控端当前的设备密码。', '临时密码可能已经更新，请在被控端确认后再输入。'],
-      [/端口.*占用|端口.*分配|端口.*使用|address already in use/i, '本地端口正在使用', '其他对话、手动隧道或本机程序可能已经使用该端口。',
-        '检查该主机是否已经在其他对话中连接。', '已有手动映射时选择「连接已有隧道」。否则在高级设置中选择空闲端口。'],
+      [/端口.*占用|端口.*分配|端口.*使用|address already in use/i, '本地端口正在使用', '其他工作区、手动隧道或本机程序可能已经使用该端口。',
+        '检查该主机是否已经在其他工作区中连接。', '已有手动映射时选择「连接已有隧道」。否则在高级设置中选择空闲端口。'],
       [/自建|服务器公钥|ID 服务器|网络设置|服务器要求账户/, 'RustDesk 服务器设置需要核对', '主控端与被控端可能使用了不同的服务器，或服务要求账户登录。',
         '确认两端使用相同的公共或自建服务器。', '自建服务请核对 hbbs 地址和服务器公钥。跟随客户端时确认本机能读取网络设置。'],
       [/rdcli|自动隧道需要 Linux|自动配置登录密钥需要 Linux/i, '主控端组件不可用', '自动连接依赖 Linux 环境和对应架构的工具，下载或执行权限可能受限。',
         '确认 dsh Host 的系统、架构和执行权限。', '若下载或校验失败，请按部署指南核对固定版本和文件摘要。'],
-      [/确认已|配置已变化|正在连接|没有绑定|打开一个 dsh|当前对话/, '连接状态已变化', '确认可能已过期，或当前对话与发起连接时不同。',
-        '回到原对话，刷新状态并检查是否已连接。', '若已断开，重新发起连接并在两分钟内完成确认。'],
+      [/确认已|配置已变化|正在连接|没有绑定|dsh 工作区/, '检查工作区连接', '同一 dsh 工作区中的对话共用连接。首次登录或指纹确认只能在发起连接的对话中完成。',
+        '核对当前工作区，刷新状态并检查是否已连接。', '如需切换主机，请在原工作区断开，再重新连接。'],
       [/^Windows 直接下载中断/, 'Windows 下载中断', 'Windows 从 nodejs.org 获取文件时超时或连接中断，自动重试后仍未下载完成。',
         '展开日志查看最后的下载字节数和重试次数。保持目录不变，重新连接即可继续下载。',
         '若反复中断，请检查测试机的网络和代理，或在「编辑 → 高级设置 → 运行时来源」切换到「SSH 上传」。'],
@@ -468,7 +469,7 @@ window.__ModuleLoader__.load({
       field('Linux SSH 私钥路径', 'identityFile', '/home/dev/.ssh/dsh_win11'),
       field('Linux 文件交换目录', 'exchangeDir', '/home/dev/project/vm-exchange'),
       hint('请预先建立交换目录。首次连接可使用 Windows 账户密码自动配置登录密钥。已有密钥可在上方填写路径。'))),
-      hint(canConnect ? '连接会保存主机配置，通过 SSH 自动补齐运行器文件并进入 default 工作区。' : '打开未绑定主机的对话后可以直接连接。'),
+      hint(canConnect ? '连接后进入 Windows 的 default 目录，当前 dsh 工作区内的对话共用连接。' : '请在尚未连接主机的 dsh 工作区中打开对话。'),
       box('bar', button('取消', cancel, { className: 'plain', disabled: busy }),
         button('保存主机', undefined, { type: 'submit', value: 'save', className: canConnect ? 'push' : 'primary push', disabled: busy }),
         canConnect && button(busy === 'auto' ? '正在连接…' : '连接', undefined, { type: 'submit', value: 'auto', className: 'primary', disabled: !!busy })))
@@ -518,7 +519,8 @@ window.__ModuleLoader__.load({
         if (accept && credentials) void run(forcedAction || 'login', Object.assign(credentials, { token }))
         else void run(accept ? 'trust' : 'cancelTrust', { token })
       }
-      const { hosts, active } = snapshot
+      const { hosts, active, workspace } = snapshot
+      const expectedWorkspaceId = workspace?.id
       const connecting = ['auto','connect','trust','login','adminLogin'].includes(busy) ? busy : snapshot.connecting ? 'watch' : ''
       const selected = hosts.find(t => t.name === key) ?? hosts.find(t => t.name === active?.name) ?? hosts[0]
       const here = selected && selected.name === active?.name
@@ -552,10 +554,10 @@ window.__ModuleLoader__.load({
         setBusy('auto')
         try {
           if (saveFirst) {
-            setSnapshot(await api('save', sessionId, { host: t, createOnly: !existing }))
+            setSnapshot(await api('save', sessionId, { host: t, createOnly: !existing, expectedWorkspaceId }))
             choose(t.name)
           }
-          const response = api('auto', sessionId, { name: t.name, project: saveFirst ? 'default' : project.trim(), password })
+          const response = api('auto', sessionId, { name: t.name, project: saveFirst ? 'default' : project.trim(), password, expectedWorkspaceId })
           password = undefined
           receive(await response)
         } catch (err) { setNote({ error: true, text: err.message, diagnostic: err.diagnostic }) }
@@ -566,14 +568,14 @@ window.__ModuleLoader__.load({
         setBusy(action)
         setNote(null)
         try {
-          const response = api(action, sessionId, payload)
+          const response = api(action, sessionId, action === 'list' ? payload : { ...payload, expectedWorkspaceId })
           if (action === 'login' || action === 'adminLogin') delete payload.windowsPassword
           const value = await response
           receive(value)
           if (action === 'save') choose(payload.host.name)
           if (action === 'remove') choose('')
           if (action === 'tunnel') setNote({ text: value.tunnel.note })
-          if (action === 'disconnect') setNote({ text: active.automatic ? '已断开对话并关闭自动隧道。Windows 工作区已保留。' : '已断开对话。请在 RustDesk 中关闭不再使用的手动隧道。' })
+          if (action === 'disconnect') setNote({ text: active.automatic ? '已断开当前工作区的连接并关闭自动隧道。Windows 文件已保留。' : '已断开当前工作区的连接。请在 RustDesk 中关闭不再使用的手动隧道。' })
           if (action === 'list' && value.active) setKey(value.active.name)
         } catch (err) { setNote({ error: true, text: err.message, diagnostic: err.diagnostic }) }
         finally { setBusy('') }
@@ -608,6 +610,7 @@ window.__ModuleLoader__.load({
       }
       function details(t) {
         const facts = [
+          ['dsh 工作区', workspace ? h('span', null, workspace.title, hint(workspace.path)) : '尚未选择'],
           ['RustDesk ID', t.rustdeskId],
           ['服务器', t.serverMode === 'custom' ? t.server : modes[t.serverMode]],
           ['Windows 用户', t.user], ['文件交换目录', t.exchangeDir],
@@ -615,33 +618,33 @@ window.__ModuleLoader__.load({
           ['Windows 运行器', here && active.runner ? active.runner.path + (active.runner.installed ? ' · 已部署' : ' · 已复用') : t.runnerDir || '自动选择']
         ]
         if (here) facts.push(['Windows', active.hostname + ' · ' + active.windows + ' · ' + active.arch],
-          ['工作区', active.root], ['上次验证', new Date(active.verifiedAt).toLocaleString()])
+          ['Windows 工作区', active.root], ['上次验证', new Date(active.verifiedAt).toLocaleString()])
         return h('div', { className: 'sub' },
           box('line', h('strong', null, t.name), button('复制连接 ID', copy, { className: 'push plain' }),
             button('编辑', () => { setDraft({ ...t }); setNote(null); setRemoving(false) }, { disabled: !!busy })),
           h('dl', { className: 'facts' }, ...facts.flatMap(([k, v]) => [
             h('dt', { key: k }, k), h('dd', { key: k + 'Value' }, v)
           ])),
-          !active && sessionId && h(Password, { inputRef: passwordRef, busy, key: t.name }),
-          !active && sessionId && hint('首次部署可能需要几分钟。若传输中断，请保留原目录，重连后校验并续传。'),
+          !active && workspace && h(Password, { inputRef: passwordRef, busy, key: t.name }),
+          !active && workspace && hint('连接后，本工作区内支持调用工具的对话都能使用这台主机。'),
           here && box('route', hint(active.automatic ? '自动隧道 · 断开时释放端口' : '手动隧道 · 由 RustDesk 客户端管理'),
             h('code', null, '127.0.0.1:' + t.port + '  →  127.0.0.1:22')),
           !here && h('label', { className: 'field' }, 'Windows 工作区名',
             h('input', { value: project, placeholder: 'default', onChange: e => setProject(e.target.value) })),
-          !sessionId && hint('请先打开一个 dsh 对话，再连接工作区。'),
-          active && !here && hint('此对话已绑定 ' + active.name + '。请先断开再切换。'),
-          here && hint('本对话可用 vm_push、vm_exec、vm_status 和 vm_pull。SSH 每次操作重新连接。'),
+          !workspace && hint('请先在 dsh 工作区中打开对话，再连接主机。'),
+          active && !here && hint('当前工作区已连接 ' + active.name + '。请先断开再切换。'),
+          active && hint('断开会影响本工作区内所有使用此连接的对话。'),
           !active && h('details', null, h('summary', null, '手动隧道'),
             box('route', h('code', null, '127.0.0.1:' + t.port + '  →  127.0.0.1:22'),
               hint('由 RustDesk 客户端授权并映射，不使用上方密码。'),
               box('line', button('打开隧道', () => { clearPassword(); run('tunnel', { name: t.name }) }, { disabled: !!busy }),
                 button('连接已有隧道', () => { clearPassword(); run('connect', { name: t.name, project: project.trim() }) },
-                  { disabled: !!busy || !sessionId || !project.trim() })))),
+                  { disabled: !!busy || !workspace || !project.trim() })))),
           box('bar',
             button('刷新状态', () => run('list'), { className: 'plain', disabled: !!busy }),
             active ? button('断开 ' + active.name, () => run('disconnect'), { disabled: !!busy, className: 'push' })
               : button(busy === 'login' ? '正在配置密钥…' : busy === 'auto' || busy === 'trust' ? '正在连接…' : '连接', () => automatic(t),
-                { className: 'push primary', disabled: !!busy || !sessionId || !project.trim() })),
+                { className: 'push primary', disabled: !!busy || !workspace || !project.trim() })),
           removing ? box('line', hint('仅移除主机配置，保留远端文件。'),
             button('取消', () => setRemoving(false), { disabled: !!busy }),
             button('确认移除', () => run('remove', { host: { name: t.name } }), { className: 'warn', disabled: !!busy }))
@@ -668,11 +671,11 @@ window.__ModuleLoader__.load({
                   setSnapshot(s => ({ ...s, connecting: null }))
                   void run('list')
                 } : undefined })
-              : draft ? h(HostForm, { draft, setDraft, existing, cancel: () => setDraft(null), inputRef: passwordRef, canConnect: !!sessionId && !active,
+              : draft ? h(HostForm, { draft, setDraft, existing, cancel: () => setDraft(null), inputRef: passwordRef, canConnect: !!workspace && !active,
                 save: (host, connect) => connect ? automatic(host, true) : run('save', { host, createOnly: !existing }), busy })
               : selected ? details(selected)
               : box('sub', h('strong', null, busy ? '正在读取…' : '添加远程主机'),
-                  hint('在当前对话中传输文件、构建和测试程序。请准备好 Windows 测试账户和 RustDesk ID。'),
+                  hint('连接一次，本工作区内支持调用工具的对话即可共用同一台 Windows 测试机。'),
                   box('line', button('添加第一台主机', create, { className: 'primary', disabled: !!busy }))),
               note && !note.error && h('div', { role: 'status', className: 'message' }, note.text),
               failed && h(ErrorNotice, { message: failedMessage, diagnostic: failedDiagnostic })))))

@@ -53,7 +53,7 @@ ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -E sha256
 
 - Linux 或 Windows 下载组件时显示下载方和已下载量。只在已知总大小时显示百分比。SSH 握手和启动等没有固定总量的步骤使用等待动画。
 - 上传 `node.exe` 时，进度来自 Windows 已写入的解压后字节数，包含本次续传前已校验的部分。百分比表示当前文件的进度。达到 100% 后仍需完成完整性校验、脚本部署和工作区启动，看到「已验证」后才可以开始测试。
-- 连续 15 秒没有新进度时，面板显示等待时长。进度查询暂时失败会自动重试，不会重新发起连接。关闭进度面板会暂停刷新，在同一对话重新打开即可继续查看。首次连接需要确认指纹或登录信息时，请保持面板打开。
+- 连续 15 秒没有新进度时，面板显示等待时长。进度查询暂时失败会自动重试，不会重新发起连接。关闭进度面板会暂停刷新，在同一工作区的其他对话中也能查看进度。首次登录和指纹确认请在发起连接的对话中完成，期间保持面板打开。
 
 ## 2. 准备 Linux
 
@@ -128,7 +128,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.14.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.15.tgz"
 ```
 
 ### 检查侧栏入口
@@ -138,7 +138,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.14`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.15`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -163,7 +163,9 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## 5. 工作区和断开
 
-- 主机清单默认位于 `$DSH_HOME/rustdesk-use/targets.json`，未设置时为 `~/.dsh/rustdesk-use/targets.json`。模板见 [targets.example.json](../targets.example.json)。编辑或移除主机会解除使用该配置的对话绑定。
-- 主机别名和工作区名长度为 1–48 个字符，用小写字母或数字开头，其余可含短横线和下划线。不同对话要避免相互覆盖，请分配不同工作区和端口。连接只绑定当前对话，重启 dsh 后需重新连接。
-- 「断开」结束自动隧道。手动隧道需在 RustDesk 关闭。任务和文件保留在登录用户的 `%USERPROFILE%\DshVM\work\<工作区>`。远端进程可能仍在运行。
-- 停用时先断开对话，再执行 `dsh plugin --profile web remove dsh-rustdesk-use` 并重启该实例。卸载不会主动删除主机配置、下载缓存、用户密钥或远端文件。确认不再使用后再由管理员处理。
+- **dsh 工作区**决定连接归属。侧栏显示工作区名称和本机目录。每个工作区最多绑定一台主机，切换对话或工作区保留原连接。重启 dsh 后需重新连接。
+- **主聊和侧聊**在同一工作区共享连接、进度、最后验证时间及最近任务 ID。可以在主聊用 `vm_push` 上传，再在另一个允许使用工具的对话里用 `vm_exec` 测试。并行测试请分别记录任务 ID。只读侧聊无法执行工具。
+- 插件优先采用 dsh 登记的工作区 ID。未登记的侧聊通过 dsh 会话创建目录匹配工作区。没有独立目录的 dsh 子代理可沿父会话查找。无法确定归属时，请在已注册的工作区内打开对话。同名工作区不会合并。
+- **Windows 工作区名**决定远端文件位置，默认是 `default`。任务和文件保留在登录用户的 `%USERPROFILE%\DshVM\work\<工作区>`。如需隔离文件，请指定不同的 Windows 工作区名和本地交换目录。主机别名和 Windows 工作区名均为 1–48 个字符，用小写字母或数字开头，其余可含短横线和下划线。
+- **主机清单**由同一个 dsh 实例共享，默认位于 `$DSH_HOME/rustdesk-use/targets.json`，未设置时为 `~/.dsh/rustdesk-use/targets.json`。模板见 [targets.example.json](../targets.example.json)。编辑或移除主机会解除本工作区的相应绑定。若其他工作区正在使用该主机，需先在相应工作区断开。并行自动连接需要不同的本地端口。
+- **断开**会解除本工作区所有对话的绑定并结束自动隧道。手动隧道需在 RustDesk 中关闭。远端进程可能仍在运行。停用时先断开连接，再执行 `dsh plugin --profile web remove dsh-rustdesk-use` 并重启该实例。卸载会保留主机配置、下载缓存、用户密钥和远端文件。

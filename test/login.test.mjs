@@ -7,6 +7,7 @@ import { resolve, join } from 'node:path'
 import { loginKey, installScript, passwordArgs, withAskpass } from '../login.mjs'
 import { loginUser, loginMethods, sshArgs } from '../transport.mjs'
 import { createWorkspace } from '../workspace.mjs'
+import { registry } from './registry.mjs'
 
 const dir = () => mkdtemp(join(resolve(process.env.VM_TEST_DIR || tmpdir()), 'login-test-'))
 const signal = new AbortController().signal
@@ -74,7 +75,7 @@ async function fixture(t, { trusted = true, fail = '', methods = loginMethods(de
   const home = await dir()
   const generated = join(home, 'auto-key')
   const counts = { starts: 0, logins: 0, closes: 0 }
-  const vm = createWorkspace(home, {
+  const vm = createWorkspace(home, { workspaceRegistry: registry(['a','b']),
     manage: async () => { counts.starts++; return { signal, close: () => counts.closes++, error: () => 'tunnel' } },
     hostKeys: {
       inspect: async () => ({ alias: 'dsh-vm-test_win11', kind: 'ED25519', fingerprint: 'fixture' }),

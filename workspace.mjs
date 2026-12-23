@@ -1,5 +1,5 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { identifier, loadFile, partsOf, saveFile, sha256 } from './wire.mjs'
@@ -21,20 +21,53 @@ function profile(t) {
 }
 
 export function createWorkspace(home, { send = createTransport(home), tunnel = openTunnel, manage = startManaged,
-  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin } = {}) {
+  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, workspaceRegistry, sessions } = {}) {
   const file = join(home, 'targets.json')
   const links = new Map()
   const pending = new Map()
   const shutdown = new AbortController()
   let queue = Promise.resolve()
 
+  // Take identity only from DSH. A conversation id is a lookup hint, never
+  // a connection key. Detached side chats need not appear in the sidebar.
+  async function workspaceOf(sessionId, session) {
+    if (!sessionId || !workspaceRegistry) return
+    const workspaces = workspaceRegistry.list()
+    const visited = new Set()
+    while (sessionId && !visited.has(sessionId)) {
+      visited.add(sessionId)
+      const matches = workspaces.filter(w => w.sessionIds.includes(sessionId))
+      if (matches.length > 1) throw new Error('无法唯一确定 dsh 工作区，请检查会话归属。')
+      if (matches.length) return matches[0]
+      const header = session?.header ?? sessions?.get(sessionId)?.header
+      if (header?.cwd) {
+        if (!isAbsolute(header.cwd)) return
+        try { return await workspaceRegistry.resolveByPath(header.cwd) }
+        catch (err) {
+          if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return
+          throw err
+        }
+      }
+      // Only a DSH child without its own directory may inherit its parent.
+      if (header?.origin !== 'subagent') return
+      sessionId = header.parentSession
+      session = undefined
+    }
+  }
+
+  function pruneRemovedWorkspaces() {
+    for (const id of [...links.keys(), ...pending.keys()]) {
+      if (!workspaceRegistry.get(id)) detach(id)
+    }
+  }
+
   // Keep telemetry on the pending connection only. Never expose link.target,
   // prompts, tokens, SSH output or the connection request to progress readers.
-  function connectionProgress(id) {
+  function connectionProgress(id, sessionId) {
     const link = pending.get(id)
-    if (!link?.progress || link.waiting) return null
+    if (!link?.progress || (link.waiting && link.initiator === sessionId)) return null
     const now = performance.now()
-    return { ...link.progress, elapsed: Math.floor(now - link.started),
+    return { ...(link.waiting ? { stage: 'confirm' } : link.progress), elapsed: Math.floor(now - link.started),
       quiet: Math.floor(now - link.updated), retry: !!link.retry }
   }
 
@@ -78,8 +111,12 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     return errorWithDiagnostic(message, log.join('\n'))
   }
 
-  async function change(key, value, createOnly, keep) {
+  async function change(key, value, createOnly, workspaceId, keep) {
     const targets = await read()
+    for (const [id, link] of [...links, ...pending]) {
+      if (id !== workspaceId && link.target.name === key)
+        throw new Error('其他 dsh 工作区正在使用此主机，请先在该工作区断开再修改配置。')
+    }
     if (value) {
       if (createOnly && Object.hasOwn(targets, key)) throw new Error('主机别名已存在，请换一个别名')
       const { name, ...details } = profile(value)
@@ -165,7 +202,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       await serialize(async () => {
         await checkTarget(link.target)
         signal.throwIfAborted()
-        await change(target.name, target, false, link)
+        await change(target.name, target, false, id, link)
         link.target = target
       })
     } else await checkTarget(target)
@@ -177,21 +214,22 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       abort.abort()
     }, { once: true })
     pending.delete(id)
+    delete link.initiator
     delete link.report
     delete link.progress
     links.set(id, link)
   }
 
   async function connect(id, target, body, signal) {
-    if (!id) throw new Error('请先打开一个 dsh 对话')
-    if (links.has(id) || pending.has(id)) throw new Error('当前对话已连接或正在连接')
+    if (!id) throw new Error('请先在 dsh 工作区中打开一个对话。')
+    if (links.has(id) || pending.has(id)) throw new Error('当前 dsh 工作区已连接或正在连接。')
     const project = identifier(body.project)
     const automatic = body.action === 'auto'
     const portInUse = l => l.target.port === target.port && (automatic || l.automatic)
     if ([...links.values(), ...pending.values()].some(portInUse))
-      throw new Error('该端口正由另一个对话使用，请先断开或使用另一个主机配置。')
+      throw new Error('该端口正由另一个 dsh 工作区使用，请先断开或使用另一个主机配置。')
     const abort = new AbortController()
-    const link = { target, project, abort, automatic, started: performance.now() }
+    const link = { target, project, abort, automatic, initiator: body.sessionId, started: performance.now() }
     link.report = (stage, { file, bytes, total, offset, attempt, full, alternate } = {}) => {
       if (pending.get(id) !== link || abort.signal.aborted) return
       if (stage === 'retry') link.retry = true
@@ -225,7 +263,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     const link = pending.get(id)
     const waiting = link?.waiting
     const expectedAction = waiting?.type === 'admin' ? 'adminLogin' : waiting?.type
-    if (!waiting || waiting.token !== body.token || (body.action !== 'cancelTrust' && body.action !== expectedAction))
+    if (!waiting || link.initiator !== body.sessionId || waiting.token !== body.token ||
+        (body.action !== 'cancelTrust' && body.action !== expectedAction))
       throw new Error('本次确认已失效，请重新连接。')
     stopWaiting(link) // Consume before awaiting anything, including another confirmation.
     if (body.action === 'cancelTrust') return discard(id, link)
@@ -262,13 +301,18 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   }
 
   async function ui(body, signal) {
-    const { action, sessionId: id } = body
-    if (id != null && (typeof id !== 'string' || id.length > 256)) throw new Error('无效会话')
-    if (action === 'progress') return { progress: connectionProgress(id) }
+    const { action, sessionId } = body
+    if (sessionId != null && (typeof sessionId !== 'string' || sessionId.length > 256)) throw new Error('无效会话')
+    pruneRemovedWorkspaces()
+    const workspace = await workspaceOf(sessionId)
+    const id = workspace?.id
+    if (action === 'progress') return { progress: connectionProgress(id, sessionId) }
+    if (body.expectedWorkspaceId != null && body.expectedWorkspaceId !== id)
+      throw new Error('dsh 工作区已变化，请刷新状态后重试。')
     const result = {}
     if (action === 'save' || action === 'remove') {
       const key = identifier(body.host?.name)
-      await serialize(() => change(key, action === 'save' ? body.host : null, body.createOnly))
+      await serialize(() => change(key, action === 'save' ? body.host : null, body.createOnly, id))
     } else if (action === 'trust' || action === 'login' || action === 'adminLogin' || action === 'cancelTrust') {
       Object.assign(result, await decide(id, body, signal))
     } else if (action === 'disconnect') {
@@ -283,8 +327,9 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       }
     } else if (action !== 'list') throw new Error('未知操作')
     const table = await read()
-    if (action === 'list' && connectionProgress(id)) result.connecting = pending.get(id).target.name
-    return { ...result, defaults: { user: 'dshtest', identityFile: join(homedir(), '.ssh', 'dsh_vm'),
+    if (action === 'list' && connectionProgress(id, sessionId)) result.connecting = pending.get(id).target.name
+    return { ...result, workspace: workspace ? { id, title: workspace.title, path: workspace.path } : null,
+      defaults: { user: 'dshtest', identityFile: join(homedir(), '.ssh', 'dsh_vm'),
       exchangeDir: join(homedir(), 'vm-exchange') }, hosts: Object.keys(table).map(k => {
       const t = profile(targetFor(table, k))
       return { ...t, peer: rustdeskPeer(t) }
@@ -292,9 +337,11 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   }
 
   async function tool(op, args, exec, approval) {
-    const id = exec.agent?.session?.id
+    pruneRemovedWorkspaces()
+    const session = exec.agent?.session
+    const id = (await workspaceOf(session?.id, session))?.id
     const l = links.get(id)
-    if (!l) throw new Error('此对话没有绑定远程主机。请从左侧栏的「RustDesk 连接」选择主机，禁止改为在本机执行。')
+    if (!l) throw new Error('当前 dsh 工作区没有绑定远程主机。请从左侧栏的「RustDesk 连接」选择主机，禁止改为在本机执行。')
     if (op === 'status' && !args.job) return status(id)
     if (l.abort.signal.aborted) throw new Error('自动隧道已关闭，请断开后重新连接。')
     const { target: t, project } = l
@@ -327,6 +374,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       callId: exec.callId, signal, reason })
     if (decision !== 'allowed-once') throw new Error('未批准，本次操作未执行')
     signal.throwIfAborted()
+    if ((await workspaceOf(session.id, session))?.id !== id) throw new Error('dsh 工作区已变化，请重新确认主机。')
     if (op === 'push') data = await loadFile(t.exchangeDir, args.local)
     if (op === 'exec') l.lastJob = meta.job
     let reply

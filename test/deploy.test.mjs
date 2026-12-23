@@ -11,6 +11,7 @@ import { createTransport, runnerDirectory, runtime } from '../deploy.mjs'
 import { sshArgs, sshFailure } from '../transport.mjs'
 import { encode, sha256 } from '../wire.mjs'
 import { createWorkspace } from '../workspace.mjs'
+import { registry } from './registry.mjs'
 
 const base = resolve(process.env.VM_TEST_DIR || tmpdir())
 const home = () => mkdtemp(join(base, 'lab-deploy-'))
@@ -452,7 +453,7 @@ test('reject corrupt downloads and cache entries without executing them', async 
 
 test('remote directory denial stays a deployment error even with a stale tunnel warning', async t => {
   const dir = await home()
-  const vm = createWorkspace(dir, {
+  const vm = createWorkspace(dir, { workspaceRegistry: registry(['a']),
     manage: async () => ({ signal, close() {}, error: () => 'RustDesk 隧道未能连接。' }),
     send: createTransport(dir, { run: async (target, cmd) => {
       if (cmd.endsWith('-Command -')) return output('DSH_PLAN x64 user 010')
@@ -479,7 +480,7 @@ test('cancelling while acquiring Node.js prevents uploads and runner launch', as
 test('bad install acknowledgment closes the tunnel, never attaches or launches', async t => {
   const dir = await home()
   let stopped = 0, calls = 0
-  const vm = createWorkspace(dir, {
+  const vm = createWorkspace(dir, { workspaceRegistry: registry(['a']),
     manage: async () => ({ signal, close: () => stopped++ }),
     send: createTransport(dir, { run: async () => output(++calls === 1 ? 'DSH_PLAN x64 user 010' : 'wrong') })
   })

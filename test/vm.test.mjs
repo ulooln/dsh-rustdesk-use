@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { pathToFileURL } from 'node:url'
 import { createWorkspace } from '../workspace.mjs'
+import { registry } from './registry.mjs'
 import { encode, receive, partsOf } from '../wire.mjs'
 import { rustdeskPeer, sshArgs } from '../transport.mjs'
 
@@ -48,7 +49,7 @@ async function fixture(send) {
   const root = await mkdtemp(join(base, 'dsh-vm-'))
   const exchangeDir = join(root, 'exchange')
   await mkdir(exchangeDir)
-  const vm = createWorkspace(join(root, 'plugin'), { send: (...args) => send(root, ...args) })
+  const vm = createWorkspace(join(root, 'plugin'), { workspaceRegistry: registry(['one','side','diagnostic'], ['two']), send: (...args) => send(root, ...args) })
   const ui = (action, args) => vm.ui({ sessionId: 'one', action, ...args }, signal)
   const tool = (op, args, auth = allow) => vm.tool(op, args, exec, auth)
   const target = { ...host, exchangeDir }
@@ -57,7 +58,7 @@ async function fixture(send) {
   return { vm, ui, tool, exchangeDir, target }
 }
 
-test('approval, disconnect and session isolation, no replay after SSH failure', async () => {
+test('approval, disconnect and workspace isolation, no replay after SSH failure', async () => {
   let n = 0
   const { vm, ui, tool, target } = await fixture(async (_, t, m) => {
     if (m.op === 'open') return packet({ state: 'ready', os: 'Windows', hostname: 'win11' })
@@ -76,9 +77,85 @@ test('approval, disconnect and session isolation, no replay after SSH failure', 
   vm.dispose()
 })
 
+test('main, sibling and detached side chats share a workspace, never their approvals', async t => {
+  const workspaceRegistry = registry(['main','peer'], ['elsewhere'])
+  const [first, second] = workspaceRegistry.list()
+  const detached = new Map([
+    ['side', { header: { cwd: first.path } }],
+    ['child', { header: { origin: 'subagent', parentSession: 'side' } }],
+    ['loop', { header: { origin: 'subagent', parentSession: 'loop' } }],
+    ['other', { header: { cwd: second.path, origin: 'subagent', parentSession: 'main' } }],
+    ['orphan', { header: { cwd: join(first.path,'not-a-workspace'), parentSession: 'main' } }]
+  ])
+  const calls = [], approvals = []
+  const vm = createWorkspace(await mkdtemp(join(base,'share-')), {
+    workspaceRegistry, sessions: detached,
+    send: async (target, meta) => {
+      calls.push([target.name,meta.project,meta.op])
+      return packet(meta.op === 'open' ? { state:'ready', os:'Windows', hostname:'lab' }
+        : { state:'finished', job:meta.job })
+    }
+  })
+  t.after(()=>vm.dispose())
+  const ui = (sessionId,action='list',extra) => vm.ui({sessionId, action,...extra},signal)
+  const tool = (id,op='status',args={},header) => vm.tool(op,args,{agent:{session:{id,header}},signal}, {
+    request: async ({agent}) => { approvals.push(agent.session.id); return 'allowed-once' }
+  })
+  const secondHost = {...host,name:'second',port:22012}
+  await ui('main','save',{host})
+  await ui('main','save',{host:secondHost})
+  await ui('main','connect',{name:host.name,project:'build'})
+  for (const id of ['main','peer','side','child']) {
+    assert.equal((await ui(id)).workspace.id,first.id)
+    assert.equal((await ui(id)).active.name,host.name)
+    assert.equal((await tool(id)).project,'build')
+  }
+  assert.equal((await tool('live-only','status',{}, {cwd:first.path})).name,host.name)
+  assert.equal(calls.length,1)
+  const job = await tool('side','exec',{command:'Get-Date'})
+  assert.equal((await tool('peer')).lastJob,job.job)
+  await tool('main','status',{job:job.job})
+  assert.deepEqual(approvals,['side','main'])
+  for (const id of ['other','elsewhere','orphan','loop','unknown',undefined]) {
+    assert.equal((await ui(id,'list',{workspaceId:first.id,cwd:first.path})).active,null)
+    await assert.rejects(tool(id),/没有绑定/)
+  }
+  await assert.rejects(ui('unknown','connect',{name:host.name,project:'other',workspaceId:first.id}),/工作区/)
+  await assert.rejects(ui('side','disconnect',{expectedWorkspaceId:second.id}),/已变化/)
+  await assert.rejects(ui('elsewhere','remove',{host}),/其他 dsh 工作区/)
+  await ui('elsewhere','connect',{name:secondHost.name,project:'other'})
+  assert.equal((await tool('other')).name,'second')
+  await ui('child','disconnect')
+  await assert.rejects(tool('main'),/没有绑定/)
+  assert.equal((await tool('elsewhere')).project,'other')
+  workspaceRegistry.remove(second.id)
+  await assert.rejects(tool('other'),/没有绑定/)
+})
+
+test('disconnect from a sibling or change of workspace during approval prevents the command',async t=>{
+  const workspaceRegistry = registry(['main','side'],['elsewhere'])
+  const vm = createWorkspace(await mkdtemp(join(base,'approval-')),{
+    workspaceRegistry, send:async (_,m)=>{
+      assert.equal(m.op,'open')
+      return packet({state:'ready',os:'Windows'})
+    }
+  })
+  t.after(()=>vm.dispose())
+  const ui = (action,extra) => vm.ui({sessionId:'main',action,...extra},signal)
+  await ui('save',{host})
+  await ui('connect',{name:host.name,project:'demo'})
+  const run = fn=>vm.tool('exec',{command:'Get-Date'},{agent:{session:{id:'side'}},signal},{
+    request:async()=>{await fn(); return 'allowed-once'}
+  })
+  const [first,second] = workspaceRegistry.list()
+  await assert.rejects(run(()=>second.sessionIds.push(first.sessionIds.pop())),/工作区已变化/)
+  first.sessionIds.push(second.sessionIds.pop())
+  await assert.rejects(run(()=>ui('disconnect')),/aborted/i)
+})
+
 test('SSH and RustDesk diagnostics are retained separately for the error panel', async () => {
   const root = await mkdtemp(join(base, 'dsh-diagnostic-'))
-  const vm = createWorkspace(join(root, 'plugin'), {
+  const vm = createWorkspace(join(root, 'plugin'), { workspaceRegistry: registry(['one','side','diagnostic'], ['two']),
     manage: async () => ({ signal, close() {}, error: () => undefined,
       diagnostic: () => 'rdcli: listening on 127.0.0.1:22011' }),
     send: async () => {
@@ -131,7 +208,9 @@ test('real Windows child process, binary roundtrip, exit code, job retrieval and
     const payload = Buffer.from([0, 0, 10, 13, 254, 255, 0, 32])
     await writeFile(join(exchangeDir, 'app.bin'), payload)
     await tool('push', { local: 'app.bin', remote: '中文 文件/app.bin' })
-    const result = await tool('exec', { command: "Copy-Item -LiteralPath '中文 文件/app.bin' -Destination output.bin\nWrite-Output '测试成功'\ncmd.exe /d /c exit 7" })
+    const result = await vm.tool('exec', { command: "Copy-Item -LiteralPath '中文 文件/app.bin' -Destination output.bin\nWrite-Output '测试成功'\ncmd.exe /d /c exit 7" },
+      { signal, agent: { session: { id: 'side' } } }, allow)
+    assert.equal((await tool('status', {})).lastJob, result.job)
     assert.equal(result.exitCode, 7, JSON.stringify(result))
     assert.match(result.stdout.text, /测试成功/)
     await ui('disconnect')
@@ -156,7 +235,8 @@ test('real DSH defineTool, route header and no remote tools before attachment',
     hook.deregister()
     const registered = new Map()
     let route
-    const ctx = { effect: fn => fn(), tools: { register(t) { registered.set(t.name, t) } },
+    const ctx = { workspaceRegistry: registry(['one','two']), sessions: new Map(),
+      effect: fn => fn(), tools: { register(t) { registered.set(t.name, t) } },
       connection: { fetch: { register(r) { route = r } } }, approval: allow }
     apply(ctx, { home: await mkdtemp(join(base, 'dsh-vm-plugin-')) })
     assert.equal(registered.size, 4)
