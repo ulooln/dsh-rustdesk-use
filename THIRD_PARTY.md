@@ -26,3 +26,39 @@ Windows 运行时采用 [Node.js v24.22.1](https://nodejs.org/dist/v24.22.1/)，
 | `rdcli-linux-arm64` | `4549eb26eec98895a140763a8222b7ee2dd6f26af6e68ac5f84f6eef2f221878` |
 
 每次启动前都会校验文件。下载被阻止时可按 [部署指南](docs/setup.md) 离线放置上游文件，或使用 RustDesk 桌面客户端的手动隧道。
+
+## 工作区写入沙箱
+
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的 Windows ACL 命令行运行器和相关 Win32 进程模块采用 MIT 许可。插件包含由 `@deepseek-ai/dsh-sandbox-windows-acl/runner` 0.2.2-rc.5 打包的 [JavaScript 文件](vendor/windows-acl.mjs)，文件头保留上游版权和许可。构建时移除未使用的技能注册依赖，改为从运行器同目录加载固定架构的 Koffi 原生库。使用对应版本的 dsh 依赖和 esbuild 0.28.2 时，可执行 `node scripts/build-acl.mjs <dsh 的 node_modules> <esbuild 的 node_modules>` 重新生成。
+
+[Koffi](https://github.com/Koromix/koffi) 3.1.1 的原生库按需由 dsh 主机下载。插件校验整个 npm 压缩包，从中解出单个文件并核对 SHA-256。不会执行 npm 安装脚本。被控端通过 SSH 接收并校验。离线使用时，将对应包中的 `package/win32_<架构>/koffi.node` 按下表重命名并放入 `$DSH_HOME/rustdesk-use/bin/`。默认 `DSH_HOME` 为 `~/.dsh`。
+
+| 官方包 | 本地缓存文件 | 原生文件 SHA-256 |
+| --- | --- | --- |
+| [Windows x64](https://registry.npmjs.org/@koromix/koffi-win32-x64/-/koffi-win32-x64-3.1.1.tgz) | `koffi-3.1.1-x64.node` | `eb0587c804bb76262968bf83028528da4dc2d4322f558845cce205c709e2ba20` |
+| [Windows ARM64](https://registry.npmjs.org/@koromix/koffi-win32-arm64/-/koffi-win32-arm64-3.1.1.tgz) | `koffi-3.1.1-arm64.node` | `06d55ea790a472878a99eb33d50e15a90527d3db7c22e83acc4e0784b41a7720` |
+
+```
+MIT License
+
+Copyright (C) 2026  Niels Martignène <niels.martignene@protonmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the “Software”), to deal in
+the Software without restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
+Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+```

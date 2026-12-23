@@ -1,6 +1,6 @@
 import { spawn, execFile } from 'node:child_process'
 import { homedir, hostname, release, arch } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { directory, encode, identifier, loadFile, receive, saveFile, sha256 } from './wire.mjs'
 
@@ -13,7 +13,7 @@ function tail(stream) {
   return () => ({ text: buf.toString('utf8'), totalBytes: bytes, truncated: bytes > buf.length })
 }
 
-function powershell(cwd, command, seconds) {
+function powershell(cwd, command, seconds, confined) {
   if (typeof command !== 'string' || !command.trim() || command.length > 6000 || command.includes('\0'))
     throw new Error('Expected 1–6000 PowerShell characters')
   if (!Number.isInteger(seconds) || seconds < 1 || seconds > 900) throw new Error('Invalid timeout')
@@ -28,8 +28,15 @@ function powershell(cwd, command, seconds) {
   ].join('\r\n')
   const system = join(process.env.SystemRoot, 'System32')
   return new Promise((resolve, reject) => {
-    const child = spawn(join(system, 'WindowsPowerShell/v1.0/powershell.exe'),
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+    const shell = join(system, 'WindowsPowerShell/v1.0/powershell.exe')
+    const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script]
+    if (confined) {
+      const acl = process.argv[2]
+      if (!acl || dirname(acl) !== dirname(process.argv[1]) || !/\\windows-acl-[a-f0-9]{16}\.mjs$/.test(acl))
+        throw new Error('Missing verified Windows ACL runner')
+      args.unshift(acl, '--workspace', cwd, '--temp', dirname(acl), '--mode', 'workspace-write', '--', shell)
+    }
+    const child = spawn(confined ? process.execPath : shell, args,
       { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     const stdout = tail(child.stdout), stderr = tail(child.stderr)
     let timedOut = false
@@ -61,6 +68,7 @@ export async function handle({ meta: m, data }, base = homedir()) {
       return encode({ state: 'uploaded', file: m.remote, fileBytes: data.length, fileSha256: sha256(data) })
     case 'pull':
       return encode({ state: 'downloaded', file: m.remote }, await loadFile(root, m.remote))
+    case 'workspaceExec':
     case 'exec':
     case 'status': {
       const job = identifier(m.job)
@@ -73,7 +81,11 @@ export async function handle({ meta: m, data }, base = homedir()) {
       // A duplicate job id cannot start a second process in the same workspace.
       await saveFile(root, record, Buffer.from(JSON.stringify(initial)))
       let outcome
-      try { outcome = await powershell(root, m.command, m.seconds) }
+      try {
+        outcome = await powershell(root, m.command, m.seconds, m.op === 'workspaceExec')
+        if (m.op === 'workspaceExec' && outcome.exitCode === 127 && /windows-acl-run:/.test(outcome.stderr.text))
+          outcome = { state: 'error', message: 'Windows 工作区沙箱启动失败。' + outcome.stderr.text }
+      }
       catch (err) { outcome = { state: 'error', message: err.message } }
       const result = { ...initial, ...outcome, endedAt: new Date().toISOString() }
       await saveFile(root, record, Buffer.from(JSON.stringify(result)), true)

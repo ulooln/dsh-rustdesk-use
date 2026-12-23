@@ -1,5 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
+import { isAbsolute, join, relative, sep, win32 } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { identifier, loadFile, partsOf, saveFile, sha256 } from './wire.mjs'
@@ -9,6 +9,12 @@ import { setupLogin } from './login.mjs'
 import { startManaged } from './managed.mjs'
 import { createHostKeys, hostAlias } from './hostkey.mjs'
 import { errorWithDiagnostic } from './diagnostic.mjs'
+import { connectionAccess } from './access.mjs'
+
+function inside(root, path) {
+  const child = relative(root, path)
+  return !isAbsolute(child) && child !== '..' && !child.startsWith('..' + sep)
+}
 
 function profile(t) {
   const { name, rustdeskId, port, user, identityFile, exchangeDir } = t
@@ -21,7 +27,7 @@ function profile(t) {
 }
 
 export function createWorkspace(home, { send = createTransport(home), tunnel = openTunnel, manage = startManaged,
-  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, workspaceRegistry, sessions } = {}) {
+  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, workspaceRegistry, sessions, policyOf } = {}) {
   const file = join(home, 'targets.json')
   const links = new Map()
   const pending = new Map()
@@ -132,11 +138,12 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     for (const [id, link] of pending) if (link.target.name === key && link !== keep) detach(id)
   }
 
-  function status(id, sidebar = false) {
+  function status(id, sessionId, session, sidebar = false) {
     const l = links.get(id)
     if (!l) return null
     const { name, port, exchangeDir } = l.target
     return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname, runner: l.runner,
+      access: l.access.describe(sessionId, session, sidebar),
       windows: l.machine.release, arch: l.machine.arch, root: l.machine.root,
       automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError,
       ...(sidebar && l.lastDiagnostic ? { lastDiagnostic: l.lastDiagnostic } : {}), lastJob: l.lastJob }
@@ -207,7 +214,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       })
     } else await checkTarget(target)
     signal.throwIfAborted()
-    Object.assign(link, { machine: meta, runner: reply.runner, verifiedAt: Date.now() })
+    Object.assign(link, { machine: meta, runner: reply.runner, verifiedAt: Date.now(),
+      access: connectionAccess(sessions, policyOf) })
     managed?.signal.addEventListener('abort', () => {
       link.lastError = managed.error()
       link.lastDiagnostic = managed.diagnostic?.()
@@ -315,6 +323,16 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       await serialize(() => change(key, action === 'save' ? body.host : null, body.createOnly, id))
     } else if (action === 'trust' || action === 'login' || action === 'adminLogin' || action === 'cancelTrust') {
       Object.assign(result, await decide(id, body, signal))
+    } else if (action === 'access') {
+      const link = links.get(id)
+      if (!id || id !== body.expectedWorkspaceId || !link || link.abort.signal.aborted)
+        throw new Error('连接已变化，请刷新状态后再设置远程操作权限。')
+      if (body.setting === 'workspace' && link.target.runnerDir && link.machine.root) {
+        const rel = win32.relative(link.machine.root, link.target.runnerDir)
+        if (!win32.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..\\'))
+          throw new Error('请先将 Windows 运行器目录移到 Windows 工作区之外，再启用工作区操作。')
+      }
+      link.access.change(sessionId, body)
     } else if (action === 'disconnect') {
       detach(id)
     } else if (action === 'connect' || action === 'auto' || action === 'tunnel') {
@@ -333,28 +351,36 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       exchangeDir: join(homedir(), 'vm-exchange') }, hosts: Object.keys(table).map(k => {
       const t = profile(targetFor(table, k))
       return { ...t, peer: rustdeskPeer(t) }
-    }), active: status(id, true) }
+    }), active: status(id, sessionId, sessions?.get(sessionId), true) }
   }
 
   async function tool(op, args, exec, approval) {
     pruneRemovedWorkspaces()
     const session = exec.agent?.session
-    const id = (await workspaceOf(session?.id, session))?.id
+    const workspace = await workspaceOf(session?.id, session)
+    const id = workspace?.id
     const l = links.get(id)
     if (!l) throw new Error('当前 dsh 工作区没有绑定远程主机。请从左侧栏的「RustDesk 连接」选择主机，禁止改为在本机执行。')
-    if (op === 'status' && !args.job) return status(id)
+    if (op === 'status' && !args.job) return status(id, session.id, session)
     if (l.abort.signal.aborted) throw new Error('自动隧道已关闭，请断开后重新连接。')
     const { target: t, project } = l
     const signal = AbortSignal.any([exec.signal, l.abort.signal, shutdown.signal])
     const meta = { op, project }
-    let detail, data
+    let detail, data, localDir, outside = false
     if (op === 'exec') {
       if (typeof args.command !== 'string' || !args.command.trim() || args.command.length > 6000)
         throw new Error('请提供 1–6000 字符的 PowerShell 命令')
       const seconds = args.seconds ?? 120
       if (!Number.isInteger(seconds) || seconds < 1 || seconds > 900) throw new Error('超时范围为 1–900 秒')
+      if (args.sandbox_permissions !== undefined || args.justification !== undefined) {
+        if (args.sandbox_permissions !== 'require_escalated' || typeof args.justification !== 'string' ||
+            !args.justification.trim() || args.justification.length > 500)
+          throw new Error('区外操作请设置 sandbox_permissions 为 require_escalated，并填写 1–500 字的 justification。')
+        outside = true
+      }
       Object.assign(meta, { command: args.command, seconds, job: randomUUID() })
       detail = '执行 PowerShell，最长 ' + seconds + ' 秒。任务 ' + meta.job + '\n' + args.command
+      if (outside) detail = '申请本次以 Windows 登录账户完整权限执行，不限制工作区。\n' + args.justification + '\n' + detail
     } else if (op === 'status') {
       meta.job = identifier(args.job)
       detail = '读取 Windows 任务结果 ' + meta.job
@@ -363,24 +389,53 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       const [top] = partsOf(args.remote)
       if (top.toLowerCase() === '_dsh_results') throw new Error('任务记录目录保留给 vm_status')
       meta.remote = args.remote
-      const local = join(t.exchangeDir, args.local)
+      const base = args.localBase ?? 'exchange'
+      if (!['exchange', 'workspace'].includes(base)) throw new Error('无效的本地文件目录。')
+      // Both endpoints are owner-selected roots. Never resolve arbitrary model
+      // input to decide scope. Pin the canonical base through approval and I/O.
+      const access = l.access.describe(session.id, session)
+      if (access.effect === 'blocked') throw new Error(access.message)
+      if (base === 'workspace' || access.effect === 'workspace') {
+        const root = await realpath(workspace.path)
+        const cwd = policyOf?.(session)?.workspaceRoot ?? session.header?.cwd ?? workspace.path
+        const boundary = await realpath(cwd)
+        localDir = base === 'exchange' ? await realpath(t.exchangeDir) : root
+        outside = !inside(root, localDir) || !inside(boundary, localDir)
+      } else localDir = t.exchangeDir
+      const local = join(localDir, args.local)
       if (op === 'push') {
         meta.replace = args.replace === true
         detail = (meta.replace ? '上传并允许覆盖 ' : '上传 ') + local + ' → ' + args.remote
       } else detail = '下载 ' + args.remote + ' → ' + local + '（仅新建）'
+      if (outside) detail = '访问本地 dsh 工作区以外的目录。\n' + detail
     } else throw new Error('未知工具')
     const reason = 'Windows ' + t.name + ' · ' + l.machine.hostname + ' · ' + l.machine.root + '\n' + detail
-    const decision = await approval.request({ agent: exec.agent, toolName: 'vm_' + op,
-      callId: exec.callId, signal, reason })
-    if (decision !== 'allowed-once') throw new Error('未批准，本次操作未执行')
-    signal.throwIfAborted()
-    if ((await workspaceOf(session.id, session))?.id !== id) throw new Error('dsh 工作区已变化，请重新确认主机。')
-    if (op === 'push') data = await loadFile(t.exchangeDir, args.local)
-    if (op === 'exec') l.lastJob = meta.job
+    const { recheck, confined, canAsk } = await l.access.authorize(session, approval, { agent: exec.agent, toolName: 'vm_' + op,
+      callId: exec.callId, signal, reason }, outside)
+    async function checkWorkspace() {
+      signal.throwIfAborted()
+      if (exec.agent.session !== session || (await workspaceOf(session.id, session))?.id !== id)
+        throw new Error('dsh 工作区已变化，请重新确认主机。')
+      recheck()
+    }
+    await checkWorkspace()
+    if (op === 'push') {
+      data = await loadFile(localDir, args.local)
+      await checkWorkspace()
+    }
+    if (op === 'exec') {
+      if (confined) {
+        // An older transport/runner must reject an unknown operation instead
+        // of accidentally starting ordinary PowerShell.
+        meta.op = 'workspaceExec'
+        meta.arch = l.machine.arch
+      }
+      l.lastJob = meta.job
+    }
     let reply
     try {
       signal.throwIfAborted()
-      reply = await send(t, meta, data, signal, l.runner)
+      reply = await send(t, meta, data, signal, l.runner, undefined, checkWorkspace)
       signal.throwIfAborted()
       l.verifiedAt = Date.now()
       l.lastError = undefined
@@ -390,22 +445,33 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         l.lastError = err.message
         l.lastDiagnostic = err.diagnostic
       }
-      const note = op === 'exec' ? '，任务结果未知，请先用 vm_status 查询 ' + meta.job + '，勿自动重试' : ''
+      const note = op === 'exec' && !err.beforeLaunch ? '，任务结果未知，请先用 vm_status 查询 ' + meta.job + '，勿自动重试' : ''
       throw new Error(err.message + note)
     }
     const { v, bytes, sha256: digest, ...res } = reply.meta
     if (res.state === 'error') throw new Error(res.message)
     if (op === 'pull') {
       if (res.state !== 'downloaded' || res.file !== args.remote) throw new Error('文件响应不匹配')
-      await saveFile(t.exchangeDir, args.local, reply.data)
+      await checkWorkspace()
+      await saveFile(localDir, args.local, reply.data)
       return { ...res, local: args.local, bytes, sha256: digest }
     }
     if (op === 'push' && (res.state !== 'uploaded' || res.fileSha256 !== sha256(data)))
       throw new Error('Windows 接收文件校验失败')
+    if (op === 'exec' && confined) {
+      res.sandbox = { mode: 'workspace-write', enforcement: 'partial', root: l.machine.root }
+      if (res.exitCode !== 0) res.sandbox.hint = canAsk
+        ? '请检查 stderr。如确需区外写入，只将需审批的操作用 sandbox_permissions=require_escalated 和 justification 单独提交。请勿自动重放已执行的命令。'
+        : '请检查 stderr。当前策略为 never，无法申请区外写入。请勿自动重放命令。'
+    }
     return res
   }
 
-  return { ui, tool, dispose() {
+  function invalidateAccess(sessionId) {
+    for (const link of links.values()) link.access.invalidate(sessionId)
+  }
+
+  return { ui, tool, invalidateAccess, dispose() {
     shutdown.abort()
     for (const id of links.keys()) detach(id)
     for (const id of pending.keys()) detach(id)

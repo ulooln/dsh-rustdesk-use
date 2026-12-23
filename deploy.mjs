@@ -6,7 +6,8 @@ import { promisify } from 'node:util'
 import { gzip, gzipSync } from 'node:zlib'
 import { errorWithDiagnostic } from './diagnostic.mjs'
 import { request, runSSH } from './transport.mjs'
-import { partsOf, sha256 } from './wire.mjs'
+import { identifier, partsOf, sha256 } from './wire.mjs'
+import { sandboxFiles } from './sandbox.mjs'
 
 const version = '24.22.1'
 const digests = {
@@ -146,13 +147,17 @@ try {
   }
   CheckPath $dir
   $missing = ''
+  $old = ''
   for ($i=0; $i -lt 3; $i++) {
     $file = Join-Path $dir $names[$i]
     if (!(Test-Path -LiteralPath $file)) { $missing += '1'; continue }
     CheckPath $file
     $item = Get-Item -LiteralPath $file -Force
     if ($item.PSIsContainer -or $item.Length -gt 128MB) { throw "DSH_CONFLICT $file" }
-    if ((FileHash $file) -ne $expected[$i]) {
+    $digest = FileHash $file
+    if ($i -eq 1 -and $digest -eq 'ffee84e77097643c939d6b9bbe5d4f3e365482e23a99bc39c85071304455271f') {
+      $old = ' OLD'
+    } elseif ($digest -ne $expected[$i]) {
       if ($i -ne 0) { throw "DSH_CONFLICT $file" }
       $sig = Get-AuthenticodeSignature -LiteralPath $file
       if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '^CN=OpenJS Foundation,' -or
@@ -191,7 +196,7 @@ try {
       break
     }
   }
-  Write-Output "DSH_PLAN $cpu $mode $missing$resume"
+  Write-Output "DSH_PLAN $cpu $mode $missing$resume$old"
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 }
 
@@ -432,6 +437,58 @@ finally { if ($owned) { [IO.File]::Delete($tmp) } }
 `)
 }
 
+// Only the fixed program and the validated project identifier appear in
+// this script. PowerShell source for the task stays in the binary SSH frame.
+function aclChecks(files, probe) {
+  return files.map(({file, digest}) => `
+$f = Join-Path $dir '${file}'
+CheckPath $f
+if (!(Test-Path -LiteralPath $f -PathType Leaf)) { ${probe ? "Write-Output '1'" : "throw 'DSH_MISSING'"} }
+elseif ((FileHash $f) -ne '${digest}') { throw 'DSH_CONFLICT' }
+${probe ? "else { Write-Output '0' }" : ''}`).join('\n')
+}
+
+function sandboxLaunch(path, files, project) {
+  return command(`
+${guard}
+$dir = ${directoryExpr(path)}
+${aclChecks(files, false)}
+$root = Join-Path $env:USERPROFILE 'DshVM\\work\\${identifier(project)}'
+CheckPath $root
+if ($dir.StartsWith($root+'\\',[StringComparison]::OrdinalIgnoreCase) -or $dir -eq $root) { throw 'DSH_OVERLAP' }
+$node = Join-Path $dir 'node.exe'
+$runner = Join-Path $dir '${files[2].file}'
+$acl = Join-Path $dir '${files[0].file}'
+$start = [Diagnostics.ProcessStartInfo]::new()
+$start.UseShellExecute = $false
+$start.FileName = $node
+$start.Arguments = '"' + $runner + '" "' + $acl + '"'
+$start.WorkingDirectory = $dir
+$child = [Diagnostics.Process]::Start($start)
+$child.WaitForExit()
+exit $child.ExitCode
+`)
+}
+
+async function installSandbox(run, target, path, files, signal, check) {
+  const cmd = command(`
+${guard}
+$dir = ${directoryExpr(path)}
+${aclChecks(files, true)}
+`)
+  const reply = await step(run, target, 'probe', cmd, undefined, signal)
+  if (!/^[01]\r?\n[01]\r?\n[01]$/.test(reply)) throw new Error('沙箱组件检查响应无效。')
+  const missing = reply.split(/\r?\n/)
+  for (const [i, {file, digest, load}] of files.entries()) {
+    if (missing[i] !== '1') continue
+    const data = await load()
+    const payload = await compress(data)
+    await check()
+    const result = await step(run, target, file, installCommand(path, file, digest), payload, signal, data.length)
+    if (result !== 'DSH_INSTALLED') throw new Error('无法确认沙箱组件安装结果。')
+  }
+}
+
 // Inherit raw SSH handles. A PowerShell pipeline would transcode binary files.
 function launch(path) {
   return command(`
@@ -574,14 +631,15 @@ async function uploadRuntime(run, target, path, bytes, offset, prefix, signal, r
   }
 }
 
-export function createTransport(home, { run = runSSH, getRuntime = runtime, idleMs = 30000 } = {}) {
+export function createTransport(home, { run = runSSH, getRuntime = runtime, idleMs = 30000, download } = {}) {
+  const sandboxReady = new WeakSet()
   async function deploy(target, signal, report, retry = false) {
     const custom = runnerDirectory(target.runnerDir)
     const direct = target.runtimeSource === 'windows'
     const scripts = await Promise.all(files.slice(1).map(name => readFile(new URL(name, import.meta.url))))
     const plan = await step(run, target, 'probe', ps + '-Command -', probeScript(custom, scripts, direct), signal, undefined,
       observeLines(line => { if (line === 'DSH_CHECKING') report?.('probe') }))
-    const match = /^(?:DSH_CHECKING\r?\n)?DSH_PLAN (x64|arm64) (legacy|user|custom) ([01]{3})( ALT)?(?: ([0-9]{1,9}) ([a-fA-F0-9]{64}))?$/.exec(plan)
+    const match = /^(?:DSH_CHECKING\r?\n)?DSH_PLAN (x64|arm64) (legacy|user|custom) ([01]{3})( ALT)?(?: ([0-9]{1,9}) ([a-fA-F0-9]{64}))?( OLD)?$/.exec(plan)
     if (!match || (match[2] === 'custom') !== !!custom || (match[2] === 'legacy' && match[3] !== '000')
         || ((match[4] || match[6]) && (direct || match[3][0] !== '1')))
       throw new Error('Windows 运行器检测结果异常，已停止自动部署。')
@@ -612,10 +670,10 @@ export function createTransport(home, { run = runSSH, getRuntime = runtime, idle
       const reply = await step(run, target, file, cmd, payload, signal, bytes.length)
       if (reply !== 'DSH_INSTALLED') throw new Error('未确认运行器文件写入结果，请重新连接。')
     }
-    return { path, installed: missing !== '000' }
+    return { path, installed: missing !== '000', ...(match[7] && { legacyRunner: true }) }
   }
 
-  return async (target, meta, data, signal, runner, report) => {
+  return async (target, meta, data, signal, runner, report, check = () => signal.throwIfAborted()) => {
     if (meta.op === 'open') {
       try { runner = await deploy(target, signal, report) }
       catch (first) {
@@ -636,11 +694,35 @@ export function createTransport(home, { run = runSSH, getRuntime = runtime, idle
     }
     if (!runner) throw new Error('未验证 Windows 运行器，请重新连接。')
     if (meta.op === 'open') report?.('launch')
+    const confined = meta.op === 'workspaceExec'
+    let cmd
+    if (confined) {
+      const { arch, ...task } = meta
+      try {
+        const files = await sandboxFiles(home, arch, signal, download, runner.legacyRunner)
+        if (!sandboxReady.has(runner)) {
+          await installSandbox(run, target, runner.path, files, signal, check)
+          sandboxReady.add(runner)
+        }
+        cmd = sandboxLaunch(runner.path, files, task.project)
+        await check()
+        meta = task
+      } catch (err) {
+        signal.throwIfAborted()
+        err.beforeLaunch = true
+        err.message = '准备 Windows 工作区沙箱失败，命令未执行。' + err.message
+        throw err
+      }
+    } else cmd = launch(runner.path)
     try {
-      const result = await request(target, meta, data, signal, launch(runner.path), run)
+      const result = await request(target, meta, data, signal, cmd, run)
       return { ...result, runner }
     } catch (err) {
       signal.throwIfAborted()
+      if (confined) {
+        sandboxReady.delete(runner)
+        err.message = 'Windows 工作区沙箱执行失败，未切换到完全权限。' + err.message
+      }
       throw describeStep(err, meta.op === 'open' ? '启动 Windows 运行器' : '执行 vm_' + meta.op)
     }
   }

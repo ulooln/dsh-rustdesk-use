@@ -128,7 +128,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.15.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.16.tgz"
 ```
 
 ### 检查侧栏入口
@@ -138,7 +138,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.15`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.16`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -160,6 +160,25 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 - 自动模式不收集额外账户令牌或两步验证码。需要人工批准、两步验证、单独的 Relay 或 API 配置时，请优先用桌面客户端手动处理。
 
 **手动连接**。只点「保存主机」。在详情中展开「手动隧道」，使用「打开隧道」或「复制连接 ID」在 RustDesk 内建立本机端口到 Windows `127.0.0.1:22` 的映射。保持客户端窗口开启，再点「连接已有隧道」。此模式无需向插件提供设备密码。RustDesk 客户端与 dsh Host 必须能访问同一回环地址，容器环境尤其要注意网络命名空间。参见 [RustDesk TCP 隧道说明](https://github.com/rustdesk/rustdesk/wiki/FAQ/)。
+
+### 远程操作权限
+
+连接后在 **RustDesk 连接 → 远程操作权限** 中选择。每个对话分别设置，断开或重启后回到「跟随会话」。无参数 `vm_status` 只看本地状态，返回的 `access` 包含当前模式、dsh 策略和生效结果。只读会话、宿主的工具限制和审批拒绝始终有效。
+
+| 面板选项 | 当前对话能做什么 |
+| --- | --- |
+| 跟随会话（默认） | 支持审批时通过 dsh 审批每次操作。在「完全权限 + never」的主对话可主动选择「授权本次连接」并核对账户、路径后确认。未授权前无法执行。 |
+| 工作区操作 | 选择 dsh「工作区内修改 + ask」时，区内操作免逐次审批，区外操作按次申请。完全权限主对话也可以选择此项，`never` 下区外操作会被拒绝。 |
+| 只读 | 仅允许无参数 `vm_status`，不查询远端任务。 |
+| 逐次确认 | 命令、传输和远端任务查询都交给 dsh 审批。`never` 会直接拒绝审批请求，因此该选项禁用。 |
+
+**推荐的测试方式**是先把当前 dsh 对话设为「工作区内修改」，在这里选「工作区操作」。上传、下载时用 `localBase: "workspace"`，本地路径相对于当前 dsh 项目，远端路径相对于面板中的 Windows 工作区。省略时仍使用预设的交换目录。如果该目录位于本地工作区或会话写入范围以外，传输需要批准。文件工具始终拒绝绝对路径和 `..`。
+
+`vm_exec` 启动的 PowerShell 和子进程使用 dsh 的 Windows 写入沙箱，可写 Windows 工作区和私有临时目录。它不隔离文件读取和网络。确需在区外写入时，将这部分命令单独提交，设置 `sandbox_permissions: "require_escalated"` 并用 `justification` 说明目的和范围。批准允许整条命令使用 Windows 登录账户的完整权限。不会自动以更高权限重跑失败的脚本。此操作不会将普通用户提升为管理员。
+
+首次执行受限命令时，插件自动通过 SSH 部署并校验沙箱组件，无需安装 Windows Sandbox、dsh 或系统服务。Linux 主控端首次下载 Koffi 需要 `tar` 和访问 `registry.npmjs.org` 的能力，也可[提前准备缓存](../THIRD_PARTY.md)。已核验的旧版运行器会保留，必要时并排补充新版脚本。运行器目录应位于 Windows 工作区之外。组件不可用时停止，不会自动放宽权限。
+
+**授权本次连接**会允许此对话执行任意 Windows PowerShell 命令、传输文件和读取任务结果。其他对话不会继承。撤销、切换权限、会话释放或断开都会使授权失效。已提交的远端进程仍可能继续运行。
 
 ## 5. 工作区和断开
 
