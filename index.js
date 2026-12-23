@@ -1,6 +1,7 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { prepareDesktop } from './deploy.mjs'
 import { createWorkspace } from './workspace.mjs'
 import { redactDiagnostic } from './diagnostic.mjs'
 
@@ -32,6 +33,7 @@ export function apply(ctx, config) {
   const home = config?.home ?? join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'rustdesk-use')
   const vm = createWorkspace(home, {
     workspaceRegistry: ctx.workspaceRegistry, sessions: ctx.sessions,
+    prepareDesktop,
     policyOf(session) {
       const policy = ctx.approval.effectivePolicy(session)
       const presets = ctx.get?.('permissionPresets', false)

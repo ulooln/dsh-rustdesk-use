@@ -8,7 +8,7 @@ import { createTransport, runnerDirectory } from './deploy.mjs'
 import { setupLogin } from './login.mjs'
 import { startManaged } from './managed.mjs'
 import { createHostKeys, hostAlias } from './hostkey.mjs'
-import { errorWithDiagnostic } from './diagnostic.mjs'
+import { errorWithDiagnostic, redactDiagnostic } from './diagnostic.mjs'
 import { connectionAccess } from './access.mjs'
 import { pairDesktop } from './desktop-host.mjs'
 
@@ -24,11 +24,12 @@ function profile(t) {
   const runnerDir = runnerDirectory(t.runnerDir)
   const runtimeSource = t.runtimeSource ?? 'ssh'
   if (!['ssh', 'windows'].includes(runtimeSource)) throw new Error('请选择有效的运行时来源。')
-  return targetFor({ [name]: { rustdeskId, port, user, identityFile, exchangeDir, runnerDir, runtimeSource, serverMode, ...extra } }, name)
+  return targetFor({ [name]: { rustdeskId, port, user, identityFile, exchangeDir, runnerDir, runtimeSource, serverMode,
+    ...(t.desktopSetup === false && { desktopSetup:false }), ...extra } }, name)
 }
 
 export function createWorkspace(home, { send = createTransport(home), tunnel = openTunnel, manage = startManaged,
-  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, workspaceRegistry, sessions, policyOf } = {}) {
+  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, prepareDesktop, workspaceRegistry, sessions, policyOf } = {}) {
   const file = join(home, 'targets.json')
   const links = new Map()
   const pending = new Map()
@@ -159,6 +160,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       ...(desktop ? { desktop: { ...desktop.machine, connected: !offline } } : {}),
       windows: l.machine.release, arch: l.machine.arch, root: desktop?.machine.root ?? l.machine.root,
       automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError,
+      ...(sidebar && l.helperSetup ? { helperSetup:l.helperSetup } : {}),
       ...(sidebar && l.lastDiagnostic ? { lastDiagnostic: l.lastDiagnostic } : {}), lastJob: l.lastJob }
   }
 
@@ -182,6 +184,29 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (type === 'login') return { login: { ...common, user: shown.user } }
     if (type === 'admin') return { admin: { ...common, user: shown.user } }
     return { trust: { ...common, alias: candidate.alias, kind: candidate.kind, fingerprint: candidate.fingerprint } }
+  }
+
+  async function prepareHelper(link, signal) {
+    if (!prepareDesktop || link.target.desktopSetup === false) return
+    if (link.preparing) throw new Error('正在准备桌面助手，请稍候。')
+    const timeout = AbortSignal.timeout(45000)
+    const combined = AbortSignal.any([signal, link.abort.signal, timeout])
+    link.preparing = true
+    try {
+      link.report?.('desktopCheck')
+      const setup = await prepareDesktop(link.target, link.runner, link.machine, combined, undefined, link.report)
+      combined.throwIfAborted()
+      link.helperSetup = setup
+    } catch (err) {
+      signal.throwIfAborted()
+      link.abort.signal.throwIfAborted()
+      const detail = redactDiagnostic(err.diagnostic || err.message)
+      const message = timeout.aborted ? '桌面助手准备超时。' :
+        /DSH_SETUP_CONFLICT|DSH_LINK/.test(detail) ? '桌面助手目录中存在链接或文件冲突，已保留原文件。' :
+        /DSH_SETUP_ACL|拒绝访问|Access is denied/i.test(detail) ? '桌面助手目录权限异常，未更改原有权限。' :
+          '未能自动准备桌面助手。'
+      link.helperSetup = {state:'error', message:message + 'SSH 命令仍可使用。', diagnostic:detail}
+    } finally { link.preparing = false }
   }
 
   async function openSession(id, link, signal, firstAttempt, configured) {
@@ -229,6 +254,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     signal.throwIfAborted()
     Object.assign(link, { machine: meta, runner: reply.runner, verifiedAt: Date.now(),
       access: connectionAccess(sessions, policyOf, abort.signal) })
+    await prepareHelper(link, signal)
+    signal.throwIfAborted()
     abort.signal.addEventListener('abort', () => link.desktop?.close(), { once: true })
     managed?.signal.addEventListener('abort', () => {
       link.lastError = managed.error()
@@ -381,11 +408,17 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       await serialize(() => change(key, action === 'save' ? body.host : null, body.createOnly, id))
     } else if (action === 'trust' || action === 'login' || action === 'adminLogin' || action === 'cancelTrust') {
       Object.assign(result, await decide(id, body, signal))
-    } else if (action === 'access' || action === 'execution') {
+    } else if (action === 'access' || action === 'execution' || action === 'prepareDesktop') {
       const link = links.get(id)
       if (!id || id !== body.expectedWorkspaceId || !link || link.abort.signal.aborted)
         throw new Error('连接已变化，请刷新状态后再设置远程操作权限。')
-      if (action === 'execution') {
+      if (action === 'prepareDesktop') {
+        const access = link.access.describe(sessions?.get(sessionId), true)
+        if (!access.canWorkspace || access.revision !== body.revision || link.target.desktopSetup === false ||
+            link.helperSetup?.state !== 'error' || (link.desktop && !link.desktop.signal.aborted))
+          throw new Error('请在主对话刷新连接状态后重试。')
+        await prepareHelper(link, signal)
+      } else if (action === 'execution') {
         await switchExecution(id, link, body, signal)
       } else {
         if (link.desktop?.signal.aborted) throw new Error('交互桌面已断开，请重新配对或切回 SSH 命令。')

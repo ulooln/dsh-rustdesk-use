@@ -98,6 +98,10 @@ window.__ModuleLoader__.load({
 .rdvm .access{display:grid;gap:8px;border-top:1px solid var(--vm-line);padding-top:12px;font-size:13px}
 .rdvm .access .segment{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
 @media(max-width:500px){.rdvm .access .segment{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.rdvm .setup{display:grid;gap:7px;padding:10px 12px;border-radius:10px;background:var(--vm-soft);min-width:0;grid-template-columns:minmax(0,1fr)}
+.rdvm .setup code{overflow-wrap:anywhere;white-space:pre-wrap;user-select:all;font:12px/1.5 ui-monospace,monospace;border-radius:6px;background:var(--vm-surface);padding:7px 8px}
+@media(max-width:450px){.rdvm .top{gap:6px;padding:10px}.rdvm .top .signal{max-width:32%;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}}
+.rdvm .setup button{font-size:12px;padding:5px 8px}
 .rdvm .access .segment.execution{grid-template-columns:1fr 1fr}
 .rdvm .access .line small{font-size:12px}
 .rdvm .access>button{justify-self:start}
@@ -149,6 +153,8 @@ window.__ModuleLoader__.load({
       cache: [3, '正在校验本地运行时', '检查 Linux 端缓存的 node.exe。'],
       windowsDownload: [3, 'Windows 正在直接下载 node.exe'],
       verify: [3, '正在校验 node.exe', '等待 Windows 确认完整文件的 SHA-256。'],
+      desktopCheck: [4, '正在检查桌面助手', 'SSH 已连接，正在核对安装文件和目录权限。'],
+      desktopUpload: [4, '正在准备桌面助手', '通过 SSH 补齐安装文件。登录启动由桌面账户确认。'],
       launch: [4, '正在启动 Windows 运行器', '等待运行器返回主机信息和工作区。']
     }
     function amount(bytes, total) {
@@ -289,6 +295,10 @@ window.__ModuleLoader__.load({
         '确认两端使用相同的公共或自建服务器。', '自建服务请核对 hbbs 地址和服务器公钥。跟随客户端时确认本机能读取网络设置。'],
       [/rdcli|自动隧道需要 Linux|自动配置登录密钥需要 Linux/i, '主控端组件不可用', '自动连接依赖 Linux 环境和对应架构的工具，下载或执行权限可能受限。',
         '确认 dsh Host 的系统、架构和执行权限。', '若下载或校验失败，请按部署指南核对固定版本和文件摘要。'],
+      [/桌面助手.*SSH 命令仍可使用/, '桌面助手准备失败', 'SSH 运行器已经可用。助手安装目录可能存在文件冲突、权限限制或传输中断。',
+        '查看下方日志。确认 SSH 账户的 DshVM 目录位于本机 NTFS 磁盘且可写。',
+        '核对安装目录中的文件和权限，不要放宽整个用户目录的权限。处理后点击「重新准备助手」。',
+        '也可以使用已经安装的助手配对，或在桌面账户下使用同版本的 Windows 包。'],
       [/桌面配对|桌面助手|交互桌面|配对码|输入桌面/, '检查交互桌面', '桌面测试需要另一个已登录的普通 Windows 账户及其可用的输入桌面。',
         '在桌面账户中运行测试助手，解锁并保持该桌面处于活动状态。', '在助手窗口按 P 并回车，再把新配对码粘贴到本面板。',
         '确认 SSH 服务允许该 SSH 账户转发到 127.0.0.1:49579。无需向局域网开放此端口。'],
@@ -477,6 +487,9 @@ window.__ModuleLoader__.load({
       hint(draft.runtimeSource === 'windows'
         ? '缺少 node.exe 时，由 Windows 从 nodejs.org 下载并校验。两个脚本仍通过 SSH 传输。'
         : 'Linux 准备 node.exe，通过 SSH 分块上传并支持续传。测试机无需联网下载。'),
+      h('label', {className:'line'}, h('input', {type:'checkbox',checked:draft.desktopSetup !== false,
+        onChange:e => update({desktopSetup:e.target.checked})}), '连接时自动准备桌面助手'),
+      hint('仅准备安装文件。首次使用要在另一个 Windows 账户的桌面确认安装。'),
       field('Linux SSH 私钥路径', 'identityFile', '/home/dev/.ssh/dsh_win11'),
       field('Linux 文件交换目录', 'exchangeDir', '/home/dev/project/vm-exchange'),
       hint('请预先建立交换目录。首次连接可使用 Windows 账户密码自动配置登录密钥。已有密钥可在上方填写路径。'))),
@@ -484,6 +497,33 @@ window.__ModuleLoader__.load({
       box('bar', button('取消', cancel, { className: 'plain', disabled: busy }),
         button('保存主机', undefined, { type: 'submit', value: 'save', className: canConnect ? 'push' : 'primary push', disabled: busy }),
         canConnect && button(busy === 'auto' ? '正在连接…' : '连接', undefined, { type: 'submit', value: 'auto', className: 'primary', disabled: !!busy })))
+    }
+
+    function HelperSetup({ setup, retry, busy }) {
+      const [copied, setCopied] = useState('')
+      const path = useRef(null)
+      if (!setup) return hint('自动准备已关闭。首次使用请在另一 Windows 账户下打开 Windows 包里的 Install-Desktop.cmd。')
+      if (setup.state === 'error') return box('sub',
+        h(ErrorNotice, {message:setup.message, diagnostic:setup.diagnostic}),
+        box('line', button(busy === 'prepareDesktop' ? '正在准备…' : '重新准备助手', retry, {disabled:!!busy})))
+      async function copy() {
+        try {
+          await navigator.clipboard.writeText('"' + setup.path + '"')
+          setCopied('已复制')
+        } catch {
+          const range = document.createRange()
+          range.selectNodeContents(path.current)
+          window.getSelection().removeAllRanges()
+          window.getSelection().addRange(range)
+          setCopied('请按 Ctrl+C')
+        }
+      }
+      return box('setup',
+        box('line', h('strong', null, setup.installed ? '桌面助手安装文件已备好' : '桌面助手安装文件已校验'),
+          button(copied || '复制启动路径', copy, {className:'push'})),
+        hint('仅首次需要。在另一 Windows 账户的桌面按 Win + R，粘贴路径并回车。核对后输入 YES，助手会立即打开，以后随该账户登录启动。'),
+        h('code', {ref:path, 'aria-label':'助手启动路径'}, '"' + setup.path + '"'),
+        !setup.runtime && hint('安装时优先使用桌面账户可用的 Node.js，缺少时将从 nodejs.org 下载。'))
     }
 
     function ExecutionMode({ active, host, busy, run }) {
@@ -513,7 +553,8 @@ window.__ModuleLoader__.load({
           'aria-pressed': !!desktop || editing, disabled:disabled || paired,
           title: !canWorkspace ? '请在完全权限或工作区内修改的主对话中操作' : undefined })),
         editing && (window.isSecureContext ? h('form', { className:'sub', onSubmit:submit },
-          hint('首次使用时，在另一 Windows 账户的桌面运行 Install-Desktop.cmd。登录后，在助手窗口按 P 并回车，生成两分钟有效的配对码。'),
+          h(HelperSetup, { setup:active.helperSetup, busy, retry:() => run('prepareDesktop',{revision}) }),
+          hint('在已打开的助手中按 P 并回车，生成两分钟有效的配对码。'),
           h('label', { className:'field' }, '一次性配对码',
             h('input', { ref:code, type:'password', autoComplete:'off', maxLength:32, pattern:'[0-9a-fA-F]{32}',
               required:true, autoFocus:true, placeholder:'仅在此处粘贴，不要发到对话里' })),
@@ -523,6 +564,8 @@ window.__ModuleLoader__.load({
           hint('请使用 HTTPS 或 localhost 打开 dsh 后再配对。')),
         !editing && (paired ? hint('当前账户 ' + desktop.user + '。切回 SSH 将结束配对并清除完整授权。')
           : desktop ? hint('不会自动切回 SSH。请选择交互桌面重新配对，或手动切回 SSH 命令。')
+          : active.helperSetup?.state === 'error' ? hint('桌面助手准备失败。SSH 可用，点「交互桌面」查看原因或重试。')
+          : active.helperSetup?.state === 'ready' ? hint('已备好桌面助手安装文件。首次使用请点「交互桌面」复制启动路径。')
           : hint('命令行测试使用 SSH。窗口、键鼠或输入法测试请选择交互桌面。')))
     }
 
@@ -675,7 +718,7 @@ window.__ModuleLoader__.load({
           if (action === 'disconnect') setNote({ text: active.automatic ? '已断开当前工作区的连接并关闭自动隧道。Windows 文件已保留。' : '已断开当前工作区的连接。请在 RustDesk 中关闭不再使用的手动隧道。' })
           if (action === 'list' && value.active) setKey(value.active.name)
         } catch (err) {
-          if (action === 'access' || action === 'execution') {
+          if (action === 'access' || action === 'execution' || action === 'prepareDesktop') {
             // Another tab may have changed the shared setting. Refresh, never replay.
             try { receive(await api('list', sessionId)) } catch { /* keep the original error */ }
           }

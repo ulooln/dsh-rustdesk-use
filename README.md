@@ -6,7 +6,7 @@
 
 在 Linux 上用 DeepSeek Harness 开发，把需要原生 Windows 的构建和测试交给另一台机器。同一 dsh 工作区只需连接一次，就能在不同对话中传输程序、运行测试和取回报告。
 
-> **开发版 0.2.0-beta.18 · 实验性插件**
+> **开发版 0.2.0-beta.19 · 实验性插件**
 >
 > 适合在专用 Windows 测试机或可还原的虚拟机上试用。自动隧道还没有完成真实 Linux 到 Windows 的端到端验证。项目按需维护，暂不承诺持续更新、性能优化或长期兼容。
 
@@ -35,7 +35,7 @@ dsh plugin --profile web add "$PWD"
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-本次修订应输出 `0.2.0-beta.18`。重启对应的 dsh Web 服务，强制刷新网页。左侧栏的 **RustDesk 连接** 应在 **自动化任务** 下方。若未显示，参阅[安装检查](docs/setup.md#检查侧栏入口)。如果使用单独下载的新版 TGZ，将第一条命令中的 `"$PWD"` 换成该 TGZ 的绝对路径。
+本次修订应输出 `0.2.0-beta.19`。重启对应的 dsh Web 服务，强制刷新网页。左侧栏的 **RustDesk 连接** 应在 **自动化任务** 下方。若未显示，参阅[安装检查](docs/setup.md#检查侧栏入口)。如果使用单独下载的新版 TGZ，将第一条命令中的 `"$PWD"` 换成该 TGZ 的绝对路径。
 
 ### 已发布的 beta.1
 
@@ -72,7 +72,7 @@ dsh plugin --profile web add ./dsh-rustdesk-use-0.2.0-beta.1.tgz
 
 ## 交互桌面测试
 
-保留 SSH 账户 A，在同一台 Windows 上用另一个普通账户 B 登录桌面。首次在 B 下解压本版源码或 Windows ZIP，运行 `Install-Desktop.cmd`，输入 `YES` 后助手会随 B 登录启动。仅跑命令行任务可跳过这一步。
+保留 SSH 账户 A，在同一台 Windows 上用另一个普通账户 B 登录桌面。连接成功后，插件默认通过 SSH 准备助手安装文件。首次使用，在 **RustDesk 连接 → 执行环境 → 交互桌面** 点击 **复制启动路径**。在 B 的桌面按 `Win + R`，粘贴路径并回车，核对后输入 `YES`。助手立即打开，以后随 B 登录启动。无需手动传输 ZIP 或提供 B 的密码。已经安装过助手可以直接配对。仅用 SSH 时可在主机高级设置关闭「连接时自动准备桌面助手」。
 
 每次用 A 连接后，在 B 的助手窗口输入 `P` 并回车。在 **RustDesk 连接 → 执行环境 → 交互桌面** 填入两分钟有效的配对码，点击 **配对并切换**。核对账户和会话号，再把测试文件上传到 B 的工作目录。切换会清除完整授权。配对中断后不会改用 SSH 重试。详见[双账户配置](docs/setup.md#交互桌面测试)。
 

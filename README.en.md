@@ -4,13 +4,13 @@
 
 Run Windows builds and tests on a dedicated PC or VM from DeepSeek Harness on Linux. Connect once per DSH workspace to upload files, run native PowerShell and retrieve results across chats.
 
-**Development version 0.2.0-beta.18 is experimental.** The Linux-to-Windows network path has not been verified end to end. Maintenance is best effort, with no promised update schedule. The sidebar and tool descriptions are in Chinese.
+**Development version 0.2.0-beta.19 is experimental.** The Linux-to-Windows network path has not been verified end to end. Maintenance is best effort, with no promised update schedule. The sidebar and tool descriptions are in Chinese.
 
 ![RustDesk connection settings in DSH, with example values](docs/images/sidebar.png)
 
 ## Setup
 
-1. Run the commands below in the current source directory under the same Linux account, `DSH_HOME` and profile as the Web service. Expect `0.2.0-beta.18`. Restart the Web service and hard-refresh the page. Keep the linked directory. For a packaged install, replace `"$PWD"` with the full path to the new TGZ. The old beta.1 plugin has a footer button labelled “Windows 主机”. Its [Windows runner](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1) still works with this version.
+1. Run the commands below in the current source directory under the same Linux account, `DSH_HOME` and profile as the Web service. Expect `0.2.0-beta.19`. Restart the Web service and hard-refresh the page. Keep the linked directory. For a packaged install, replace `"$PWD"` with the full path to the new TGZ. The old beta.1 plugin has a footer button labelled “Windows 主机”. Its [Windows runner](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.0-beta.1) still works with this version.
 2. On Windows x64 or ARM64, enable authorized RustDesk TCP tunneling and set up OpenSSH Server and PowerShell for a dedicated test user. After authentication, DSH checks the runner, sends missing files in blocks over SSH and verifies their integrity. For slow connections, choose **Windows 直接下载** under **运行时来源** to let Windows download the pinned Node.js binary from nodejs.org. Set **Windows 运行器目录** to a dedicated writable directory, or leave it blank to use `%USERPROFILE%\DshVM\runtime` or a complete existing `C:\DshVM`. Conflicting files are preserved.
 3. On Linux, create a private exchange directory and install OpenSSH with `ssh-keyscan`, `ssh-keygen` and support for `SSH_ASKPASS_REQUIRE=force`. Existing SSH keys still work.
 4. Open an existing chat and select **RustDesk 连接 → 添加主机**. Check the host alias, server, SSH user, key path and exchange directory. Use **连接** for automatic mode or **保存主机 → 手动隧道** for an existing RustDesk mapping.
@@ -24,7 +24,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## Optional desktop tests
 
-Keep account A for SSH. Sign in to the same test machine with a separate standard Windows account B and leave its desktop unlocked. From the extracted Windows ZIP or this source tree, run `Install-Desktop.cmd` as B and enter `YES` to start the visible helper at logon. Use `Remove-Desktop.cmd` to remove the startup shortcut. No desktop password is sent to the plugin. A needs permission to forward to `127.0.0.1:49579` on the Windows host.
+Keep account A for SSH. Sign in to the same test machine with a separate standard Windows account B and leave its desktop unlocked. After verifying the SSH runner, DSH stages a versioned installer under A's profile. Under **执行环境 → 交互桌面** click **复制启动路径**. On B's desktop press `Win + R`, paste the path and press Enter. Review the installer and enter `YES` once to open the visible helper and enable logon startup for B. Trust both accounts before opening the file. Reconnects reuse verified files. Turn off automatic staging under **高级设置** for SSH-only use. If the staging directory is inaccessible, use the Windows ZIP on B and run `Install-Desktop.cmd`. Use `Remove-Desktop.cmd` to remove the startup shortcut. No desktop password is sent to the plugin. A needs permission to forward to `127.0.0.1:49579` on the Windows host.
 
 After each SSH connection, type `P` and press Enter in the helper. Enter its two-minute, one-use code in **RustDesk 连接 → 执行环境 → 交互桌面** on a trusted HTTPS or localhost page. Select **配对并切换**. Verify `vm_status` shows `execution: "desktop"`, a connected desktop, B's account and a positive session ID. Upload files to B's separate project folder. The whole DSH workspace shares this pairing.
 

@@ -128,7 +128,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.18.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.19.tgz"
 ```
 
 ### 检查侧栏入口
@@ -138,7 +138,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.18`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.19`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -166,10 +166,14 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 默认的「SSH 命令」适合编译和命令行测试。需要在当前桌面打开窗口、测试输入法或编辑控件时，选择「交互桌面」。插件不提供屏幕查看器，可以用 RustDesk 查看测试过程。
 
 1. **准备两个账户。** 保留同一台测试机上已有的 SSH 账户 A。用另一个普通账户 B 登录桌面并保持解锁。确认 A 获准使用 [OpenSSH 转发](https://man.openbsd.org/ssh#W) 到该机的 `127.0.0.1:49579`。如果组织限制了 `AllowTcpForwarding` 或 `PermitOpen`，请让管理员核对这一目标。无需对外开放端口，也无需为 B 配置 SSH。
-2. **在 B 下安装一次。** 完整解压同版本的 Windows ZIP，或在 B 的私有目录中解压受信任的插件源码。用普通权限运行 `Install-Desktop.cmd`，核对提示后输入 `YES`。助手安装到 `%LOCALAPPDATA%\DshDesktop`，立即打开可见的终端，今后随 B 登录启动。安装或更新前请先在旧助手中输入 `Q`。安装要求和离线方法见 [Windows 说明](windows.md)。
+2. **在 B 下确认一次。** 用 A 连接，等待「正在准备桌面助手」完成，在「RustDesk 连接 → 执行环境 → 交互桌面」点击「复制启动路径」。只在受信测试机上操作。在 B 的桌面按 `Win + R`，粘贴并核对指向 A 的 `DshVM\Desktop-<摘要>\Install-Desktop.cmd`，回车。以普通权限输入 `YES` 后，助手安装到 B 的 `%LOCALAPPDATA%\DshDesktop` 并立即打开，今后随 B 登录启动。无需传 ZIP 或提供 B 的密码。已安装的助手可以直接配对。更新时先在旧助手中输入 `Q`，再打开新路径。
 3. **每次连接配对一次。** 照常用 A 连接。打开 HTTPS 或 localhost 上的 dsh 主对话，在「RustDesk 连接 → 执行环境」选择「交互桌面」。在 B 的助手窗口键入 `P` 并回车，在两分钟内把一次性配对码填入面板，点击「配对并切换」。不要把配对码发到对话里。配对失败时核对面板中的实际环境，再决定是否运行。
 4. **确认环境与权限。** 用无参数 `vm_status` 核对 `execution` 为 `desktop`、`desktop.connected` 为 `true`、`desktop.user` 为 B、`desktop.sessionId` 大于零。B 的文件和任务位于 B 的 `%USERPROFILE%\DshVM\work\<工作区>`。A 的文件不会复制过来，需要用 `vm_push` 上传到 B。工作区内的对话和侧聊共用同一配对，桌面请求请依次执行。
 5. **完成后断开。** 在面板切回「SSH 命令」会结束配对，保留原 SSH 连接。「断开」会解除整个工作区的连接。B 可在助手中输入 `D` 断开或 `Q` 退出。意外掉线后桌面请求会停止，需要重新配对或手动切回 SSH。`Remove-Desktop.cmd` 取消 B 的登录启动，保留文件。
+
+**自动准备与重试。** 新旧主机默认开启「编辑 → 高级设置 → 连接时自动准备桌面助手」。验证 SSH 运行器后，插件在 A 的 `%USERPROFILE%\DshVM\Desktop-<摘要>` 校验安装文件，首次通过 SSH 发送小包。只有运行器的 `node.exe` 匹配固定版本和架构的摘要时才会在 Windows 本机复制一份，约占 90 MiB。其他情况由安装器优先使用本机 Node.js，缺少时从 nodejs.org 下载并校验。重连时只核对已有文件，缺失时补齐，冲突时保留原文件。助手文件版本变更会使用新目录，旧目录保留。不会从 A 探测或改写 B 的实际安装。
+
+助手准备失败时，SSH 命令仍可用。在「交互桌面」中查看原因并点击「重新准备助手」。确认两账户都受信，A 的用户目录位于本地 NTFS 磁盘。如果系统策略阻止 B 打开路径，请保留原权限，按 [Windows 手动说明](windows.md) 在 B 下使用同版本的 ZIP。已安装的助手仍可配对。关闭自动准备只影响后续连接，不会卸载助手或删除文件。
 
 **桌面命令能操作当前用户界面，始终在写入沙箱外执行。** 配对、切回 SSH 和配对断开都会清除完整授权。`ask` 下每次桌面命令需批准。「工作区操作 + never」会拒绝桌面命令。确需无人逐次确认的专用测试环境，可以在「完全权限 + never」主对话里选择「跟随会话 → 授权本次连接」，确认显示的是 B。同区对话仍受各自权限约束。文件传输继续使用下面的本地和远端目录规则。
 

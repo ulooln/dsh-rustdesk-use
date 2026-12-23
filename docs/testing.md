@@ -6,6 +6,7 @@
 
 | 项目 | 本版证据 |
 | --- | --- |
+| 助手安装文件 | 本机 Windows PowerShell 使用临时用户目录，验证首次准备、精确权限、固定运行时复制、重连复用、缺失补齐、冲突保护和取消。浏览器测试重试、复制完整路径和窄屏显示。没有修改真实的登录启动项 |
 | 交互桌面 | 本机交互桌面下经助手运行 PowerShell，创建 WinForms 文本框句柄并核对会话号、二进制往返、退出码和任务记录。真实 dsh Web 与 OpenSSH 客户端通过回环测试 SSH 服务配对并从模拟侧聊执行 Get-Date。锁屏和权限切换使用模拟状态。不同 Windows 账户及真实 RustDesk 路径仍待实机验证 |
 | Windows PowerShell、中文和二进制文件、退出码、超时、重新读取任务 | 本机真实 Windows 子进程 |
 | Windows 运行器启动 | 本机回环 OpenSSH 客户端与隔离测试服务，通过 cmd.exe 在临时目录分别测试缺少运行器和文件齐全两种情况，核对退出码 1、中文路径错误及成功时的 ready 响应 |
@@ -46,7 +47,7 @@
 
 ## 验证交互桌面
 
-1. 按[部署指南](setup.md#交互桌面测试)使用两个账户。先记下默认 SSH 模式的 `vm_status.root`。配对后核对 `desktop.user`、`desktop.sessionId` 和新的 `root`。检查旧完整授权已清除。
+1. 按[部署指南](setup.md#交互桌面测试)使用两个账户。首次连接后，确认 A 的安装文件已备好，在 B 的桌面通过 `Win + R` 打开面板提供的完整路径，确认安装。重连后检查文件复用，并确认 B 不需要再次安装。先记下默认 SSH 模式的 `vm_status.root`。配对后核对 `desktop.user`、`desktop.sessionId` 和新的 `root`。检查旧完整授权已清除。
 2. 在 B 中上传一个测试文件。用 `vm_exec` 执行 `whoami; [Environment]::UserInteractive; [Diagnostics.Process]::GetCurrentProcess().SessionId`，核对 B、`True` 和面板中的会话号。用 `vm_pull` 取回测试结果。
 3. 锁定 B 的桌面再提交一个无副作用的桌面命令，预期环境阻塞。解锁后再测试窗口和输入法。环境阻塞时不能据此判断待测程序失败。
 4. 在 B 中输入 `D` 并回车，检查新命令未改到 A 执行。手动切回 SSH 后核对路径和权限。断开重连，确认旧配对码不能重复使用。
