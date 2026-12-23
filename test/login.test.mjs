@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import { Writable } from 'node:stream'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdir, mkdtemp, readFile, readdir, writeFile, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readFile, readdir, rename, writeFile, stat } from 'node:fs/promises'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { resolve, join } from 'node:path'
@@ -309,7 +309,7 @@ test('expired ACL prompts close the exchange and cannot be confirmed',async t=>{
 })
 
 test('Windows reviews explicit and inherited grants, protects other entries and reuses the public key',
-  {skip:process.platform!=='win32',timeout:60000},async t=>{
+  {skip:process.platform!=='win32',timeout:90000},async t=>{
     const root=await dir()
     const folder=join(root,'.ssh')
     const file=join(folder,'authorized_keys')
@@ -352,15 +352,46 @@ test('Windows reviews explicit and inherited grants, protects other entries and 
       .replaceAll('$env:USERPROFILE','$env:DSH_TEST_PROFILE')
       .replace('$identity.Groups.Value', '@()')
     assert.ok(!script.includes('USERPROFILE') && !script.includes('ProgramData'))
-    const start=finish=>execFile('powershell.exe',[...args,'-'],{...options,encoding:'buffer'},finish)
+    let releaseBusyFile
+    const start=finish=>{
+      const child=execFile('powershell.exe',[...args,'-'],{...options,encoding:'buffer'},finish)
+      let trace=''
+      child.stderr.on('data',chunk=>{
+        trace+=chunk.toString()
+        if (releaseBusyFile && trace.includes('DSH_KEY_RETRY ')) {
+          trace=''
+          releaseBusyFile()
+          releaseBusyFile=undefined
+        }
+      })
+      return child
+    }
+    // On Windows a second opener with FileShare.Read conflicts with this
+    // handle's write access. Release on the actual retry, independent of CPU load.
+    async function brieflyBusy(action) {
+      const held=await open(file,'r+')
+      let closing
+      releaseBusyFile=()=>{closing=held.close()}
+      try {
+        const result=await action()
+        assert.ok(closing,'the opener must have retried')
+        return result
+      } finally {
+        releaseBusyFile=undefined
+        await (closing ?? held.close())
+      }
+    }
     const login=()=>exchangeLogin(start,script,'fixture',signal)
-    const review=await login()
+    const exclusive=()=>ps(setup+"$f=[IO.File]::Open($p,'Open','ReadWrite','None'); $f.Dispose(); 'released'")
+    const review=await brieflyBusy(login)
     t.after(()=>review.cancel())
     assert.equal(review.review.file,file)
     assert.deepEqual(review.review.users,[fake])
     assert.equal(review.review.inherited,true)
     assert.equal(await readFile(file,'utf8'),original)
-    assert.equal(await review.confirm(signal),'fixture')
+    assert.equal(await exclusive(),'released')
+    assert.equal(await brieflyBusy(()=>review.confirm(signal)),'fixture')
+    assert.equal(await exclusive(),'released')
     const after=await ps(setup+'(Get-Acl -LiteralPath $p).Sddl')
     assert.ok(!after.includes(fake))
     assert.match(after,/1004\)/)
@@ -370,6 +401,59 @@ test('Windows reviews explicit and inherited grants, protects other entries and 
     assert.equal(await login(),'fixture')
     const grant="$a=Get-Acl -LiteralPath $p; $a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($other,'Read','Allow')); [IO.File]::SetAccessControl($p,$a)"
     await ps(setup+grant)
+    const originalAcl=await ps(setup+'(Get-Acl -LiteralPath $p).Sddl')
+    await t.test('waiting never holds the key file and replacement content invalidates approval',async()=>{
+      const edited=await login()
+      t.after(()=>edited.cancel())
+      await writeFile(file,'# changed by another program\n')
+      await assert.rejects(edited.confirm(signal),err=>/DSH_KEY_CHANGED/.test(err.diagnostic))
+      assert.equal(await readFile(file,'utf8'),'# changed by another program\n')
+      assert.equal(await ps(setup+'(Get-Acl -LiteralPath $p).Sddl'),originalAcl)
+      await writeFile(file,original)
+    })
+    await t.test('an identical replacement file cannot reuse the original approval',async()=>{
+      const replaced=await login()
+      t.after(()=>replaced.cancel())
+      const saved=join(folder,'original')
+      await rename(file,saved)
+      await writeFile(file,original)
+      try {
+        const copied=await ps(setup+[
+          "$acl=[Security.AccessControl.FileSecurity]::new()",
+          "$acl.SetSecurityDescriptorSddlForm((Get-Acl -LiteralPath (Join-Path $dir 'original')).Sddl,[Security.AccessControl.AccessControlSections]'Owner,Access')",
+          '[IO.File]::SetAccessControl($p,$acl)',
+          '(Get-Acl -LiteralPath $p).Sddl'
+        ].join('; '))
+        assert.equal(copied,originalAcl)
+        await assert.rejects(replaced.confirm(signal),err=>/DSH_KEY_CHANGED/.test(err.diagnostic))
+        assert.equal(await ps(setup+'(Get-Acl -LiteralPath $p).Sddl'),originalAcl)
+        assert.equal(await readFile(file,'utf8'),original)
+      } finally {
+        await rename(file,join(folder,'replacement'))
+        await rename(saved,file)
+      }
+    })
+    await t.test('confirmation cannot recreate a removed authorization file',async()=>{
+      const removed=await login()
+      t.after(()=>removed.cancel())
+      const backup=join(root,'test-backup')
+      await rename(file,backup)
+      await assert.rejects(removed.confirm(signal),err=>/DSH_KEY_CHANGED/.test(err.diagnostic))
+      await assert.rejects(stat(file),{code:'ENOENT'})
+      await rename(backup,file)
+    })
+    await t.test('persistent contention stops after five retries, without a write or a new login',async()=>{
+      const busy=await login()
+      t.after(()=>busy.cancel())
+      const held=await open(file,'r+')
+      try {
+        await assert.rejects(busy.confirm(signal),err=>/仍被占用/.test(err.message) &&
+          /确认后重新打开/.test(err.diagnostic) && /共重试 5 次，累计等待 4\.2 秒/.test(err.diagnostic) &&
+          /0x80070020/.test(err.diagnostic))
+      } finally {await held.close()}
+      assert.equal(await ps(setup+'(Get-Acl -LiteralPath $p).Sddl'),originalAcl)
+      assert.equal(await readFile(file,'utf8'),original)
+    })
     const stale=await login()
     t.after(()=>stale.cancel())
     await ps(setup+grant.replace("'Read','Allow'","'Write','Allow'"))
