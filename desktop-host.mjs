@@ -31,7 +31,8 @@ export async function pairDesktop(target, project, code, signal, launch = spawn)
     if (meta.state !== 'ready' || meta.os !== 'Windows' || !meta.root || !meta.user ||
         !Number.isInteger(meta.sessionId) || meta.sessionId <= 0 || meta.interactive !== true)
       throw new Error('Invalid desktop')
-    return {...channel, machine:{user:meta.user, root:meta.root, hostname:meta.hostname, sessionId:meta.sessionId}}
+    return {...channel, machine:{user:meta.user, root:meta.root, hostname:meta.hostname, sessionId:meta.sessionId,
+      workspaceExec:meta.workspaceExec === true, commandsWhenLocked:meta.commandsWhenLocked === true}}
   } catch (err) {
     channel?.close()
     stop()

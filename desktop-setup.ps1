@@ -26,7 +26,7 @@ Write-Host '请使用独立的普通测试账户。关闭助手或输入 D 可�
 Write-Host '安装到' $dest
 if ((Read-Host '输入 YES 安装并启用登录启动，其他输入取消') -cne 'YES') { return }
 
-$files = 'desktop-helper.mjs','desktop-channel.mjs','runner.mjs','wire.mjs','LICENSE'
+$files = 'desktop-helper.mjs','desktop-channel.mjs','runner.mjs','wire.mjs','sandbox.mjs','LICENSE'
 foreach ($file in $files) {
   if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $file) -PathType Leaf)) { throw "缺少 $file，请完整解压后重试。" }
 }

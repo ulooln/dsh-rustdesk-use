@@ -2,13 +2,14 @@ import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep, win32 } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
+import { textOperation } from './text-tools.mjs'
 import { identifier, loadFile, partsOf, saveFile, sha256 } from './wire.mjs'
 import { targetFor, openTunnel, rustdeskPeer, loginUser } from './transport.mjs'
 import { createTransport, runnerDirectory } from './deploy.mjs'
 import { setupLogin } from './login.mjs'
 import { startManaged } from './managed.mjs'
 import { createHostKeys, hostAlias } from './hostkey.mjs'
-import { errorWithDiagnostic, redactDiagnostic } from './diagnostic.mjs'
+import { errorWithDiagnostic } from './diagnostic.mjs'
 import { connectionAccess } from './access.mjs'
 import { pairDesktop } from './desktop-host.mjs'
 
@@ -29,7 +30,7 @@ function profile(t) {
 }
 
 export function createWorkspace(home, { send = createTransport(home), tunnel = openTunnel, manage = startManaged,
-  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, prepareDesktop, workspaceRegistry, sessions, policyOf } = {}) {
+  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, workspaceRegistry, sessions, policyOf } = {}) {
   const file = join(home, 'targets.json')
   const links = new Map()
   const pending = new Map()
@@ -145,22 +146,28 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (!l) return null
     const { name, port, exchangeDir } = l.target
     const desktop = l.desktop
-    const offline = desktop?.signal.aborted
+    const offline = l.abort.signal.aborted || !!desktop?.signal.aborted
+    const mode = desktop ? 'full' : 'lite'
+    const workspaceSandbox = !offline && (!desktop || desktop.machine.workspaceExec === true)
     const access = l.access.describe(session, sidebar)
     if (offline) {
       access.effect = 'blocked'
-      access.message = '交互桌面已断开，请重新配对或明确切回 SSH 命令。'
+      access.message = '交互桌面已断开，请重新配对或明确切回精简模式。'
       access.canGrant = false
-    } else if (desktop && access.effect === 'workspace') {
-      access.message = access.policy === 'ask' ? '桌面命令在写入沙箱外执行，每次需单独审批。' :
-        '当前策略禁止审批，无法在写入沙箱外运行桌面命令。'
+      if (!desktop) access.message = '连接已关闭，请重新连接。'
+    } else if (desktop && access.effect === 'workspace' && !workspaceSandbox) {
+      access.message = '当前助手没有可用的写入沙箱。工作区文件工具可用，受限命令将停止。'
     }
     return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname, runner: l.runner,
+      mode, user:desktop?.machine.user ?? l.target.user,
+      capabilities: { commands:!offline, files:!offline, jobs:!offline, workspaceSandbox,
+        interactive:!!desktop && !offline, computerUse:false,
+        commandsWhenLocked:!offline && (!desktop || desktop.machine.commandsWhenLocked === true),
+        commandsWithoutLogin:!offline && !desktop },
       access, execution: desktop ? 'desktop' : 'ssh',
       ...(desktop ? { desktop: { ...desktop.machine, connected: !offline } } : {}),
       windows: l.machine.release, arch: l.machine.arch, root: desktop?.machine.root ?? l.machine.root,
       automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError,
-      ...(sidebar && l.helperSetup ? { helperSetup:l.helperSetup } : {}),
       ...(sidebar && l.lastDiagnostic ? { lastDiagnostic: l.lastDiagnostic } : {}), lastJob: l.lastJob }
   }
 
@@ -184,29 +191,6 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (type === 'login') return { login: { ...common, user: shown.user } }
     if (type === 'admin') return { admin: { ...common, user: shown.user } }
     return { trust: { ...common, alias: candidate.alias, kind: candidate.kind, fingerprint: candidate.fingerprint } }
-  }
-
-  async function prepareHelper(link, signal) {
-    if (!prepareDesktop || link.target.desktopSetup === false) return
-    if (link.preparing) throw new Error('正在准备桌面助手，请稍候。')
-    const timeout = AbortSignal.timeout(45000)
-    const combined = AbortSignal.any([signal, link.abort.signal, timeout])
-    link.preparing = true
-    try {
-      link.report?.('desktopCheck')
-      const setup = await prepareDesktop(link.target, link.runner, link.machine, combined, undefined, link.report)
-      combined.throwIfAborted()
-      link.helperSetup = setup
-    } catch (err) {
-      signal.throwIfAborted()
-      link.abort.signal.throwIfAborted()
-      const detail = redactDiagnostic(err.diagnostic || err.message)
-      const message = timeout.aborted ? '桌面助手准备超时。' :
-        /DSH_SETUP_CONFLICT|DSH_LINK/.test(detail) ? '桌面助手目录中存在链接或文件冲突，已保留原文件。' :
-        /DSH_SETUP_ACL|拒绝访问|Access is denied/i.test(detail) ? '桌面助手目录权限异常，未更改原有权限。' :
-          '未能自动准备桌面助手。'
-      link.helperSetup = {state:'error', message:message + 'SSH 命令仍可使用。', diagnostic:detail}
-    } finally { link.preparing = false }
   }
 
   async function openSession(id, link, signal, firstAttempt, configured) {
@@ -254,8 +238,6 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     signal.throwIfAborted()
     Object.assign(link, { machine: meta, runner: reply.runner, verifiedAt: Date.now(),
       access: connectionAccess(sessions, policyOf, abort.signal) })
-    await prepareHelper(link, signal)
-    signal.throwIfAborted()
     abort.signal.addEventListener('abort', () => link.desktop?.close(), { once: true })
     managed?.signal.addEventListener('abort', () => {
       link.lastError = managed.error()
@@ -350,7 +332,9 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   }
 
   async function switchExecution(id, link, body, signal) {
-    const {sessionId, revision, scope, mode} = body
+    const {sessionId, revision, scope} = body
+    // Accept the previous sidebar's request names without exposing a second tool set.
+    const mode = body.mode === 'desktop' ? 'full' : body.mode === 'ssh' ? 'lite' : body.mode
     const caller = sessions?.get(sessionId)
     const code = body.code
     delete body.code
@@ -359,13 +343,13 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       if (link !== links.get(id) || link.abort.signal.aborted || scope !== 'workspace' ||
           !caller || sessions.get(sessionId) !== caller || caller.header?.origin === 'subagent' ||
           access.revision !== revision) throw new Error('连接已变化，请刷新状态后重新选择执行环境。')
-      if (mode === 'desktop' && !access.canWorkspace)
+      if (mode === 'full' && !access.canWorkspace)
         throw new Error('请从使用「完全权限」或「工作区内修改」的主对话配对交互桌面。')
     }
     check()
     if (link.pairing) throw new Error('正在配对交互桌面，请稍候。')
     let desktop
-    if (mode === 'desktop') {
+    if (mode === 'full') {
       if (link.desktop && !link.desktop.signal.aborted) throw new Error('请先断开已配对的交互桌面。')
       const combined = AbortSignal.any([signal, link.abort.signal, AbortSignal.timeout(45000)])
       link.pairing = true
@@ -382,7 +366,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         desktop?.close()
         throw err
       } finally { link.pairing = false }
-    } else if (mode !== 'ssh' || !link.desktop) throw new Error('无效的执行环境选择。')
+    } else if (mode !== 'lite' || !link.desktop) throw new Error('无效的执行环境选择。')
     const old = link.desktop
     link.desktop = desktop
     old?.close()
@@ -390,6 +374,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       if (link.desktop === desktop) link.access.retarget()
     }, {once:true})
     link.access.retarget()
+    link.jobs = new Map()
     link.lastJob = link.lastError = link.lastDiagnostic = undefined
   }
 
@@ -408,20 +393,14 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       await serialize(() => change(key, action === 'save' ? body.host : null, body.createOnly, id))
     } else if (action === 'trust' || action === 'login' || action === 'adminLogin' || action === 'cancelTrust') {
       Object.assign(result, await decide(id, body, signal))
-    } else if (action === 'access' || action === 'execution' || action === 'prepareDesktop') {
+    } else if (action === 'access' || action === 'execution') {
       const link = links.get(id)
       if (!id || id !== body.expectedWorkspaceId || !link || link.abort.signal.aborted)
         throw new Error('连接已变化，请刷新状态后再设置远程操作权限。')
-      if (action === 'prepareDesktop') {
-        const access = link.access.describe(sessions?.get(sessionId), true)
-        if (!access.canWorkspace || access.revision !== body.revision || link.target.desktopSetup === false ||
-            link.helperSetup?.state !== 'error' || (link.desktop && !link.desktop.signal.aborted))
-          throw new Error('请在主对话刷新连接状态后重试。')
-        await prepareHelper(link, signal)
-      } else if (action === 'execution') {
+      if (action === 'execution') {
         await switchExecution(id, link, body, signal)
       } else {
-        if (link.desktop?.signal.aborted) throw new Error('交互桌面已断开，请重新配对或切回 SSH 命令。')
+        if (link.desktop?.signal.aborted) throw new Error('交互桌面已断开，请重新配对或切回精简模式。')
         if (['workspace', 'grant'].includes(body.setting) && link.target.runnerDir && link.machine.root) {
           const rel = win32.relative(link.machine.root, link.target.runnerDir)
           if (!win32.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..\\'))
@@ -464,9 +443,12 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (desktop?.signal.aborted) return {state:'blocked',reason:'desktop_disconnected',executed:false,
       message:'交互桌面已断开，请重新配对。未回退到 SSH。'}
     const signal = AbortSignal.any([exec.signal, l.abort.signal, shutdown.signal])
-    const meta = { op, project }
-    let detail, data, localDir, outside = false
+    const meta = { op:op === 'process' ? 'status' : op, project }
+    let detail, data, localDir, file, outside = false
     if (op === 'exec') {
+      if (args.interactive !== undefined && typeof args.interactive !== 'boolean') throw new Error('interactive 必须是布尔值。')
+      if (args.interactive && !desktop) return {state:'blocked',reason:'full_mode_required',executed:false,
+        message:'此测试需要完整模式。请在运行模式中配对，未执行命令。'}
       if (typeof args.command !== 'string' || !args.command.trim() || args.command.length > 6000)
         throw new Error('请提供 1–6000 字符的 PowerShell 命令')
       const seconds = args.seconds ?? 120
@@ -479,12 +461,22 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       }
       Object.assign(meta, { command: args.command, seconds, job: randomUUID() })
       detail = '执行 PowerShell，最长 ' + seconds + ' 秒。任务 ' + meta.job + '\n' + args.command
-      if (desktop) {
+      if (desktop) meta.interactive = args.interactive === true
+      if (args.interactive) {
         outside = true
         detail = '交互桌面测试将在写入沙箱外运行，可操作当前桌面。\n' + detail
+      } else if (desktop && !outside && !desktop.machine.workspaceExec &&
+          l.access.describe(session).effect === 'workspace') {
+        return {state:'blocked',reason:'sandbox_unavailable',executed:false,
+          message:'当前助手不能提供写入沙箱。未执行，未放宽授权。'}
       }
       if (outside && args.justification) detail = '申请本次以 Windows 登录账户完整权限执行，不限制工作区。\n' + args.justification + '\n' + detail
-    } else if (op === 'status') {
+    } else if (['read','search','write','apply_patch'].includes(op)) {
+      file = textOperation(op,args)
+      detail = file.detail
+    } else if (op === 'process' && !args.job) {
+      detail = '查询当前工作区本次连接的任务列表'
+    } else if (op === 'status' || op === 'process') {
       meta.job = identifier(args.job)
       detail = '读取 Windows 任务结果 ' + meta.job
     } else if (op === 'push' || op === 'pull') {
@@ -529,7 +521,25 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       data = await loadFile(localDir, args.local)
       await checkWorkspace()
     }
+    if (op === 'process' && !meta.job) return {state:'listed',jobs:[...(l.jobs?.values() ?? [])].reverse()}
+    async function request(message, payload) {
+      try { await checkWorkspace() }
+      catch (err) {
+        if (message.op === 'exec' || message.op === 'workspaceExec') err.beforeLaunch = true
+        throw err
+      }
+      const reply = desktop
+        ? await desktop.request(message, payload, signal)
+        : await send(t, message, payload, signal, l.runner, undefined, checkWorkspace)
+      await checkWorkspace()
+      return reply
+    }
+    if (file) {
+      const result = await file.perform((operation,payload) => request({...operation,project},payload))
+      return {...result,mode:desktop?'full':'lite'}
+    }
     const previousJob = l.lastJob
+    const jobs = l.jobs ??= new Map()
     if (op === 'exec') {
       if (confined) {
         // An older transport/runner must reject an unknown operation instead
@@ -538,14 +548,13 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         meta.arch = l.machine.arch
       }
       l.lastJob = meta.job
+      if (jobs.size >= 50) jobs.delete(jobs.keys().next().value)
+      jobs.set(meta.job,{job:meta.job,state:'submitted',startedAt:new Date().toISOString()})
     }
     let reply
     try {
       signal.throwIfAborted()
-      if (desktop) {
-        reply = await desktop.request(meta, data, signal)
-        await checkWorkspace()
-      } else reply = await send(t, meta, data, signal, l.runner, undefined, checkWorkspace)
+      reply = await request(meta, data)
       signal.throwIfAborted()
       l.verifiedAt = Date.now()
       l.lastError = undefined
@@ -556,10 +565,13 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         l.lastError = err.message
         l.lastDiagnostic = err.diagnostic
       }
+      if (op === 'exec' && jobs.has(meta.job)) jobs.get(meta.job).state = err.beforeLaunch ? 'not_started' : 'unknown'
       const note = op === 'exec' && !err.beforeLaunch ? '，任务结果未知，请先用 vm_status 查询 ' + meta.job + '，勿自动重试' : ''
       throw new Error(err.message + note)
     }
     const { v, bytes, sha256: digest, ...res } = reply.meta
+    if (jobs.has(meta.job)) Object.assign(jobs.get(meta.job),{state:res.state,exitCode:res.exitCode})
+    res.mode = desktop ? 'full' : 'lite'
     if (desktop) {
       res.execution = 'desktop'
       res.sessionId = desktop.machine.sessionId
@@ -574,8 +586,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     }
     if (op === 'push' && (res.state !== 'uploaded' || res.fileSha256 !== sha256(data)))
       throw new Error('Windows 接收文件校验失败')
-    if (op === 'exec' && confined) {
-      res.sandbox = { mode: 'workspace-write', enforcement: 'partial', root: l.machine.root }
+    if (op === 'exec' && confined && res.state !== 'blocked') {
+      res.sandbox = { mode: 'workspace-write', enforcement: 'partial', root: desktop?.machine.root ?? l.machine.root }
       if (res.exitCode !== 0) res.sandbox.hint = canAsk
         ? '请检查 stderr。如确需区外写入，只将需审批的操作用 sandbox_permissions=require_escalated 和 justification 单独提交。请勿自动重放已执行的命令。'
         : '请检查 stderr。当前策略为 never，无法申请区外写入。请勿自动重放命令。'

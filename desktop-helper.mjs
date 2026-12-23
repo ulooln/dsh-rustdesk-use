@@ -1,11 +1,14 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
 import { listenForPair, packets, pairingCode, writePacket } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive } from './wire.mjs'
 import { handle } from './runner.mjs'
+import { desktopSandbox } from './sandbox.mjs'
+
+const localSandbox = () => desktopSandbox(fileURLToPath(new URL('.',import.meta.url)))
 
 // Inspect only our own logon session and desktop. UOI_IO is false on a
 // locked desktop or while a different input desktop (e.g. UAC) is active.
@@ -17,6 +20,7 @@ $principal = [Security.Principal.WindowsPrincipal]::new($id)
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $interactive = [Environment]::UserInteractive
 $active = $false
+$connected = $false
 if ($interactive -and $session -gt 0) {
   Add-Type -TypeDefinition @'
 using System;
@@ -27,9 +31,12 @@ public static class DesktopProbe {
   [DllImport("user32.dll")] static extern bool GetUserObjectInformationW(IntPtr h, int kind, out int value, int size, out int needed);
   [DllImport("wtsapi32.dll")] static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int field, out IntPtr buf, out int size);
   [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr buf);
-  public static bool Active(int session) {
+  public static bool InputActive() {
     int input, size;
-    if (!GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), 6, out input, 4, out size) || input == 0) return false;
+    return GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), 6, out input, 4, out size) && input != 0;
+  }
+  public static bool Connected(int session) {
+    int size;
     IntPtr buf;
     if (!WTSQuerySessionInformationW(IntPtr.Zero, session, 8, out buf, out size)) return false;
     try { return size >= 4 && Marshal.ReadInt32(buf) == 0; }
@@ -37,9 +44,10 @@ public static class DesktopProbe {
   }
 }
 '@
-  $active = [DesktopProbe]::Active($session)
+  $connected = [DesktopProbe]::Connected($session)
+  $active = $connected -and [DesktopProbe]::InputActive()
 }
-@{sessionId=$session; user=$id.Name; interactive=$interactive; active=$active
+@{sessionId=$session; user=$id.Name; interactive=$interactive; active=$active; connected=$connected
   elevated=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)} | ConvertTo-Json -Compress
 `
 
@@ -50,35 +58,37 @@ export async function desktopState() {
   return JSON.parse(stdout.trim())
 }
 
-export function desktopBlock(state) {
+export function desktopBlock(state, needsInput = true) {
   if (!state || !Number.isInteger(state.sessionId) || state.sessionId < 1 || state.interactive !== true || !state.user)
     return '环境阻塞。桌面助手没有交互式会话，请在测试账户的 Windows 桌面上打开。'
   if (state.elevated !== false)
     return '环境阻塞。请用普通权限启动桌面助手，不要以管理员身份运行。'
-  if (state.active !== true)
+  if (state.connected === false || (state.active !== true && (needsInput || state.connected !== true)))
     return '环境阻塞。请解锁并切回测试账户的当前输入桌面，关闭安全提示后再运行。'
 }
 
-export async function serveDesktop(socket, { inspect = desktopState, run = handle, log = () => {} } = {}) {
-  let project
+export async function serveDesktop(socket, { inspect = desktopState, run = handle, sandbox = localSandbox, log = () => {} } = {}) {
+  let project, paired
   for await (const {meta, data} of packets(socket)) {
     if (socket.destroyed) break
-    let result
+    let result, acl
     try {
       const {op} = meta
       if (!project) {
         if (op !== 'open') throw new Error('请先配对。')
         identifier(meta.project)
-      } else if (project !== meta.project || !['exec','status','push','pull'].includes(op)) {
+      } else if (project !== meta.project || !['exec','workspaceExec','status','push','pull'].includes(op)) {
         throw new Error('桌面请求与已配对的工作区不匹配。')
       }
       if (op === 'push' || op === 'pull') {
         if (partsOf(meta.remote)[0].toLowerCase() === '_dsh_results') throw new Error('任务记录目录不可传输。')
       }
-      if (op === 'open' || op === 'exec') {
+      if (op === 'open' || op === 'exec' || op === 'workspaceExec') {
         const status = await inspect().catch(() => null)
         if (socket.destroyed) break
-        const message = desktopBlock(status)
+        const message = desktopBlock(status, op === 'open' || meta.interactive !== false) ||
+          (paired && (paired.sessionId !== status.sessionId || paired.user !== status.user)
+            ? '环境阻塞。当前账户或会话已改变，请重新配对。' : null)
         if (message) {
           log(message)
           writePacket(socket, encode({state:'blocked',reason:'desktop_unavailable',message,executed:false}))
@@ -94,14 +104,23 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           const {meta:info} = await receive([opened])
           if (info.state !== 'ready') throw new Error('桌面工作区尚未准备好。')
           project = meta.project
-          result = encode({...info,sessionId,user,interactive})
+          paired = {sessionId,user}
+          result = encode({...info,sessionId,user,interactive,commandsWhenLocked:true,workspaceExec:!!(await sandbox())})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
+        }
+      }
+      if (op === 'workspaceExec') {
+        acl = await sandbox()
+        if (!acl || meta.interactive !== false) {
+          writePacket(socket,encode({state:'blocked',reason:'sandbox_unavailable',executed:false,
+            message:'工作区沙箱不可用或请求需要桌面交互，未执行命令。'}))
+          continue
         }
       }
       if (socket.destroyed) break
       if (!result) {
         log('正在处理 ' + op + ' · ' + project)
-        result = await run({meta,data})
+        result = await run({meta,data},undefined,acl)
         log('已完成 ' + op)
       }
     } catch (err) { result = encode({state:'error',message:err.message}) }
@@ -128,6 +147,7 @@ async function main() {
   console.log('\n  DSH · Windows 桌面测试助手\n')
   console.log('  配对将允许 dsh 工作区在当前账户下运行 PowerShell、操作桌面和传输文件。')
   console.log('  仅在专用测试机中使用。不要把配对码发到聊天里。')
+  console.log('  配对后锁屏仍允许运行普通命令。停止新请求请按 D 并回车。')
   console.log('  断开会禁止新请求。已经启动的程序可能继续运行。')
   menu()
   try {

@@ -1,0 +1,143 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { sha256 } from '../wire.mjs'
+import { createWorkspace } from '../workspace.mjs'
+import { registry } from './registry.mjs'
+
+const signal = new AbortController().signal
+async function fixture(t, {sandbox=true, beforeSend}={}) {
+  const dir=await mkdtemp(join(resolve(process.env.VM_TEST_DIR || tmpdir()),'mode-'))
+  const sessions=new Map(['main','side'].map(id=>[id,{id,header:{}}]))
+  const host={name:'test',user:'A',port:22012,rustdeskId:'123456789',identityFile:join(dir,'key'),exchangeDir:dir}
+  const calls=[], approvals=[]
+  const stop=new AbortController()
+  const files=new Map()
+  function transport(user) {
+    return async (meta,data)=>{
+      calls.push([user,meta.op])
+      await beforeSend?.(meta)
+      const key=user+'/'+meta.remote
+      if (meta.op==='open') return {meta:{state:'ready',hostname:'win',os:'Windows',root:'A-root',arch:'x64'}}
+      if (meta.op==='push') {
+        if (files.has(key) && !meta.replace) throw new Error('EEXIST')
+        files.set(key,data)
+        return {meta:{state:'uploaded',fileSha256:sha256(data)}}
+      }
+      if (meta.op==='pull') return {meta:{state:'downloaded',file:meta.remote},data:files.get(key)}
+      return {meta:{state:'finished',job:meta.job,exitCode:0}}
+    }
+  }
+  const ssh=transport('A')
+  const vm=createWorkspace(dir,{
+    sessions,workspaceRegistry:registry(['main','side']),
+    policyOf:()=>({policy:'never',preset:'danger-full-access',sandbox:'danger-full-access'}),
+    send:(_,m,data)=>ssh(m,data),
+    pair:async()=>({machine:{hostname:'win',root:'B-root',user:'B',sessionId:2,workspaceExec:sandbox,commandsWhenLocked:sandbox},
+      close:()=>stop.abort(),signal:stop.signal,request:transport('B')})
+  })
+  t.after(()=>vm.dispose())
+  const ui=(action,extra={})=>vm.ui({action,sessionId:'main',expectedWorkspaceId:'workspace-0',...extra},signal)
+  async function change(action,params) {
+    const {active}=await ui('list')
+    return ui(action,{scope:'workspace',revision:active.access.revision,...params})
+  }
+  await ui('save',{host})
+  await ui('connect',{name:'test',project:'demo'})
+  const tool=(op,args={})=>vm.tool(op,args,{agent:{session:sessions.get('side')},signal},{
+    request:async q=>{approvals.push(q);return 'rejected'}
+  })
+  return {tool,ui,change,calls,approvals,files,stop}
+}
+
+test('mode is workspace-wide, orthogonal to access, and never switches accounts on failure',async t=>{
+  const {tool,change,calls,stop,approvals}=await fixture(t)
+  const command='Get-Date'
+  const lite = await tool('status')
+  assert.equal(lite.mode,'lite')
+  assert.equal(lite.capabilities.commandsWhenLocked,true)
+  assert.equal(lite.capabilities.commandsWithoutLogin,true)
+  assert.equal((await tool('exec',{command,interactive:true})).reason,'full_mode_required')
+  assert.deepEqual(calls,[['A','open']])
+  await change('access',{setting:'workspace'})
+  await tool('exec',{command})
+  assert.deepEqual(calls.at(-1),['A','workspaceExec'])
+  await change('execution',{mode:'full',code:'a'.repeat(32)})
+  const s=await tool('status')
+  assert.equal(s.mode,'full')
+  assert.equal(s.access.mode,'workspace')
+  assert.equal(s.capabilities.workspaceSandbox,true)
+  assert.equal(s.capabilities.commandsWithoutLogin,false)
+  assert.equal(s.capabilities.computerUse,false)
+  assert.equal(s.user,'B')
+  assert.deepEqual((await tool('process')).jobs,[])
+  const cmd=await tool('exec',{command})
+  assert.equal(cmd.sandbox.root,'B-root')
+  assert.deepEqual(calls.at(-1),['B','workspaceExec'])
+  assert.equal((await tool('process')).jobs[0].job,cmd.job)
+  assert.equal((await tool('process',{job:cmd.job})).job,cmd.job)
+  await assert.rejects(tool('exec',{command,interactive:true}),/never/)
+  assert.equal(approvals.length,0)
+  await change('access',{setting:'readonly'})
+  await assert.rejects(tool('write',{path:'t',content:'read only'}),/只读/)
+  assert.equal((await tool('status')).mode,'full')
+  stop.abort()
+  assert.equal((await tool('exec',{command})).reason,'desktop_disconnected')
+  assert.equal((await tool('status')).capabilities.commands,false)
+  assert.equal((await tool('status')).mode,'full')
+  await change('execution',{mode:'lite'})
+  assert.equal((await tool('status')).access.mode,'readonly')
+  assert.equal((await tool('status')).user,'A')
+})
+
+test('text tools preserve separate account files, enforce scope and refuse stale or ambiguous changes',async t=>{
+  const {tool,change,files}=await fixture(t)
+  await change('access',{setting:'workspace'})
+  const path='src/demo.txt'
+  await tool('write',{path,content:'甲\n乙\n甲'})
+  const first=await tool('read',{path})
+  assert.equal(first.content,'甲\n乙\n甲')
+  assert.equal((await tool('search',{path,query:'甲'})).matches.length,2)
+  await assert.rejects(tool('apply_patch',{path,before:'甲',after:'z'}),/唯一|恰好/)
+  await tool('apply_patch',{path,before:'乙',after:'xyz',expectedSha256:first.sha256})
+  await assert.rejects(tool('write',{path,content:'unknown',expectedSha256:first.sha256}),/变化/)
+  for (const path of ['../test','C:\\private','_DSH_RESULTS/demo']) await assert.rejects(tool('read',{path}))
+  await change('execution',{mode:'full',code:'b'.repeat(32)})
+  await tool('write',{path,content:'B'})
+  assert.equal((await tool('read',{path})).content,'B')
+  assert.equal(files.get('A/'+path).toString(),'甲\nxyz\n甲')
+})
+
+test('paging keeps UTF-8 text intact and rejects non-text inputs',async t=>{
+  const {tool,change}=await fixture(t)
+  await change('access',{setting:'workspace'})
+  const path='utf8.txt', content='文'.repeat(23999)+'🧪测试'
+  await tool('write',{path,content})
+  const page=await tool('read',{path})
+  assert.equal(page.nextOffset,23999)
+  assert.equal(page.content+(await tool('read',{path,offset:page.nextOffset})).content,content)
+  await assert.rejects(tool('read',{path,offset:24000}),/偏移量/)
+  await assert.rejects(tool('write',{path,content:'\uD800'}),/UTF-8/)
+  await assert.rejects(tool('write',{path,content,expectedSha256:[page.sha256]}),/摘要/)
+})
+
+test('old helper cannot substitute unrestricted PowerShell for workspace execution',async t=>{
+  const {tool,change,calls}=await fixture(t,{sandbox:false})
+  await change('execution',{mode:'full',code:'a'.repeat(32)})
+  await change('access',{setting:'workspace'})
+  assert.equal((await tool('status')).capabilities.workspaceSandbox,false)
+  assert.equal((await tool('exec',{command:'Get-Date'})).reason,'sandbox_unavailable')
+  assert.deepEqual(calls,[['A','open']])
+})
+
+test('revocation between reading and writing a patch prevents the write',async t=>{
+  let revoke
+  const {tool,change,files}=await fixture(t,{beforeSend:m=>m.op==='pull' && revoke()})
+  await change('access',{setting:'workspace'})
+  await tool('write',{path:'txt',content:'start'})
+  revoke=()=>change('access',{setting:'readonly'})
+  await assert.rejects(tool('apply_patch',{path:'txt',before:'start',after:'end'}),/变化/)
+  assert.equal(files.get('A/txt').toString(),'start')
+})

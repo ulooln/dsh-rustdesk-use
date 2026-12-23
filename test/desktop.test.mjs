@@ -66,6 +66,42 @@ test('single-use desktop pairing rejects wrong keys, cross-project input, protec
   assert.equal(calls,2)
 })
 
+test('locked paired desktop permits explicit ordinary commands but rejects UI and disconnected sessions',async t=>{
+  let state={...active,connected:true}, calls=[]
+  const {enter}=await listen(t,{inspect:async()=>state,sandbox:async()=>undefined,run:async({meta})=>{
+    calls.push(meta.op)
+    return encode({state:meta.op==='open'?'ready':'finished'})
+  }})
+  const request=await enter()
+  const info=await request('open')
+  assert.ok(info.meta.commandsWhenLocked)
+  state={...state,active:false}
+  assert.equal((await request('exec',{interactive:false})).meta.state,'finished')
+  assert.equal((await request('exec',{interactive:true})).meta.state,'blocked')
+  assert.equal((await request('workspaceExec',{interactive:false})).meta.reason,'sandbox_unavailable')
+  state={...state,connected:false}
+  assert.equal((await request('exec',{interactive:false})).meta.state,'blocked')
+  state={...active,sessionId:4}
+  assert.equal((await request('exec',{interactive:false})).meta.state,'blocked')
+  assert.deepEqual(calls,['open','exec'])
+})
+
+test('desktop sandbox is checked on open and on every confined launch',async t=>{
+  let local='trusted-local-file'
+  const calls=[]
+  const {enter}=await listen(t,{inspect:async()=>active,sandbox:async()=>local,run:async({meta},_,acl)=>{
+    calls.push([meta.op,acl])
+    return encode({state:meta.op==='open'?'ready':'finished'})
+  }})
+  const request=await enter()
+  assert.equal((await request('open')).meta.workspaceExec,true)
+  assert.equal((await request('workspaceExec',{interactive:true})).meta.state,'blocked')
+  assert.equal((await request('workspaceExec',{interactive:false,acl:'untrusted'})).meta.state,'finished')
+  local=undefined
+  assert.equal((await request('workspaceExec',{interactive:false})).meta.reason,'sandbox_unavailable')
+  assert.deepEqual(calls,[['open',undefined],['workspaceExec','trusted-local-file']])
+})
+
 test('a locked desktop at pairing time returns a block without opening the project',async t=>{
   let called=false
   const {enter}=await listen(t,{inspect:async()=>({...active,active:false}),run:async()=>{called=true}})
@@ -154,8 +190,11 @@ test('execution target and desktop pairing belong to the workspace, with distinc
   await assert.rejects(tool('a','Get-Date'),/never/)
   await grant()
   assert.equal((await tool('a','Get-Date')).sessionId,1)
-  await assert.rejects(tool('b','Get-Date'),/未批准/)
-  await tool('b','Get-Date',true)
+  assert.equal((await tool('b','Get-Date')).reason,'sandbox_unavailable')
+  const interactive = allow=>vm.tool('exec',{command:'Get-Date',interactive:true},
+    {agent:{session:sessions.get('b')},signal},{request:async q=>{approvals.push(q);return allow?'allowed-once':'rejected'}})
+  await assert.rejects(interactive(false),/未批准/)
+  await interactive(true)
   assert.equal(approvals.length,2)
   assert.match(approvals[0].reason,/交互桌面.*Session 1.*B-root/)
   assert.deepEqual(desktop.map(m=>m.op),['exec','exec'])

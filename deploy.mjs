@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
-import { join, win32 } from 'node:path'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { gzip, gzipSync } from 'node:zlib'
@@ -123,61 +123,6 @@ function FileHash($file) {
 `
 
 
-// A supplies a read-only installer to interactive users. Only B can run
-// the visible installer and opt in to logon startup from their own desktop.
-const setupFiles = ['desktop-helper.mjs','desktop-channel.mjs','runner.mjs','wire.mjs',
-  'LICENSE','desktop-setup.ps1','Install-Desktop.cmd','Remove-Desktop.cmd']
-
-export async function prepareDesktop(target, runner, machine, signal, run = runSSH, report) {
-  const nodeHash = digests[machine.arch]
-  if (!Object.hasOwn(digests, machine.arch) || !runner?.path) throw new Error('无法确认 Windows 运行器架构。')
-  const script = await readFile(new URL('desktop-stage.ps1', import.meta.url), 'utf8')
-  const files = await Promise.all(setupFiles.map(async name => {
-    let data = await readFile(new URL(name, import.meta.url))
-    if (name.endsWith('.cmd')) data = Buffer.from(data.toString().replace(/\r?\n/g, '\r\n'))
-    return { name, data, digest: sha256(data) }
-  }))
-  const manifest = files.map(f => "'" + f.name + "'='" + f.digest + "'").join(';')
-  const folder = 'Desktop-' + sha256(Buffer.from(manifest + nodeHash)).slice(0,16)
-  const check = async bundle => {
-    signal.throwIfAborted()
-    const source = `& {
-${guard}
-try {
-$folder = '${folder}'
-$manifest = @{${manifest}}
-$runner = ${directoryExpr(runner.path)}
-$nodeHash = '${nodeHash}'
-$bundle = '${bundle}'
-${script}
-} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
-}
-
-`.replace(/\r?\n/g,'\r\n')
-    const {stdout} = await run(target, ps + '-Command -', Buffer.from(source), signal, 30000)
-    signal.throwIfAborted()
-    return stdout.toString('utf8').trim()
-  }
-  let reply = await check('')
-  if (reply === 'DSH_SETUP MISSING') {
-    const payload = Object.fromEntries(files.map(f => [f.name, f.data.toString('base64')]))
-    const bundle = gzipSync(JSON.stringify(payload)).toString('base64')
-    report?.('desktopUpload')
-    reply = await check(bundle)
-  }
-  const matched = /^DSH_SETUP OK ([01]) ([01]) ([A-Za-z0-9+/=]{1,1500})$/.exec(reply)
-  if (!matched) throw new Error('未收到桌面助手文件的校验结果。')
-  const dir = Buffer.from(matched[3],'base64').toString('utf8')
-  // Only offer a verified, fixed local path to the Run dialog. Never
-  // forward a remote command, arguments or arbitrary output for pasting.
-  const parent = win32.dirname(win32.dirname(machine.root))
-  if (!/^[a-z]:\\/i.test(dir) || /[\x00-\x1f"%&|<>!*?^]/.test(dir) || dir.includes(':',2) ||
-      !parent.toLowerCase().endsWith('\\dshvm') || dir !== win32.join(parent, folder) ||
-      dir.length > 230) throw new Error('桌面助手安装路径异常，已停止显示。')
-  return {state:'ready', installed:matched[1] === '1', runtime:matched[2] === '1',
-    path:win32.join(dir,'Install-Desktop.cmd')}
-}
-
 // Read-only. The optional partial is untrusted until both sides check its prefix.
 function probeScript(custom, scripts, direct) {
   const hashes = scripts.map(data => "'" + sha256(data) + "'").join(',')
@@ -211,7 +156,7 @@ try {
     $item = Get-Item -LiteralPath $file -Force
     if ($item.PSIsContainer -or $item.Length -gt 128MB) { throw "DSH_CONFLICT $file" }
     $digest = FileHash $file
-    if ($i -eq 1 -and $digest -eq 'ffee84e77097643c939d6b9bbe5d4f3e365482e23a99bc39c85071304455271f') {
+    if ($i -eq 1 -and $digest -in @('ffee84e77097643c939d6b9bbe5d4f3e365482e23a99bc39c85071304455271f','85a4f1f65658fc0af9ae2e959d387427138b9173480ce83ce10a663d6c50260d')) {
       $old = ' OLD'
     } elseif ($digest -ne $expected[$i]) {
       if ($i -ne 0) { throw "DSH_CONFLICT $file" }

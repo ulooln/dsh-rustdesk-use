@@ -239,7 +239,7 @@ test('real DSH defineTool, route header and no remote tools before attachment',
       effect: fn => fn(), tools: { register(t) { registered.set(t.name, t) } },
       connection: { fetch: { register(r) { route = r } } }, approval: allow }
     apply(ctx, { home: await mkdtemp(join(base, 'dsh-vm-plugin-')) })
-    assert.equal(registered.size, 4)
+    assert.deepEqual([...registered.keys()].sort(), ['vm_apply_patch','vm_exec','vm_process','vm_pull','vm_push','vm_read','vm_search','vm_status','vm_write'])
     assert.equal(route.path, '/api/rustdesk-use')
     const call = headers => route.fetch(new Request('http://localhost/api/rustdesk-use', {
       method: 'POST', headers, body: JSON.stringify({ action: 'list' })

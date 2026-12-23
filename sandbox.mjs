@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { mkdir, readFile, writeFile, lstat, rename, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { sha256 } from './wire.mjs'
+import { loadFile, sha256 } from './wire.mjs'
 
 const hashes = {
   x64: {
@@ -13,6 +13,21 @@ const hashes = {
     archive: '256b73aca4ae6aee64cdfab6ce88498986b87cb3c76ac3a0552dac4bcd4faab9',
     native: '06d55ea790a472878a99eb33d50e15a90527d3db7c22e83acc4e0784b41a7720'
   }
+}
+
+
+// Desktop execution trusts only locally provisioned components beside the
+// helper. The paired client cannot supply their paths, bytes or digests.
+export async function desktopSandbox(dir, arch = process.arch) {
+  if (!Object.hasOwn(hashes, arch)) return
+  const digest = 'ed8a775ed6f36afbce563c010c11b2e6cea50fc3a858441573f94c145567de3a'
+  const acl = 'windows-acl-' + digest.slice(0,16) + '.mjs'
+  const native = 'koffi-3.1.1-' + arch + '.node'
+  try {
+    if (sha256(await loadFile(dir,acl)) !== digest ||
+        sha256(await loadFile(dir,native)) !== hashes[arch].native) return
+    return join(dir,acl)
+  } catch { return undefined }
 }
 
 // Only unpack one known member to stdout, after verifying the entire archive.

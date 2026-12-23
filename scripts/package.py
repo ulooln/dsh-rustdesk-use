@@ -70,15 +70,18 @@ def main():
         raise ValueError("Duplicate entry in files list")
     plugin = {name: read_source(name) for name in names}
     for entry in ("index.js", "client.js", "cordis.patch.yml", "icon.svg", "README.md",
-                  "workspace.mjs", "transport.mjs", "managed.mjs", "deploy.mjs", "locale/zh.json", "locale/en.json"):
+                  "workspace.mjs", "text-tools.mjs", "transport.mjs", "managed.mjs", "deploy.mjs", "locale/zh.json", "locale/en.json"):
         if entry not in plugin:
             raise ValueError(f"Missing plugin file: {entry}")
     windows = {name: plugin[name] for name in (
-        "runner.mjs", "wire.mjs", "desktop-channel.mjs", "desktop-helper.mjs",
+        "runner.mjs", "wire.mjs", "sandbox.mjs", "desktop-channel.mjs", "desktop-helper.mjs",
         "desktop-setup.ps1", "Install-Desktop.cmd", "Remove-Desktop.cmd", "LICENSE")}
     for script in ("Install-Desktop.cmd", "Remove-Desktop.cmd"):
         windows[script] = windows[script].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    acl = plugin["vendor/windows-acl.mjs"]
+    windows["windows-acl-" + hashlib.sha256(acl).hexdigest()[:16] + ".mjs"] = acl
     windows["README.md"] = read_source("docs/windows.md")
+    windows["THIRD_PARTY.md"] = plugin["THIRD_PARTY.md"]
     assets = {
         f"dsh-rustdesk-use-{version}.tgz": plugin_archive(plugin),
         f"dsh-rustdesk-use-windows-{version}.zip": windows_archive(windows),

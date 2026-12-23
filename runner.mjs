@@ -13,7 +13,7 @@ function tail(stream) {
   return () => ({ text: buf.toString('utf8'), totalBytes: bytes, truncated: bytes > buf.length })
 }
 
-function powershell(cwd, command, seconds, confined) {
+function powershell(cwd, command, seconds, confined, acl) {
   if (typeof command !== 'string' || !command.trim() || command.length > 6000 || command.includes('\0'))
     throw new Error('Expected 1–6000 PowerShell characters')
   if (!Number.isInteger(seconds) || seconds < 1 || seconds > 900) throw new Error('Invalid timeout')
@@ -31,7 +31,6 @@ function powershell(cwd, command, seconds, confined) {
     const shell = join(system, 'WindowsPowerShell/v1.0/powershell.exe')
     const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script]
     if (confined) {
-      const acl = process.argv[2]
       if (!acl || dirname(acl) !== dirname(process.argv[1]) || !/\\windows-acl-[a-f0-9]{16}\.mjs$/.test(acl))
         throw new Error('Missing verified Windows ACL runner')
       args.unshift(acl, '--workspace', cwd, '--temp', dirname(acl), '--mode', 'workspace-write', '--', shell)
@@ -55,7 +54,7 @@ function powershell(cwd, command, seconds, confined) {
   })
 }
 
-export async function handle({ meta: m, data }, base = homedir()) {
+export async function handle({ meta: m, data }, base = homedir(), acl = process.argv[2]) {
   if (process.platform !== 'win32') throw new Error('This runner requires native Windows')
   const project = identifier(m.project)
   const root = await directory(base, ['DshVM', 'work', project], m.op === 'open')
@@ -82,7 +81,7 @@ export async function handle({ meta: m, data }, base = homedir()) {
       await saveFile(root, record, Buffer.from(JSON.stringify(initial)))
       let outcome
       try {
-        outcome = await powershell(root, m.command, m.seconds, m.op === 'workspaceExec')
+        outcome = await powershell(root, m.command, m.seconds, m.op === 'workspaceExec', acl)
         if (m.op === 'workspaceExec' && outcome.exitCode === 127 && /windows-acl-run:/.test(outcome.stderr.text))
           outcome = { state: 'error', message: 'Windows 工作区沙箱启动失败。' + outcome.stderr.text }
       }

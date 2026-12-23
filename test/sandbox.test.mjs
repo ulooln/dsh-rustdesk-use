@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { mkdtemp, mkdir, copyFile, readFile, writeFile, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { sandboxFiles } from '../sandbox.mjs'
+import { sandboxFiles, desktopSandbox } from '../sandbox.mjs'
 import { createTransport } from '../deploy.mjs'
 import { sshFailure } from '../transport.mjs'
 import { sha256 } from '../wire.mjs'
@@ -84,6 +84,7 @@ test('real Windows ACL confines the existing runner and child PowerShell, detect
     }
     const ok = await run('one',"Set-Content -LiteralPath .\\ok.txt -Value 'inside'; Write-Output 'ok'")
     assert.equal(ok.exitCode,0,JSON.stringify(ok))
+    assert.equal(await desktopSandbox(path),join(path,'windows-acl-ed8a775ed6f36afb.mjs'))
     assert.match(await readFile(join(root,'ok.txt'),'utf8'),/inside/)
     const processResult = await run('native',"cmd.exe /d /c echo child")
     assert.equal(processResult.exitCode,0,JSON.stringify(processResult))
@@ -101,6 +102,7 @@ test('real Windows ACL confines the existing runner and child PowerShell, detect
     await writeFile(join(path,'runner.mjs'),old)
     const sidecar = (await readdir(path)).find(s=>s.endsWith('.node'))
     await writeFile(join(path,sidecar),'changed')
+    assert.equal(await desktopSandbox(path),undefined)
     await assert.rejects(run('three',"Set-Content .\\unsafe.txt 'bad'"),/沙箱执行失败/)
     await assert.rejects(readFile(join(root,'unsafe.txt')), {code:'ENOENT'})
   })

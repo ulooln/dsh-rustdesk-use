@@ -128,7 +128,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.19.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.1-beta.1.tgz"
 ```
 
 ### 检查侧栏入口
@@ -138,7 +138,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.19`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.1-beta.1`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -161,23 +161,23 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 **手动连接**。只点「保存主机」。在详情中展开「手动隧道」，使用「打开隧道」或「复制连接 ID」在 RustDesk 内建立本机端口到 Windows `127.0.0.1:22` 的映射。保持客户端窗口开启，再点「连接已有隧道」。此模式无需向插件提供设备密码。RustDesk 客户端与 dsh Host 必须能访问同一回环地址，容器环境尤其要注意网络命名空间。参见 [RustDesk TCP 隧道说明](https://github.com/rustdesk/rustdesk/wiki/FAQ/)。
 
-### 交互桌面测试
+### 运行模式
 
-默认的「SSH 命令」适合编译和命令行测试。需要在当前桌面打开窗口、测试输入法或编辑控件时，选择「交互桌面」。插件不提供屏幕查看器，可以用 RustDesk 查看测试过程。
+**精简模式**是每次连接的起点。SSH 账户 A 可以在没有用户登录桌面的情况下构建、读写文件和运行命令。**完整模式**保留 SSH 连接，统一使用账户 B 的桌面助手执行命令、读写文件和查询任务，可用来测试窗口、输入法和编辑控件。
 
 1. **准备两个账户。** 保留同一台测试机上已有的 SSH 账户 A。用另一个普通账户 B 登录桌面并保持解锁。确认 A 获准使用 [OpenSSH 转发](https://man.openbsd.org/ssh#W) 到该机的 `127.0.0.1:49579`。如果组织限制了 `AllowTcpForwarding` 或 `PermitOpen`，请让管理员核对这一目标。无需对外开放端口，也无需为 B 配置 SSH。
-2. **在 B 下确认一次。** 用 A 连接，等待「正在准备桌面助手」完成，在「RustDesk 连接 → 执行环境 → 交互桌面」点击「复制启动路径」。只在受信测试机上操作。在 B 的桌面按 `Win + R`，粘贴并核对指向 A 的 `DshVM\Desktop-<摘要>\Install-Desktop.cmd`，回车。以普通权限输入 `YES` 后，助手安装到 B 的 `%LOCALAPPDATA%\DshDesktop` 并立即打开，今后随 B 登录启动。无需传 ZIP 或提供 B 的密码。已安装的助手可以直接配对。更新时先在旧助手中输入 `Q`，再打开新路径。
-3. **每次连接配对一次。** 照常用 A 连接。打开 HTTPS 或 localhost 上的 dsh 主对话，在「RustDesk 连接 → 执行环境」选择「交互桌面」。在 B 的助手窗口键入 `P` 并回车，在两分钟内把一次性配对码填入面板，点击「配对并切换」。不要把配对码发到对话里。配对失败时核对面板中的实际环境，再决定是否运行。
-4. **确认环境与权限。** 用无参数 `vm_status` 核对 `execution` 为 `desktop`、`desktop.connected` 为 `true`、`desktop.user` 为 B、`desktop.sessionId` 大于零。B 的文件和任务位于 B 的 `%USERPROFILE%\DshVM\work\<工作区>`。A 的文件不会复制过来，需要用 `vm_push` 上传到 B。工作区内的对话和侧聊共用同一配对，桌面请求请依次执行。
-5. **完成后断开。** 在面板切回「SSH 命令」会结束配对，保留原 SSH 连接。「断开」会解除整个工作区的连接。B 可在助手中输入 `D` 断开或 `Q` 退出。意外掉线后桌面请求会停止，需要重新配对或手动切回 SSH。`Remove-Desktop.cmd` 取消 B 的登录启动，保留文件。
+2. **准备助手。** 本版停用从 A 向 B 自动准备安装文件。请在 B 下使用受信的[Windows 包](windows.md)。已安装的助手可以直接配对，能力以配对结果为准。
+3. **每次连接配对一次。** 用 A 连接。从 HTTPS 或 localhost 打开的 dsh 主对话进入「RustDesk 连接 → 运行模式 → 完整模式」。在 B 的可见助手中输入 `P` 并回车，在两分钟内把一次性配对码填入面板，选择「配对并切换」。请勿把配对码发到聊天中。
+4. **核对账户。** 无参数 `vm_status` 返回 `mode`、`user`、`root`、`capabilities` 和 `access`。配对成功后应显示 `full`、B 的用户名和 B 的目录。同一工作区的主聊和侧聊共享目标。账户切换后文件不会迁移，完整授权和最近任务列表清空。配对断开时停止新操作，需重新配对或手动确认切回精简模式。
 
-**自动准备与重试。** 新旧主机默认开启「编辑 → 高级设置 → 连接时自动准备桌面助手」。验证 SSH 运行器后，插件在 A 的 `%USERPROFILE%\DshVM\Desktop-<摘要>` 校验安装文件，首次通过 SSH 发送小包。只有运行器的 `node.exe` 匹配固定版本和架构的摘要时才会在 Windows 本机复制一份，约占 90 MiB。其他情况由安装器优先使用本机 Node.js，缺少时从 nodejs.org 下载并校验。重连时只核对已有文件，缺失时补齐，冲突时保留原文件。助手文件版本变更会使用新目录，旧目录保留。不会从 A 探测或改写 B 的实际安装。
+窗口测试使用 `vm_exec` 加 `interactive=true`。它需要已解锁的输入桌面，按区外操作处理。锁屏后，支持 `commandsWhenLocked` 的助手在账户和会话仍相同且连接有效时可运行普通命令。锁屏、会话断开和注销是不同状态。旧助手可能要求每次执行前解锁。已启动的进程可能继续运行。屏幕查看及直接键鼠操作仍需独立工具。
 
-助手准备失败时，SSH 命令仍可用。在「交互桌面」中查看原因并点击「重新准备助手」。确认两账户都受信，A 的用户目录位于本地 NTFS 磁盘。如果系统策略阻止 B 打开路径，请保留原权限，按 [Windows 手动说明](windows.md) 在 B 下使用同版本的 ZIP。已安装的助手仍可配对。关闭自动准备只影响后续连接，不会卸载助手或删除文件。
+### 两种模式共用的工具
 
-**桌面命令能操作当前用户界面，始终在写入沙箱外执行。** 配对、切回 SSH 和配对断开都会清除完整授权。`ask` 下每次桌面命令需批准。「工作区操作 + never」会拒绝桌面命令。确需无人逐次确认的专用测试环境，可以在「完全权限 + never」主对话里选择「跟随会话 → 授权本次连接」，确认显示的是 B。同区对话仍受各自权限约束。文件传输继续使用下面的本地和远端目录规则。
-
-助手在配对及每条命令启动前检查会话和 [Windows 输入桌面](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getuserobjectinformationw)。锁屏、安全提示、断开的会话、提权运行或检查失败会阻止新命令。`blocked` 和 `executed: false` 表示测试未启动，请先恢复环境。检查不会保证桌面在测试途中一直可用。断开不保证已启动的程序终止，结果未知时请先核对原账户下的任务记录。
+- `vm_exec` 执行 PowerShell。通过 `vm_process` 查看本次连接当前账户最近 50 个命令任务。用 `vm_process` 或 `vm_status` 加 `job` 查询远端记录。任务列表不会枚举系统进程。
+- `vm_read` 和 `vm_search` 支持单个 UTF-8 文件，最大 1 MiB。按返回的 `nextOffset` 继续读取或查找。搜索按字面匹配，一页最多 50 条。
+- `vm_write` 默认仅新建，覆盖时请把最近一次读取返回的 `sha256` 作为 `expectedSha256`。用 `vm_apply_patch` 替换唯一匹配的 `before` 片段，建议附带相同摘要。写前会复核原文，无法保证跨进程原子更新，请避免并发改写同一文件。
+- `vm_push` 和 `vm_pull` 负责单文件传输，最大 64 MiB。所有文件工具使用 Windows 工作区相对路径。
 
 ### 远程操作权限
 
@@ -192,11 +192,11 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 **推荐的测试方式**是先把当前 dsh 对话设为「工作区内修改」，在这里选「工作区操作」。上传、下载时用 `localBase: "workspace"`，本地路径相对于当前 dsh 项目，远端路径相对于面板中的 Windows 工作区。省略时仍使用预设的交换目录。如果该目录位于本地工作区或会话写入范围以外，传输需要批准。文件工具始终拒绝绝对路径和 `..`。
 
-在「SSH 命令」的工作区操作模式中，`vm_exec` 启动的 PowerShell 和子进程使用 dsh 的 Windows 写入沙箱，可写 Windows 工作区和私有临时目录。它不隔离文件读取和网络。确需在区外写入时，将这部分命令单独提交，设置 `sandbox_permissions: "require_escalated"` 并用 `justification` 说明目的和范围。批准允许整条命令使用 Windows 登录账户的完整权限。不会自动以更高权限重跑失败的脚本。此操作不会将普通用户提升为管理员。
+选择「工作区操作」且写入沙箱可用时，`vm_exec` 启动的 PowerShell 和子进程使用 dsh 的 Windows 写入沙箱，可写 Windows 工作区和私有临时目录。它不隔离文件读取和网络。确需在区外写入时，将这部分命令单独提交，设置 `sandbox_permissions: "require_escalated"` 并用 `justification` 说明目的和范围。批准允许整条命令使用 Windows 登录账户的完整权限。不会自动以更高权限重跑失败的脚本。此操作不会将普通用户提升为管理员。
 
-首次执行受限命令时，插件自动通过 SSH 部署并校验沙箱组件，无需安装 Windows Sandbox、dsh 或系统服务。Linux 主控端首次下载 Koffi 需要 `tar` 和访问 `registry.npmjs.org` 的能力，也可[提前准备缓存](../THIRD_PARTY.md)。已核验的旧版运行器会保留，必要时并排补充新版脚本。运行器目录应位于 Windows 工作区之外。组件不可用时停止，不会自动放宽权限。
+精简模式首次执行受限命令时，插件自动通过 SSH 部署并校验沙箱组件，无需安装 Windows Sandbox、dsh 或系统服务。Linux 主控端首次下载 Koffi 需要 `tar` 和访问 `registry.npmjs.org` 的能力，也可[提前准备缓存](../THIRD_PARTY.md)。已核验的旧版运行器会保留，必要时并排补充新版脚本。运行器目录应位于 Windows 工作区之外。完整模式要求 B 本地安装[写入沙箱组件](windows.md#完整模式下的工作区写入沙箱)。缺少组件时，文件工具仍可用，受限命令返回 `sandbox_unavailable`。
 
-**授权范围**包括同一 dsh 工作区的现有对话、新对话和支持工具调用的侧聊。无需在侧聊中再打开面板。完全权限对话可以执行任意 Windows PowerShell 命令、传输文件和查询任务。工作区写入受限的对话在 SSH 模式下继续使用沙箱，桌面命令和区外操作按调用者的审批策略处理。单次批准只用于发起申请的那次操作。只读对话保持只读。无法确认写入权限时不自动放行。
+**授权范围**包括同一 dsh 工作区的现有对话、新对话和支持工具调用的侧聊。无需在侧聊中再打开面板。完全权限对话可以执行任意 Windows PowerShell 命令、传输文件和查询任务。工作区写入受限的对话继续使用写入沙箱，交互测试和区外操作按调用者的审批策略处理。单次批准只用于发起申请的那次操作。只读对话保持只读。无法确认写入权限时不自动放行。
 
 **撤销授权**对整个工作区生效。从其他同区对话点击「撤销授权」、切换远程操作模式或断开连接都会清除旧授权。切换对话、关闭发起授权的对话或更改某个对话的 dsh 权限不会清除其他对话的授权。重连同一主机也需重新授权。已提交的远端进程仍可能继续运行。
 
