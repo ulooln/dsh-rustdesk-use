@@ -1,45 +1,17 @@
 # Only the ordinary account's authorization file is reviewed. The snapshot
 # stays in this PowerShell process. No path or SID comes back from the UI.
-function Get-KeySnapshot($stream) {
-  if ($null -eq ('DshKeyFileInfo' -as [type])) {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-[StructLayout(LayoutKind.Sequential)]
-public struct DshKeyFileInfo {
-  public uint Attributes;
-  public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
-  public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
-  [DllImport("kernel32.dll", SetLastError=true)]
-  public static extern bool GetFileInformationByHandle(SafeFileHandle file, out DshKeyFileInfo info);
-}
-'@
-  }
-  $info = [DshKeyFileInfo]::new()
-  if (![DshKeyFileInfo]::GetFileInformationByHandle($stream.SafeFileHandle, [ref]$info)) { throw 'DSH_KEY_ID' }
-  if ($info.Links -ne 1 -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'DSH_KEY_LINK' }
-  $hash = [Security.Cryptography.SHA256]::Create()
-  try {
-    $stream.Position = 0
-    $digest = [BitConverter]::ToString($hash.ComputeHash($stream))
-    return (@($info.Volume, $info.IndexHigh, $info.IndexLow, $digest) -join '/')
-  } finally { $hash.Dispose() }
-}
-function Get-KeyReview($stream, $identity) {
+function Get-KeyReview($opened, $identity) {
   $sid = $identity.User.Value
   $trusted = @($sid, 'S-1-5-18', 'S-1-5-32-544')
   $sidType = [Security.Principal.SecurityIdentifier]
-  $sections = [Security.AccessControl.AccessControlSections]'Owner,Access'
   LoginStep 'CHECK'
-  $acl = $stream.GetAccessControl()
-  $before = $acl.GetSecurityDescriptorSddlForm($sections)
+  $acl = $opened.Acl
   $rules = @($acl.GetAccessRules($true, $true, $sidType))
   $extra = @($rules | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted })
   if ($acl.GetOwner($sidType).Value -ne $sid) { throw 'DSH_ACL_OWNER' }
   if (!$acl.AreAccessRulesCanonical) { throw 'DSH_ACL_ORDER' }
   if (!$extra.Count) { return }
-  return @{ Path=$stream.Name; Before=$before; Snapshot=(Get-KeySnapshot $stream); Extra=$extra }
+  return @{ Path=$opened.Stream.Name; Before=$opened.Before; Extra=$extra }
 }
 function Confirm-KeyAccess($review) {
   $extra = $review.Extra
@@ -55,11 +27,13 @@ function Confirm-KeyAccess($review) {
   LoginStep 'WAIT'
   [Console]::WriteLine('DSH_KEY_ACCESS ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($report)))
   [Console]::Out.Flush()
-  if ([Console]::ReadLine() -cne 'CONFIRM_KEY_ACCESS') { throw 'DSH_ACL_CANCELLED' }
+  # A pipe that never closes must not keep this login alive indefinitely.
+  $decision = [DshLogin]::Decision()
+  if (!$decision.Wait(120000)) { throw 'DSH_ACL_TIMEOUT' }
+  if ($decision.Result -cne 'CONFIRM_KEY_ACCESS') { throw 'DSH_ACL_CANCELLED' }
 }
 function Repair-KeyAccess($stream, $identity, $review) {
-  LoginStep 'PLAN'
-  if ($stream.Name -cne $review.Path -or (Get-KeySnapshot $stream) -cne $review.Snapshot) { throw 'DSH_KEY_CHANGED' }
+  if ($stream.Name -cne $review.Path) { throw 'DSH_KEY_CHANGED' }
   $sections = [Security.AccessControl.AccessControlSections]'Owner,Access'
   $acl = $stream.GetAccessControl()
   $before = $review.Before

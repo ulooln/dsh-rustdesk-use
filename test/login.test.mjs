@@ -72,7 +72,12 @@ test('isolated user keys are stable, separate from manual paths and derived from
   const admin = installScript(a.key, target.name, { admin: true })
   assert.match(admin, /administrators_authorized_keys/)
   assert.match(admin, /icacls\.exe/)
-  assert.doesNotMatch(admin, /DSH_ADMIN_ACCOUNT/)
+  assert.doesNotMatch(admin, /DSH_ADMIN_ACCOUNT|Confirm-KeyAccess/)
+  for (const source of [script,admin]) {
+    assert.match(source,/Deadline\(180000\)/)
+    assert.ok(source.indexOf('::Deadline(')<source.indexOf("Open-KeyFile 'Inspect'"))
+    assert.doesNotMatch(source,/OpenOrCreate|Stop-Process/)
+  }
 })
 
 async function fixture(t, { trusted = true, fail = '', methods = loginMethods(denial) } = {}) {
@@ -383,7 +388,27 @@ test('Windows reviews explicit and inherited grants, protects other entries and 
     }
     const login=()=>exchangeLogin(start,script,'fixture',signal)
     const exclusive=()=>ps(setup+"$f=[IO.File]::Open($p,'Open','ReadWrite','None'); $f.Dispose(); 'released'")
-    const review=await brieflyBusy(login)
+    // An older PowerShell login can still have read/write access. Inspection
+    // must be possible while the writer remains open, not after a retry.
+    async function whileOldWriterIsOpen(action) {
+      // Reproduce the old plugin's exact FileShare.Read handle in a second
+      // process. A new writer would be denied even with FileShare.ReadWrite.
+      const ready=Promise.withResolvers()
+      const cmd=setup+"$h=[IO.File]::Open($p,'Open','ReadWrite','Read'); "+
+        "try { [Console]::WriteLine('held'); [void][Console]::ReadLine() } finally { $h.Dispose() }"
+      const holder=promisify(execFile)('powershell.exe',[...args,cmd],options)
+      holder.child.stdout.once('data',()=>ready.resolve())
+      try {
+        await Promise.race([ready.promise,holder.then(()=>assert.fail('lock exited early'))])
+        const value=await action()
+        assert.equal(holder.child.exitCode,null)
+        return value
+      } finally {
+        holder.child.stdin.end()
+        await holder
+      }
+    }
+    const review=await whileOldWriterIsOpen(login)
     t.after(()=>review.cancel())
     assert.equal(review.review.file,file)
     assert.deepEqual(review.review.users,[fake])
@@ -398,10 +423,63 @@ test('Windows reviews explicit and inherited grants, protects other entries and 
     assert.match(after,/;;;SY\)/)
     assert.match(after,/;;;BA\)/)
     assert.equal(await ps(setup+'(Get-Acl -LiteralPath $dir).Sddl'),parent)
-    assert.equal(await login(),'fixture')
+    await t.test('read-only inspection reuses the installed key while an old writer is still open',async()=>{
+      const modified=(await stat(file)).mtimeMs
+      assert.equal(await whileOldWriterIsOpen(login),'fixture')
+      assert.equal((await stat(file)).mtimeMs,modified)
+      assert.equal(await readFile(file,'utf8'),original)
+    })
+    await t.test('missing key requires append without an ACL change, then becomes read-only',async()=>{
+      await writeFile(file,'# existing')
+      assert.equal(await brieflyBusy(login),'fixture')
+      assert.equal(await readFile(file,'utf8'),'# existing\n'+key+' dsh-rustdesk-fixture\n')
+      assert.equal(await ps(setup+'(Get-Acl -LiteralPath $p).Sddl'),after)
+      assert.equal(await whileOldWriterIsOpen(login),'fixture')
+      await writeFile(file,original)
+    })
     const grant="$a=Get-Acl -LiteralPath $p; $a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($other,'Read','Allow')); [IO.File]::SetAccessControl($p,$a)"
     await ps(setup+grant)
     const originalAcl=await ps(setup+'(Get-Acl -LiteralPath $p).Sddl')
+    for(const [kind,src,expected] of [
+      ['open pipe',script.replace('$decision.Wait(120000)','$decision.Wait(450)'),/DSH_ACL_TIMEOUT/],
+      ['disconnected pipe',script,/DSH_ACL_CANCELLED/],
+      ['invalid confirmation',script,/DSH_ACL_CANCELLED/]
+    ]) await t.test('Windows releases the pending login with '+kind,async()=>{
+      const finished=Promise.withResolvers()
+      let child
+      const pending=await exchangeLogin(callback=>{
+        child=start((err,...rest)=>{ callback(err,...rest); finished.resolve(err) })
+        return child
+      },src,'fixture',signal)
+      try {
+        // Do not signal cancellation or close stdin in the open-pipe case.
+        if(kind==='disconnected pipe') child.stdin.end()
+        if(kind==='invalid confirmation') child.stdin.end('CANCEL\r\n')
+        const err=await finished.promise
+        assert.equal(err?.code,1)
+        assert.ok(!err.killed)
+        await assert.rejects(pending.confirm(signal),e=>expected.test(e.diagnostic))
+      } finally { pending.cancel() }
+      assert.equal(await exclusive(),'released')
+      assert.equal(await readFile(file,'utf8'),original)
+      assert.equal(await ps(setup+'(Get-Acl -LiteralPath $p).Sddl'),originalAcl)
+    })
+    await t.test('Windows watchdog ends only the stalled login and frees its open handle',async()=>{
+      // Inject a stall inside the read-only section. Do not rely on the
+      // parent closing the input pipe or the execFile timeout.
+      const stalled=script.replace('::Deadline(180000)','::Deadline(2000)')
+        .replace('  $before = $opened.Before','  LoginStep \'STALLED\'\r\n  Start-Sleep -Seconds 30\r\n  $before = $opened.Before')
+      let log=''
+      await assert.rejects(exchangeLogin(cb=>{
+        const child=start(cb)
+        child.stderr.on('data',chunk=>{log+=chunk.toString()})
+        return child
+      },stalled,'fixture',signal),e=>/运行时限/.test(e.message) && /exit code=124/.test(e.diagnostic))
+      assert.match(log,/DSH_LOGIN_STEP STALLED/)
+      assert.equal(await exclusive(),'released')
+      assert.equal(await readFile(file,'utf8'),original)
+      assert.equal(await ps(setup+'(Get-Acl -LiteralPath $p).Sddl'),originalAcl)
+    })
     await t.test('waiting never holds the key file and replacement content invalidates approval',async()=>{
       const edited=await login()
       t.after(()=>edited.cancel())
@@ -467,6 +545,17 @@ test('Windows reviews explicit and inherited grants, protects other entries and 
     assert.equal(await direct.confirm(signal),'fixture')
     assert.equal(await ps(setup+'(Get-Acl -LiteralPath $p).Sddl'),after)
     assert.equal(await readFile(file,'utf8'),original)
+    await t.test('missing file uses create-new, then reviews inherited grants before writing',async()=>{
+      await rename(file,join(folder,'previous'))
+      const created=await login()
+      t.after(()=>created.cancel())
+      assert.equal(created.review.inherited,true)
+      assert.equal(await readFile(file,'utf8'),'')
+      assert.equal(await exclusive(),'released')
+      assert.equal(await created.confirm(signal),'fixture')
+      assert.equal(await readFile(file,'utf8'),key+' dsh-rustdesk-fixture\n')
+      assert.equal(await whileOldWriterIsOpen(login),'fixture')
+    })
   })
 
 test('failed key verification after ACL repair never repeats password login or binds the workspace',async t=>{

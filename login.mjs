@@ -56,47 +56,8 @@ export async function loginKey(home, target, signal) {
   return { identityFile, key }
 }
 
-// Retry only before we change permissions or append a key. Never create a
-// replacement file in response to a confirmation for a previous one.
-function openKeyScript(admin) {
-  const paths = admin ? '@($dir, $file)' : '@($env:USERPROFILE, $dir, $file)'
-  const open = admin
-    ? '[IO.File]::Open($file, $mode, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)'
-    : "[IO.FileStream]::new($file, $mode, [Security.AccessControl.FileSystemRights]'Read,Write,ChangePermissions', [IO.FileShare]::Read, 4096, [IO.FileOptions]::None)"
-  return `function Check-KeyPath {
-  foreach ($path in ${paths}) {
-    if (Test-Path -LiteralPath $path) {
-      $item = Get-Item -LiteralPath $path -Force
-      if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType -eq 'HardLink') { throw 'DSH_KEY_LINK' }
-    }
-  }
-}
-function Open-KeyFile([bool]$reopen) {
-  $mode = if ($reopen) { [IO.FileMode]::Open } else { [IO.FileMode]::OpenOrCreate }
-  $delays = @(200, 400, 800, 1200, 1600)
-  for ($i = 0; ; $i++) {
-    $stream = $null
-    try {
-      Check-KeyPath
-      $stream = ${open}
-      Check-KeyPath
-      if ($stream.Length -gt 4MB) { throw 'DSH_KEY_SIZE' }
-      $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true, 1024, $true)
-      try {
-        $text = $reader.ReadToEnd()
-        if ($reader.CurrentEncoding.CodePage -ne 65001 -or $text.Contains([char]0)) { throw 'DSH_KEY_ENCODING' }
-      } finally { $reader.Dispose() }
-      return @{ Stream=$stream; Text=$text }
-    } catch {
-      if ($null -ne $stream) { $stream.Dispose() }
-      $hr = $_.Exception.GetBaseException().HResult.ToString('X8')
-      if ($reopen -and $hr -in @('80070002','80070003')) { throw 'DSH_KEY_CHANGED' }
-      if ($hr -notin @('80070020','80070021') -or $i -ge $delays.Count) { throw }
-      [Console]::Error.WriteLine(('DSH_KEY_RETRY {0} {1}' -f ($i+1), $delays[$i]))
-      Start-Sleep -Milliseconds $delays[$i]
-    }
-  }
-}`.replaceAll('\n','\r\n')
+function loginSource(file) {
+  return readFileSync(new URL(file, import.meta.url),'utf8').trim().replace(/\r?\n/g,'\r\n')
 }
 
 // Only the validated public key and a restricted label enter this fixed script.
@@ -113,44 +74,69 @@ export function installScript(key, name, { admin = false } = {}) {
     '  exit 1',
     '}',
     "function LoginStep($step) { [Console]::Error.WriteLine('DSH_LOGIN_STEP ' + $step) }",
-    "LoginStep 'OPEN'",
+    "LoginStep 'INIT'",
+    loginSource('./login-file.ps1'),
+    '$deadline = [DshLogin]::Deadline(180000)',
+    '$identity = $null',
+    'try {',
     "$identity = [Security.Principal.WindowsIdentity]::GetCurrent()",
     admin ? "$dir = Join-Path $env:ProgramData 'ssh'" : "$dir = Join-Path $env:USERPROFILE '.ssh'",
     admin ? "$file = Join-Path $dir 'administrators_authorized_keys'" : "$file = Join-Path $dir 'authorized_keys'",
+    admin ? '$keyPaths = @($dir, $file)' : '$keyPaths = @($env:USERPROFILE, $dir, $file)',
     admin ? '' : "if ($identity.Groups.Value -contains 'S-1-5-32-544') { Write-Output 'DSH_ADMIN_ACCOUNT'; exit 3 }",
-    admin ? '' : readFileSync(new URL('./login-acl.ps1', import.meta.url),'utf8').trim().replace(/\r?\n/g,'\r\n'),
-    openKeyScript(admin),
-    '[void][IO.Directory]::CreateDirectory($dir)',
+    admin ? '' : loginSource('./login-acl.ps1'),
     "$key = '" + key + "'",
     "$line = $key + ' dsh-rustdesk-" + identifier(name) + "'",
-    '$opened = Open-KeyFile $false',
-    'try {',
-    ...(admin ? [] : [
-      '  $review = Get-KeyReview $opened.Stream $identity',
-      '  if ($review) {',
-      '    $opened.Stream.Dispose()',
-      '    $opened = $null',
-      '    Confirm-KeyAccess $review',
-      "    LoginStep 'REOPEN'",
-      '    $opened = Open-KeyFile $true',
-      '    Repair-KeyAccess $opened.Stream $identity $review',
-      '  }'
-    ]),
-    '  $stream = $opened.Stream',
-    '  $text = $opened.Text',
-    "  LoginStep 'KEY'",
-    "  if (-not ($text -split '\\s+' -ccontains $key.Split(' ')[1])) {",
-    '    $lf = [char]10',
-    '    if ($text.Length -and $text[-1] -ne $lf) { $line = [string]$lf + $line }',
-    '    $bytes = [Text.Encoding]::ASCII.GetBytes($line + $lf)',
-    '    $stream.Position = $stream.Length',
-    '    $stream.Write($bytes, 0, $bytes.Length)',
-    '  }',
-    '} finally { if ($null -ne $opened) { $opened.Stream.Dispose() } }',
+    "LoginStep 'OPEN'",
+    `# The only writable open before review is creation of a missing file.
+# CreateNew cannot overwrite a file another process just created.
+$opened = Open-KeyFile 'Inspect'
+if ($null -eq $opened) {
+  LoginStep 'CREATE'
+  Check-KeyPath
+  [void][IO.Directory]::CreateDirectory($dir)
+  $opened = Open-KeyFile 'Create'
+}
+try {
+  $before = $opened.Before
+  $snapshot = $opened.Snapshot
+  $append = -not ($opened.Text -split '\\s+' -ccontains $key.Split(' ')[1])
+  $review = ${admin ? '$null' : 'Get-KeyReview $opened $identity'}
+} finally {
+  $opened.Stream.Dispose()
+  $opened = $null
+}
+${admin ? '' : 'if ($review) { Confirm-KeyAccess $review }'}
+if ($append -or $review) {
+  $purpose = if (!$review) { 'Append' } elseif ($append) { 'Both' } else { 'Repair' }
+  if ($review) { LoginStep 'REOPEN' } else { LoginStep 'APPEND' }
+  $opened = Open-KeyFile $purpose
+  try {
+    LoginStep 'PLAN'
+    if ($opened.Snapshot -cne $snapshot) { throw 'DSH_KEY_CHANGED' }
+    if ($opened.Before -cne $before) { throw 'DSH_ACL_CHANGED' }
+    $stream = $opened.Stream
+    ${admin ? '' : 'if ($review) { Repair-KeyAccess $stream $identity $review }'}
+    if ($append) {
+      LoginStep 'KEY'
+      $lf = [char]10
+      if ($opened.Text.Length -and $opened.Text[-1] -ne $lf) { $line = [string]$lf + $line }
+      $bytes = [Text.Encoding]::ASCII.GetBytes($line + $lf)
+      $stream.Position = $stream.Length
+      $stream.Write($bytes, 0, $bytes.Length)
+    }
+  } finally {
+    $opened.Stream.Dispose()
+  }
+}`.replaceAll('\n','\r\n'),
     admin ? "  & icacls.exe $file /inheritance:r /grant:r 'Administrators:F' /grant:r 'SYSTEM:F' | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'DSH_ADMIN_PROTECT' }" : '',
     "LoginStep 'READY'",
     "[Console]::WriteLine('DSH_KEY_READY')",
     '[Console]::Out.Flush()',
+    '} finally {',
+    '  if ($null -ne $identity) { $identity.Dispose() }',
+    '  $deadline.Dispose()',
+    '}',
     'exit 0',
     '}', '', ''
   ].join('\r\n')
@@ -225,12 +211,13 @@ function replyLines(output) {
 }
 
 const loginSteps = {
-  OPEN:'打开公钥文件', REOPEN:'确认后重新打开公钥文件', CHECK:'检查文件权限', WAIT:'等待用户确认',
+  INIT:'初始化 Windows 登录脚本', OPEN:'只读检查公钥文件', CREATE:'创建缺失的公钥文件',
+  APPEND:'重新打开文件以追加公钥', REOPEN:'确认后重新打开公钥文件', CHECK:'检查文件权限', WAIT:'等待用户确认',
   PLAN:'复核原权限并准备修复', APPLY:'写入权限', VERIFY:'回读并核对权限',
   VERIFIED:'权限已核对', KEY:'检查或追加登录公钥', READY:'发送完成回执'
 }
 const windowsFailures = {
-  DSH_KEY_CHANGED:'确认期间 authorized_keys 文件已更换、删除或内容已变化，请重新连接并核对。',
+  DSH_KEY_CHANGED:'检查后 authorized_keys 文件已更换、删除或内容已变化，请重新连接并核对。',
   DSH_KEY_ID:'无法核对公钥文件的标识，已停止修复。',
   DSH_KEY_LINK:'公钥文件或所在目录是链接，已停止操作。',
   DSH_KEY_SIZE:'公钥文件超过 4 MiB，已停止操作。',
@@ -240,7 +227,8 @@ const windowsFailures = {
   DSH_ACL_ORDER:'访问规则顺序异常，无法安全修复。',
   DSH_ACL_LIMIT:'冲突账户或组超过 32 个，请在 Windows 核对。',
   DSH_ACL_COMPLEX:'无法在保留其他规则的情况下安全移除全部冲突授权。',
-  DSH_ACL_CHANGED:'确认期间 authorized_keys 权限已变化，已停止修复，请重新连接并核对。',
+  DSH_ACL_CHANGED:'检查后 authorized_keys 权限已变化，已停止修复，请重新连接并核对。',
+  DSH_ACL_TIMEOUT:'Windows 等待权限确认超时，未写入权限，请重新连接。',
   DSH_ACL_CANCELLED:'Windows 未收到有效的修复确认，未写入权限。',
   DSH_ACL_VERIFY:'已尝试写入，但回读的权限与确认方案不一致，请在 Windows 核对。',
   '0x80070005':'当前 SSH 账户没有执行此操作所需的权限。',
@@ -264,9 +252,11 @@ function loginFailure({err, stderr, stdout, elapsed, confirmed, waiting, timedOu
   let reason
   if (fault) {
     reason = windowsFailures[fault[1]] ?? windowsFailures[fault[3]] ?? 'Windows 在「'+stage+'」阶段报告异常。'
-    if (['DSH_ACL_CHANGED','DSH_KEY_CHANGED'].includes(fault[1])) message = reason
-    if (['OPEN','REOPEN'].includes(steps.at(-1)) && retries.length && ['0x80070020','0x80070021'].includes(fault[3]))
+    if (['DSH_ACL_CHANGED','DSH_KEY_CHANGED','DSH_ACL_TIMEOUT'].includes(fault[1])) message = reason
+    if (['OPEN','REOPEN','APPEND'].includes(steps.at(-1)) && retries.length && ['0x80070020','0x80070021'].includes(fault[3]))
       message = '公钥文件仍被占用，自动重试已结束。请关闭占用文件的程序后重新连接。'
+  } else if (code === 124 && steps.length) {
+    reason = message = 'Windows 登录脚本已达到运行时限，已退出。请核对公钥文件后重新连接。'
   } else if (/Host key verification failed|IDENTIFICATION HAS CHANGED|REVOKED/i.test(stderr)) {
     reason = message = 'SSH 主机指纹校验失败，已停止登录。请先核对目标主机。'
   } else if (!repair && /Permission denied/i.test(stderr)) {
