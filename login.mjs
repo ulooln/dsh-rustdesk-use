@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -7,7 +8,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { loginUser, sshBaseArgs } from './transport.mjs'
 import { identifier, sha256 } from './wire.mjs'
-import { decodeStderr, errorWithDiagnostic } from './diagnostic.mjs'
+import { decodeStderr, errorWithDiagnostic, redactDiagnostic } from './diagnostic.mjs'
 
 const run = promisify(execFile)
 const publicKey = /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$/
@@ -56,29 +57,34 @@ export async function loginKey(home, target, signal) {
 }
 
 // Only the validated public key and a restricted label enter this fixed script.
-// Do not grant access through the shared Windows administrators_authorized_keys.
+// Only the ordinary user path can request an ACL review.
 export function installScript(key, name, { admin = false } = {}) {
   if (!publicKey.test(key)) throw new Error('SSH 公钥无效。')
   return [
     '& {',
     "$ErrorActionPreference = 'Stop'",
+    'trap { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }',
     "$identity = [Security.Principal.WindowsIdentity]::GetCurrent()",
     admin ? "$dir = Join-Path $env:ProgramData 'ssh'" : "$dir = Join-Path $env:USERPROFILE '.ssh'",
     admin ? "$file = Join-Path $dir 'administrators_authorized_keys'" : "$file = Join-Path $dir 'authorized_keys'",
     admin ? '' : "if ($identity.Groups.Value -contains 'S-1-5-32-544') { Write-Output 'DSH_ADMIN_ACCOUNT'; exit 3 }",
+    admin ? '' : readFileSync(new URL('./login-acl.ps1', import.meta.url),'utf8').trim().replace(/\r?\n/g,'\r\n'),
     '[void][IO.Directory]::CreateDirectory($dir)',
-    'foreach ($path in @($dir, $file)) {',
+    admin ? 'foreach ($path in @($dir, $file)) {' : 'foreach ($path in @($env:USERPROFILE, $dir, $file)) {',
     "  if ((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected link' }",
     '}',
     "$key = '" + key + "'",
     "$line = $key + ' dsh-rustdesk-" + identifier(name) + "'",
-    '$stream = [IO.File]::Open($file, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)',
+    admin ? '$stream = [IO.File]::Open($file, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)'
+      : "$stream = [IO.FileStream]::new($file, [IO.FileMode]::OpenOrCreate, [Security.AccessControl.FileSystemRights]'Read,Write,ChangePermissions', [IO.FileShare]::Read, 4096, [IO.FileOptions]::None)",
     'try {',
+    admin ? '' : "  if ((Get-Item -LiteralPath $file -Force).LinkType -eq 'HardLink') { throw 'Unexpected link' }",
     "  if ($stream.Length -gt 4MB) { throw 'Unexpected file size' }",
     '  $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true, 1024, $true)',
     '  $text = $reader.ReadToEnd()',
     "  if ($reader.CurrentEncoding.CodePage -ne 65001 -or $text.Contains([char]0)) { throw 'Unsupported encoding' }",
     '  $reader.Dispose()',
+    admin ? '' : '  Confirm-KeyAccess $stream $identity',
     "  if (-not ($text -split '\\s+' -ccontains $key.Split(' ')[1])) {",
     '    $lf = [char]10',
     '    if ($text.Length -and $text[-1] -ne $lf) { $line = [string]$lf + $line }',
@@ -89,6 +95,7 @@ export function installScript(key, name, { admin = false } = {}) {
     '} finally { $stream.Dispose() }',
     admin ? "  & icacls.exe $file /inheritance:r /grant:r 'Administrators:F' /grant:r 'SYSTEM:F' | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'Unable to protect administrators_authorized_keys' }" : '',
     "Write-Output 'DSH_KEY_READY'",
+    'exit 0',
     '}', '', ''
   ].join('\r\n')
 }
@@ -142,30 +149,102 @@ export function passwordArgs(target) {
     '127.0.0.1', 'powershell.exe -NoLogo -NoProfile -NonInteractive -Command -']
 }
 
+function accessReport(line) {
+  const match = /^DSH_KEY_ACCESS ([A-Za-z0-9+/]{1,32768}={0,2})$/.exec(line)
+  if (!match) return
+  let value
+  try { value = JSON.parse(Buffer.from(match[1],'base64').toString('utf8')) } catch { return }
+  const valid = s => typeof s === 'string' && s.length > 0 && s.length <= 512 &&
+    !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(s)
+  if (!valid(value?.file) || !/^[a-z]:\\.+\\\.ssh\\authorized_keys$/i.test(value.file) ||
+      !Array.isArray(value.users) || !value.users.length || value.users.length > 32 ||
+      !value.users.every(valid) || typeof value.inherited !== 'boolean') return
+  return { file:value.file, users:value.users, inherited:value.inherited }
+}
+
+// The first reply is either a final result or an ACL review. Only this
+// authenticated process receives the decision, never a new password login.
+export function exchangeLogin(start, script, identityFile, signal, admin = false) {
+  signal.throwIfAborted()
+  const prompt = Promise.withResolvers()
+  const done = Promise.withResolvers()
+  let waiting = false, confirmed = false, closed = false, prefix = ''
+  let activeSignal = signal
+  const cancel = () => {
+    if (closed) return
+    waiting = false
+    child.stdin.end()
+    child.kill()
+  }
+  const child = start((err, stdout, bytes) => {
+    closed = true
+    clearTimeout(firstReply)
+    activeSignal.removeEventListener('abort', cancel)
+    if (activeSignal.aborted) return done.reject(activeSignal.reason)
+    const marker = stdout.toString('utf8').trim()
+    if (!err && (confirmed ? marker === prefix + 'DSH_KEY_READY' : marker === 'DSH_KEY_READY'))
+      return done.resolve(identityFile)
+    if (marker === 'DSH_ADMIN_ACCOUNT' && !admin)
+      return done.reject(Object.assign(new Error('该账户属于管理员组。请确认后使用管理员共享授权。'),{adminAccount:true}))
+    const stderr = decodeStderr(bytes)
+    let message = '未能确认 Windows 公钥写入结果，请检查普通账户的 .ssh 目录权限和 PowerShell。'
+    if (/Host key verification failed|IDENTIFICATION HAS CHANGED|REVOKED/i.test(stderr))
+      message = 'SSH 主机指纹校验失败，已停止登录。请先核对目标主机。'
+    else if (/DSH_ACL_CHANGED/.test(stderr))
+      message = '确认期间 authorized_keys 权限已变化，已停止修复，请重新连接并核对。'
+    else if (/DSH_ACL_OWNER|DSH_ACL_COMPLEX|Unexpected link/.test(stderr))
+      message = 'authorized_keys 的所有者、权限或链接状态异常，无法安全修复。请在 Windows 核对。'
+    else if (waiting || confirmed)
+      message = '未能确认 authorized_keys 权限修复结果，请在 Windows 核对后重新连接。'
+    else if (/Permission denied/i.test(stderr))
+      message = 'Windows 登录失败。请核对本地用户名和账户密码（非 PIN），并确认 SSH 服务允许密码登录。'
+    done.reject(errorWithDiagnostic(message, stderr))
+  })
+  const firstReply = setTimeout(cancel,60000)
+  firstReply.unref()
+  child.stdin.on('error', () => {})
+  activeSignal.addEventListener('abort', cancel, {once:true})
+  if (admin) child.stdin.end(script)
+  else {
+    child.stdout.on('data', chunk => {
+      if (waiting || confirmed || closed) return
+      prefix += chunk.toString('latin1')
+      if (prefix.length > 33000) return cancel()
+      if (!prefix.endsWith('\n')) return
+      const review = accessReport(prefix.trimEnd())
+      if (!review) return child.stdin.end()
+      clearTimeout(firstReply)
+      waiting = true
+      // The HTTP request may end now. The connection owns cancellation
+      // until the original sidebar submits its one-time decision.
+      activeSignal.removeEventListener('abort', cancel)
+      prompt.resolve({review, cancel, confirm(nextSignal) {
+        if (!waiting || closed || child.stdin.destroyed) throw new Error('权限确认已失效，请重新连接。')
+        nextSignal.throwIfAborted()
+        waiting = false
+        confirmed = true
+        activeSignal = nextSignal
+        nextSignal.addEventListener('abort', cancel, {once:true})
+        child.stdin.end('CONFIRM_KEY_ACCESS\r\n')
+        return done.promise
+      }})
+    })
+    child.stdin.write(script)
+  }
+  return Promise.race([done.promise,prompt.promise])
+}
+
 export async function setupLogin(home, target, password, signal, { allowAdmin = false } = {}) {
   if (process.platform !== 'linux') throw new Error('自动配置登录密钥需要 Linux 端的 dsh Host。')
   const { identityFile, key } = await loginKey(home, target, signal)
   const script = installScript(key, target.name, { admin: allowAdmin })
-  return withAskpass(home, password, signal, env => new Promise((resolve, reject) => {
-    const child = execFile('ssh', passwordArgs(target), {
-      env: { ...process.env, ...env }, signal, timeout: 60000, maxBuffer: 65536, windowsHide: true, encoding: 'buffer'
-    }, (err, stdout, bytes) => {
-      const marker = stdout.toString('utf8').trim()
-      if (!err && marker === 'DSH_KEY_READY') return resolve(identityFile)
-      if (marker === 'DSH_ADMIN_ACCOUNT') {
-        const error = new Error('该账户属于管理员组。请确认后使用管理员共享授权。')
-        error.adminAccount = true
-        return reject(error)
-      }
-      const stderr = decodeStderr(bytes)
-      if (/Host key verification failed|IDENTIFICATION HAS CHANGED|REVOKED/i.test(stderr))
-        return reject(errorWithDiagnostic('SSH 主机指纹校验失败，已停止登录。请先核对目标主机。', stderr, [password]))
-      if (/Permission denied/i.test(stderr))
-        return reject(errorWithDiagnostic('Windows 登录失败。请核对本地用户名和账户密码（非 PIN），并确认 SSH 服务允许密码登录。', stderr, [password]))
-      reject(errorWithDiagnostic('未能确认 Windows 公钥写入结果，请检查普通账户的 .ssh 目录权限和 PowerShell。', stderr, [password]))
-    })
-    child.stdin.on('error', () => {})
-    child.stdin.end(script)
-  }))
-  .finally(() => { password = undefined })
+  try {
+    return await withAskpass(home, password, signal, env => exchangeLogin(
+      finish => execFile('ssh', passwordArgs(target), {
+        env: { ...process.env, ...env }, timeout: 185000, maxBuffer: 65536, windowsHide: true, encoding: 'buffer'
+      }, finish), script, identityFile, signal, allowAdmin))
+  } catch (err) {
+    if (err.diagnostic) err.diagnostic = redactDiagnostic(err.diagnostic, [password])
+    throw err
+  } finally { password = undefined }
 }

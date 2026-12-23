@@ -1,0 +1,58 @@
+# Runs inside the ordinary account's password-authenticated login, before
+# writing any key. Keep the same non-share-delete file handle until commit.
+function Confirm-KeyAccess($stream, $identity) {
+  $sid = $identity.User.Value
+  $trusted = @($sid, 'S-1-5-18', 'S-1-5-32-544')
+  $sidType = [Security.Principal.SecurityIdentifier]
+  $sections = [Security.AccessControl.AccessControlSections]'Owner,Access'
+  $acl = $stream.GetAccessControl()
+  $before = $acl.GetSecurityDescriptorSddlForm($sections)
+  $rules = @($acl.GetAccessRules($true, $true, $sidType))
+  $extra = @($rules | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted })
+  if ($acl.GetOwner($sidType).Value -ne $sid -or !$acl.AreAccessRulesCanonical) {
+    throw 'DSH_ACL_OWNER'
+  }
+  if (!$extra.Count) { return }
+  $users = @()
+  foreach ($rule in $extra) {
+    try { $name = $rule.IdentityReference.Translate([Security.Principal.NTAccount]).Value }
+    catch { $name = $rule.IdentityReference.Value }
+    if ($users -notcontains $name) { $users += $name }
+  }
+  if ($users.Count -gt 32) { throw 'DSH_ACL_COMPLEX' }
+  $inherited = $extra.IsInherited -contains $true
+  $report = @{ file=$stream.Name; users=$users; inherited=$inherited } | ConvertTo-Json -Compress
+  [Console]::WriteLine('DSH_KEY_ACCESS ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($report)))
+  [Console]::Out.Flush()
+  if ([Console]::ReadLine() -cne 'CONFIRM_KEY_ACCESS') { throw 'DSH_ACL_CANCELLED' }
+  # A changed descriptor requires a new review. Preserve every deny rule and
+  # all grants to the account, SYSTEM and the local Administrators group.
+  # Converting inherited entries must preserve their exact masks, including
+  # deny entries. Do not recreate grants by name or reset the parent ACL.
+  $raw = [Security.AccessControl.RawSecurityDescriptor]::new($before)
+  $dacl = $raw.DiscretionaryAcl
+  if (!$dacl -or $dacl.Count -ne $rules.Count) { throw 'DSH_ACL_COMPLEX' }
+  for ($i = $dacl.Count - 1; $i -ge 0; $i--) {
+    $ace = $dacl[$i]
+    if ($ace.AceType -notin @('AccessAllowed','AccessDenied')) { throw 'DSH_ACL_COMPLEX' }
+    if ($ace.AceType -eq 'AccessAllowed' -and $ace.SecurityIdentifier.Value -notin $trusted) {
+      $dacl.RemoveAce($i)
+    } elseif ($inherited) {
+      $ace.AceFlags = [Security.AccessControl.AceFlags]([int]$ace.AceFlags -band (-bnot [int][Security.AccessControl.AceFlags]::Inherited))
+    }
+  }
+  if ($inherited) { $raw.SetFlags($raw.ControlFlags -bor [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) }
+  $acl.SetSecurityDescriptorSddlForm($raw.GetSddlForm($sections), [Security.AccessControl.AccessControlSections]::Access)
+  if (!$acl.AreAccessRulesCanonical) { throw 'DSH_ACL_COMPLEX' }
+  $remaining = @($acl.GetAccessRules($true, $true, $sidType))
+  if (!$remaining.Count -or $remaining.Count -ne ($rules.Count - $extra.Count)) { throw 'DSH_ACL_COMPLEX' }
+  if (@($remaining | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted }).Count) {
+    throw 'DSH_ACL_COMPLEX'
+  }
+  if ($stream.GetAccessControl().GetSecurityDescriptorSddlForm($sections) -cne $before) { throw 'DSH_ACL_CHANGED' }
+  $stream.SetAccessControl($acl)
+  $actual = $stream.GetAccessControl()
+  if ($actual.GetSecurityDescriptorSddlForm($sections) -cne $acl.GetSecurityDescriptorSddlForm($sections)) {
+    throw 'DSH_ACL_VERIFY'
+  }
+}

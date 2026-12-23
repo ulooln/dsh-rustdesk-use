@@ -79,11 +79,22 @@ mkdir -p "$HOME/vm-exchange"
 已确认过主机指纹的用户可以直接重新连接。只要现有密钥能登录，就不会弹出密码框。
 
 1. 若密钥登录被拒绝且 SSH 同时提供密码和公钥认证，插件会弹出「配置 Windows 登录密钥」。核对主机别名和 RustDesk ID，填入普通本地账户名和 Windows 账户密码。请勿使用 Windows Hello PIN 或 RustDesk 设备密码。
-2. 点击 **配置密钥并连接**。Linux 主控端会为该主机和账户创建或复用一对专用 Ed25519 密钥。通过当前隧道进行一次密码登录，仅在该用户的 `%USERPROFILE%\.ssh\authorized_keys` 中追加公钥。已有条目会保留。
+2. 点击 **配置密钥并连接**。Linux 主控端会为该主机和账户创建或复用一对专用 Ed25519 密钥。通过当前隧道进行一次密码登录。插件检查该用户 `%USERPROFILE%\.ssh\authorized_keys` 的访问权限，保留原有条目并按需追加公钥。遇到额外授权会先等待确认。
 3. 插件改用密钥验证登录并打开 Windows 工作区。验证通过后保存用户名和专用私钥路径。再次连接仍需建立 RustDesk 隧道，无需重复填写 Windows 密码。
 4. 如果公钥已写入而后续验证失败，远端授权可能已生效。检查 Windows 运行器、OpenSSH 日志和该账户的文件权限。取消或超时后需重新发起连接。
 
 ![首次配置普通测试账户的登录密钥](images/login.png)
+
+### 修复公钥文件权限
+
+连接时如果普通账户的公钥登录被拒绝，按上面的步骤用 Windows 账户密码登录一次。若已连接后在查询任务时才收到 SSH 认证失败提示，先断开再连接。插件不会重放原来的测试命令。
+
+![SSH 公钥文件权限冲突确认框，示例主机及账户](images/repair-keys.png)
+
+- 核对主机、SSH 账户、公钥文件和将移除的账户或组。仅当这些账户确实不应访问该文件时，点击 **修复权限并重新连接**。如果需要保留其中的授权，请取消并联系管理员。
+- 修复仅影响当前普通账户的 `authorized_keys`。保留当前用户、SYSTEM 和本机管理员组的授权以及所有拒绝规则。如果冲突权限来自父目录，只对这个文件停止继承，保留其余规则。父目录、运行器和桌面账户的其他文件不变。
+- 原始密码不会保存或再次提交。只有发起连接的对话可以确认，取消或两分钟未确认会关闭本次连接。确认期间权限发生变化、文件是链接、所有者异常或无权修改时，请在 Windows 核对后再连接。
+- 确认后重新检查权限并使用公钥重新登录。登录验证失败时不会绑定工作区。已完成的权限修改和公钥写入会保留。SSH 服务器禁用密码认证时，需由管理员在目标机上核对权限。
 
 ### 管理员账户确认
 
@@ -128,7 +139,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.1-beta.3.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.1-beta.4.tgz"
 ```
 
 ### 检查侧栏入口
@@ -138,7 +149,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.1-beta.3`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.1-beta.4`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 

@@ -100,6 +100,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   }
 
   function discard(id, link) {
+    link.waiting?.candidate?.exchange?.cancel()
     stopWaiting(link)
     if (pending.get(id) === link) pending.delete(id)
     link.abort.abort()
@@ -191,6 +192,10 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     link.managed?.signal.addEventListener('abort', cancel, { once: true })
     const common = { token, name: target.name, rustdeskId: target.rustdeskId, expiresIn: trustTimeout }
     if (type === 'login') return { login: { ...common, user: shown.user } }
+    if (type === 'repairKeys') {
+      const {file, users, inherited} = candidate.exchange.review
+      return { repairKeys: { ...common, user:shown.user, file, users, inherited } }
+    }
     if (type === 'admin') return { admin: { ...common, user: shown.user } }
     return { trust: { ...common, alias: candidate.alias, kind: candidate.kind, fingerprint: candidate.fingerprint } }
   }
@@ -325,13 +330,22 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (!waiting || link.initiator !== body.sessionId || waiting.token !== body.token ||
         (body.action !== 'cancelTrust' && body.action !== expectedAction))
       throw new Error('本次确认已失效，请重新连接。')
-    stopWaiting(link) // Consume before awaiting anything, including another confirmation.
     if (body.action === 'cancelTrust') return discard(id, link)
+    stopWaiting(link) // Consume before awaiting anything, including another confirmation.
     link.report(waiting.type === 'trust' ? 'trust' : 'login')
     try {
       if (Date.now() >= waiting.deadline) throw new Error('本次确认已超时，请重新连接。')
       const combined = AbortSignal.any([signal, shutdown.signal, link.abort.signal,
         link.managed?.signal ?? signal, AbortSignal.timeout(600000)])
+      if (waiting.type === 'repairKeys') {
+        const {target,exchange} = waiting.candidate
+        await checkTarget(link.target)
+        combined.throwIfAborted()
+        link.report('repairKeys')
+        const identityFile = await exchange.confirm(combined)
+        combined.throwIfAborted()
+        return await openSession(id, link, combined, false, profile({...target,identityFile}))
+      }
       if (waiting.type === 'login' || waiting.type === 'admin') {
         await checkTarget(link.target)
         combined.throwIfAborted()
@@ -339,7 +353,13 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         const setup = enroll(home, target, password, combined, { allowAdmin: waiting.type === 'admin' })
         password = undefined
         try {
-          target.identityFile = await setup
+          const result = await setup
+          if (result?.review) {
+            try {
+              return await challenge(id, link, combined, 'repairKeys', {target,exchange:result}, target)
+            } catch (err) { result.cancel(); throw err }
+          }
+          target.identityFile = result
         } catch (err) {
           if (err.adminAccount && waiting.type === 'login') return challenge(id, link, signal, 'admin', undefined, target)
           throw err
@@ -354,6 +374,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       })
       return await openSession(id, link, combined, false)
     } catch (err) {
+      if (waiting.type === 'repairKeys') waiting.candidate.exchange.cancel()
       discard(id, link)
       throw err
     }
@@ -500,7 +521,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (action === 'save' || action === 'remove') {
       const key = identifier(body.host?.name)
       await serialize(() => change(key, action === 'save' ? body.host : null, body.createOnly, id))
-    } else if (action === 'trust' || action === 'login' || action === 'adminLogin' || action === 'cancelTrust') {
+    } else if (action === 'trust' || action === 'login' || action === 'adminLogin' || action === 'repairKeys' || action === 'cancelTrust') {
       Object.assign(result, await decide(id, body, signal))
     } else if (action === 'checkKit') {
       const link = links.get(id)

@@ -151,7 +151,8 @@ window.__ModuleLoader__.load({
       confirm: [1, '正在等待连接确认', '请回到发起连接的对话完成确认。'],
       fingerprint: [1, '正在读取 SSH 主机指纹'],
       trust: [1, '正在核对并保存主机公钥'],
-      login: [1, '正在配置 Windows 登录密钥'],
+      login: [1, '正在检查公钥文件权限并配置登录密钥'],
+      repairKeys: [1, '正在修复公钥文件权限', '完成后会重新验证密钥登录。'],
       probe: [2, '正在检查 Windows 运行器', '核对系统架构、文件完整性和可续传的位置。'],
       retry: [2, '连接中断，正在重新检查', '即将核对 Windows 已接收的文件。'],
       cache: [3, '正在校验本地运行时', '检查 Linux 端缓存的 node.exe。'],
@@ -201,7 +202,7 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId, action])
       const fallback = action === 'auto' ? 'tunnel' : action === 'trust' ? 'trust'
-        : action === 'login' || action === 'adminLogin' ? 'login' : 'ssh'
+        : action === 'repairKeys' ? 'repairKeys' : action === 'login' || action === 'adminLogin' ? 'login' : 'ssh'
       const { stage = fallback, file, bytes, total, offset, retry, attempt, full, alternate } = sample || {}
       const elapsed = Math.floor(((sample?.elapsed || 0) + Math.max(0, now - (sample?.at ?? since.current))) / 1000)
       const quiet = sample ? Math.floor((sample.quiet + Math.max(0, now - sample.at)) / 1000) : 0
@@ -287,8 +288,10 @@ window.__ModuleLoader__.load({
         '确认账户可用且允许 SSH 密码登录。连续失败时先停止尝试，避免账户锁定。'],
       [/主机指纹|主机公钥|SSH 主机记录|known_hosts|host key verification|identification has changed/i, '主机身份未能核实', '连接的设备可能已更换、重装或更新过 SSH 主机密钥。也可能连到了其他设备。',
         '暂停登录，核对 RustDesk ID、自建服务器和隧道目标。', '通过可信的目标机控制台比对 SSH 主机指纹。', '查明变化原因后再由管理员处理旧记录。不要直接删除记录或关闭主机校验。'],
+      [/authorized_keys 的所有者|authorized_keys 权限/, '公钥文件权限需要核对', '插件只会按你确认的清单收紧当前普通账户的公钥文件权限。',
+        '重新连接并核对文件路径、所有者和冲突账户。', '若文件属于其他用户、存在链接或当前账户无权修改，请在 Windows 上检查该文件和 OpenSSH 日志。'],
       [/SSH 身份验证|密钥登录验证|公钥写入|authorized_keys|permission denied \(publickey/i, 'SSH 登录认证失败', '主机指纹用于确认设备身份。Windows 账户还需要接受当前登录密钥。',
-        '检查 Windows 用户名是否对应已授权的普通账户。', '首次使用时按提示配置密钥。使用已有密钥时，核对高级设置中的私钥路径和账户授权。',
+        '检查 Windows 用户名是否对应已授权的普通账户。', '断开后重新连接。若出现 Windows 登录框，输入账户密码后会自动检查公钥文件，发现冲突时可确认修复。',
         '检查该用户 .ssh 目录与 authorized_keys 的权限，以及 Windows OpenSSH 日志。'],
       [/ssh-keygen|ssh-keyscan|OpenSSH 组件|生成 SSH 密钥|专用密钥路径|登录公钥|临时目录|私钥路径|Load key/i, '主控端无法使用密钥', 'Linux 上可能缺少 OpenSSH 工具，或运行 dsh 的账户无法访问密钥目录。',
         '在 dsh 所在的机器或容器里检查 ssh、ssh-keygen 和 ssh-keyscan。', '核对运行账户、文件路径和权限。不要把私钥发到对话里。'],
@@ -398,9 +401,36 @@ window.__ModuleLoader__.load({
           secure && h('label', { className: 'field' }, 'Windows 账户密码',
             h('input', { ref: password, type: 'password', required: true, maxLength: 512, autoComplete: 'off',
               placeholder: 'Windows 登录密码，非 PIN 或 RustDesk 密码' })),
-          hint('主机指纹已核验。仅用密码登录一次，将专用公钥添加到该普通账户的 .ssh/authorized_keys。以后用密钥登录，不保存密码。'),
+          hint('主机指纹已核验。用密码登录后会检查普通账户的公钥文件，按需补充专用公钥。遇到权限冲突会先请你确认。不保存密码。'),
           box('bar', button('取消', () => decide(false)),
             secure && button('配置密钥并连接', undefined, { type: 'submit', className: 'primary' }))))
+    }
+
+    function KeyAccessDialog({ challenge, decide }) {
+      const ref = useRef(null)
+      const cancel = useRef(null)
+      useEffect(() => {
+        const dialog = ref.current
+        dialog.showModal()
+        cancel.current?.focus()
+        const timer = setTimeout(() => decide(false, true), challenge.expiresIn)
+        return () => { clearTimeout(timer); dialog.close() }
+      }, [challenge])
+      return h('dialog',{ref,className:'panel trust','aria-label':'修复 SSH 公钥文件权限',
+        onCancel:e=>{ e.preventDefault(); decide(false) }},
+        box('line',box('badge',monitor(21)),h('strong',null,'SSH 公钥文件权限冲突')),
+        h('dl',{className:'facts'},
+          h('dt',null,'主机'),h('dd',null,challenge.name,' · ',challenge.rustdeskId),
+          h('dt',null,'SSH 账户'),h('dd',null,challenge.user),
+          h('dt',null,'公钥文件'),h('dd',null,h('code',null,challenge.file))),
+        box('sub',
+          box('admin-warning',h('strong',null,'将移除下列账户或组的授权'),
+            ...challenge.users.map(user=>h('div',{key:user},h('code',null,user)))),
+          h('span',null,'这些权限可能导致 Windows 拒绝密钥登录。保留当前账户、SYSTEM、管理员组的授权和所有拒绝规则。'),
+          challenge.inherited && hint('部分权限来自父目录。将仅对此文件关闭继承并保留其余规则，父目录权限不变。'),
+          hint('现有公钥会保留。确认后会补齐缺少的插件公钥，并重新验证 SSH 登录。取消将结束本次连接。')),
+        box('bar',button('取消',()=>decide(false),{ref:cancel}),
+          button('修复权限并重新连接',()=>decide(true,false,{},'repairKeys'),{className:'primary'})))
     }
 
     function AdminDialog({ challenge, decide }) {
@@ -717,9 +747,9 @@ window.__ModuleLoader__.load({
       }
       useEffect(() => cancelPending, [])
       function receive(value) {
-        const { trust, login, admin, ...next } = value
+        const { trust, login, admin, repairKeys, ...next } = value
         setSnapshot(next)
-        const prompt = login ? { ...login, step: 'login' } : admin ? { ...admin, step: 'admin' } : trust
+        const prompt = repairKeys ? { ...repairKeys, step:'repairKeys' } : login ? { ...login, step: 'login' } : admin ? { ...admin, step: 'admin' } : trust
         if (!prompt) return
         waiting.current = prompt.token
         if (!dialog.current || (layout && !dialog.current.open)) return cancelPending()
@@ -740,7 +770,7 @@ window.__ModuleLoader__.load({
       }
       const { hosts, active, workspace } = snapshot
       const expectedWorkspaceId = workspace?.id
-      const connecting = ['auto','connect','trust','login','adminLogin'].includes(busy) ? busy : snapshot.connecting ? 'watch' : ''
+      const connecting = ['auto','connect','trust','login','adminLogin','repairKeys'].includes(busy) ? busy : snapshot.connecting ? 'watch' : ''
       const selected = hosts.find(t => t.name === key) ?? hosts.find(t => t.name === active?.name) ?? hosts[0]
       const here = selected && selected.name === active?.name
       const existing = draft && hosts.some(t => t.name === draft.name) && draft.peer != null
@@ -884,7 +914,7 @@ window.__ModuleLoader__.load({
             : box('line', button('移除主机', () => setRemoving(true), { className: 'plain warn', disabled: !!busy })))
       }
       return box(layout ? 'rdvm' : 'rdvm inline',
-        challenge && h(challenge.step === 'login' ? LoginDialog : challenge.step === 'admin' ? AdminDialog : TrustDialog, { challenge, decide }),
+        challenge && h(challenge.step === 'repairKeys' ? KeyAccessDialog : challenge.step === 'login' ? LoginDialog : challenge.step === 'admin' ? AdminDialog : TrustDialog, { challenge, decide }),
         h(layout ? 'dialog' : 'section', { ref: dialog, className: 'panel', 'aria-label': 'RustDesk 连接',
           onClose: () => { setVisible(false); cancelPending(); setChallenge(null); clearPassword(); setNote(null); setRemoving(false); setDraft(null) } },
           box('top', box('badge', monitor(21)), h('strong', null, 'RustDesk 连接'),

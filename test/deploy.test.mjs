@@ -62,6 +62,7 @@ test('differentiate missing status and remote 255 without exposing debug logs or
   const denied = sshFailure(host, { code: 255 }, Buffer.from(
     'debug1: No more authentication methods to try.\ntester@127.0.0.1: Permission denied (publickey,password).\n'))
   assert.deepEqual(denied.loginMethods, ['publickey','password'])
+  assert.match(denied.message, /SSH 身份验证失败/)
   assert.doesNotMatch(denied.diagnostic, /tester|debug1:/)
 })
 

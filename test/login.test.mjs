@@ -1,10 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, writeFile, stat } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { mkdir, mkdtemp, readFile, readdir, writeFile, stat } from 'node:fs/promises'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { resolve, join } from 'node:path'
-import { loginKey, installScript, passwordArgs, withAskpass } from '../login.mjs'
+import { exchangeLogin, loginKey, installScript, passwordArgs, withAskpass } from '../login.mjs'
 import { loginUser, loginMethods, sshArgs } from '../transport.mjs'
 import { createWorkspace } from '../workspace.mjs'
 import { registry } from './registry.mjs'
@@ -150,4 +152,159 @@ test('no account password prompt if the SSH server does not offer password auth'
   const { start, counts } = await fixture(t, { methods: ['publickey'] })
   await assert.rejects(start(), /未提供密码登录/)
   assert.equal(counts.logins,0)
+})
+
+const aclReview = {file:'C:\\Users\\tester\\.ssh\\authorized_keys',users:['LAB\\other'],inherited:true}
+
+async function repairFixture(t, rejectKey=false, trustTimeout=120000) {
+  const calls={password:0, repair:0, cancel:0, close:0}
+  const home=await dir()
+  const generated=join(home,'approved')
+  const vm=createWorkspace(home,{
+    workspaceRegistry:registry(['a','side']),trustTimeout,
+    manage:async()=>({signal, close:()=>calls.close++}),
+    enroll:async(_,host,pass)=>{
+      assert.equal(host.user,'tester')
+      assert.equal(pass,secret)
+      calls.password++
+      return {review:aclReview,confirm:async s=>{
+        s.throwIfAborted()
+        calls.repair++
+        return generated
+      },cancel:()=>calls.cancel++}
+    },
+    send:async host=>{
+      if(host.identityFile!==generated || rejectKey) throw Object.assign(new Error(denial),{loginMethods:loginMethods(denial)})
+      assert.equal(host.user,'tester')
+      return {meta:{state:'ready',os:'Windows',hostname:'lab'}}
+    }
+  })
+  t.after(()=>vm.dispose())
+  const ui=(action,data={},sessionId='a')=>vm.ui({action,sessionId,expectedWorkspaceId:'workspace-0',...data},signal)
+  await ui('save',{host:base})
+  const {login}=await ui('auto',{name:base.name,project:'demo',password:'device'})
+  const result=await ui('login',{token:login.token,user:'tester',windowsPassword:secret})
+  assert.equal(result.active,null)
+  assert.equal(result.repairKeys.user,'tester')
+  assert.deepEqual(result.repairKeys.users,aclReview.users)
+  assert.equal(result.repairKeys.file,aclReview.file)
+  assert.equal(result.repairKeys.inherited,true)
+  assert.ok(!JSON.stringify(result).includes(secret))
+  assert.ok(!JSON.stringify(await ui('list',{},'side')).includes('authorized_keys'))
+  assert.ok(!(await readFile(join(home,'targets.json'),'utf8')).includes('authorized_keys'))
+  assert.equal(calls.repair,0)
+  return {ui,token:result.repairKeys.token,calls,generated}
+}
+
+test('one ACL confirmation stays with its initiator and verifies the key before attaching',async t=>{
+  const {ui,token,calls,generated}=await repairFixture(t)
+  await assert.rejects(ui('repairKeys',{token},'side'),/失效/)
+  await assert.rejects(ui('repairKeys',{token:'old'}),/失效/)
+  await assert.rejects(ui('login',{token}),/失效/)
+  assert.equal(calls.repair,0)
+  const result=await ui('repairKeys',{token,user:'ignored',file:'ignored',users:['ignored']})
+  assert.equal(result.active.user,'tester')
+  assert.equal(result.hosts[0].identityFile,generated)
+  assert.deepEqual(calls,{password:1,repair:1,cancel:0,close:0})
+  await assert.rejects(ui('repairKeys',{token}),/失效/)
+})
+
+for(const action of ['cancelTrust','disconnect']) test(action+' cancels the outstanding permission review',async t=>{
+  const {ui,token,calls}=await repairFixture(t)
+  await ui(action,{token})
+  await assert.rejects(ui('repairKeys',{token}),/失效/)
+  assert.deepEqual(calls,{password:1,repair:0,cancel:1,close:1})
+  assert.equal((await ui('list')).hosts[0].identityFile,base.identityFile)
+})
+
+test('expired ACL prompts close the exchange and cannot be confirmed',async t=>{
+  const {ui,token,calls}=await repairFixture(t,false,300)
+  await new Promise(resolve=>setTimeout(resolve,400))
+  await assert.rejects(ui('repairKeys',{token}),/失效/)
+  assert.deepEqual(calls,{password:1,repair:0,cancel:1,close:1})
+})
+
+test('Windows reviews explicit and inherited grants, protects other entries and reuses the public key',
+  {skip:process.platform!=='win32',timeout:60000},async t=>{
+    const root=await dir()
+    const folder=join(root,'.ssh')
+    const file=join(folder,'authorized_keys')
+    await mkdir(folder)
+    const env={...process.env,DSH_TEST_PROFILE:root}
+    for(const k of Object.keys(env)) if(k.toLowerCase()==='psmodulepath') delete env[k]
+    const args=['-NoProfile','-NonInteractive','-Command']
+    const options={env,windowsHide:true,timeout:12000}
+    const ps=async code=>(await promisify(execFile)('powershell.exe',[...args,code],options)).stdout.trim()
+    const fake='S-1-5-21-100-200-300-1003'
+    const setup=[
+      "$ErrorActionPreference='Stop'",
+      "$dir=Join-Path $env:DSH_TEST_PROFILE '.ssh'",
+      "$p=Join-Path $dir 'authorized_keys'",
+      "$me=[Security.Principal.WindowsIdentity]::GetCurrent().User",
+      "$other=[Security.Principal.SecurityIdentifier]::new('"+fake+"')",
+      "$deny=[Security.Principal.SecurityIdentifier]::new('S-1-5-21-100-200-300-1004')"
+    ].join('; ')+'; '
+    await ps(setup+[
+      '$a=Get-Acl -LiteralPath $dir',
+      '$a.SetAccessRuleProtection($true,$false)',
+      "$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($me,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))",
+      "$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($other,'Read','ObjectInherit','None','Allow'))",
+      '[IO.Directory]::SetAccessControl($dir,$a)'
+    ].join('; '))
+    const key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI'+'a'.repeat(43)
+    const original='# keep this line\n'+key+' existing\n'
+    await writeFile(file,original)
+    await ps(setup+[
+      '$a=Get-Acl -LiteralPath $p',
+      '$a.SetOwner($me)',
+      "$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($deny,'Delete','Deny'))",
+      "$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-18'),'FullControl','Allow'))",
+      "$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'),'FullControl','Allow'))",
+      '[IO.File]::SetAccessControl($p,$a)'
+    ].join('; '))
+    const parent=await ps(setup+'(Get-Acl -LiteralPath $dir).Sddl')
+    // Simulate ordinary membership; fixtures never refer to a real user profile.
+    const script=installScript(key,'fixture')
+      .replaceAll('$env:USERPROFILE','$env:DSH_TEST_PROFILE')
+      .replace('$identity.Groups.Value', '@()')
+    assert.ok(!script.includes('USERPROFILE') && !script.includes('ProgramData'))
+    const start=finish=>execFile('powershell.exe',[...args,'-'],{...options,encoding:'buffer'},finish)
+    const login=()=>exchangeLogin(start,script,'fixture',signal)
+    const review=await login()
+    t.after(()=>review.cancel())
+    assert.equal(review.review.file,file)
+    assert.deepEqual(review.review.users,[fake])
+    assert.equal(review.review.inherited,true)
+    assert.equal(await readFile(file,'utf8'),original)
+    assert.equal(await review.confirm(signal),'fixture')
+    const after=await ps(setup+'(Get-Acl -LiteralPath $p).Sddl')
+    assert.ok(!after.includes(fake))
+    assert.match(after,/1004\)/)
+    assert.match(after,/;;;SY\)/)
+    assert.match(after,/;;;BA\)/)
+    assert.equal(await ps(setup+'(Get-Acl -LiteralPath $dir).Sddl'),parent)
+    assert.equal(await login(),'fixture')
+    const grant="$a=Get-Acl -LiteralPath $p; $a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($other,'Read','Allow')); [IO.File]::SetAccessControl($p,$a)"
+    await ps(setup+grant)
+    const stale=await login()
+    t.after(()=>stale.cancel())
+    await ps(setup+grant.replace("'Read','Allow'","'Write','Allow'"))
+    const changed=await ps(setup+'(Get-Acl -LiteralPath $p).Sddl')
+    await assert.rejects(stale.confirm(signal),/权限已变化/)
+    assert.equal(await ps(setup+'(Get-Acl -LiteralPath $p).Sddl'),changed)
+    const direct=await login()
+    t.after(()=>direct.cancel())
+    assert.equal(direct.review.inherited,false)
+    assert.equal(await direct.confirm(signal),'fixture')
+    assert.equal(await ps(setup+'(Get-Acl -LiteralPath $p).Sddl'),after)
+    assert.equal(await readFile(file,'utf8'),original)
+  })
+
+test('failed key verification after ACL repair never repeats password login or binds the workspace',async t=>{
+  const {ui,token,calls}=await repairFixture(t,true)
+  await assert.rejects(ui('repairKeys',{token}),/密钥登录验证失败/)
+  assert.equal(calls.password,1)
+  assert.equal(calls.repair,1)
+  assert.equal((await ui('list')).active,null)
+  assert.equal((await ui('list')).hosts[0].identityFile,base.identityFile)
 })

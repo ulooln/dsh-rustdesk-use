@@ -2,7 +2,7 @@
 
 [中文](README.md) · [Setup guide](docs/setup.md) · [Windows helper](docs/windows.md) · [Changes](CHANGELOG.md)
 
-Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.1-beta.3`** is experimental. Install this version from source. The older GitHub Release has a different interface.
+Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.1-beta.4`** is experimental. Install this version from source. The older GitHub Release has a different interface.
 
 ## Choose a runtime
 
@@ -35,7 +35,7 @@ For a linked checkout on `main`, use `git pull --ff-only`, verify the version, r
 2. On Linux, create a private exchange directory and install OpenSSH with `ssh-keyscan`, `ssh-keygen` and support for `SSH_ASKPASS_REQUIRE=force`. Existing SSH keys still work.
 3. Open an existing chat and select **RustDesk 连接 → 添加主机**. Check the host alias, server, SSH user, key path and exchange directory. Use **连接** for automatic mode or **保存主机 → 手动隧道** for an existing RustDesk mapping.
 4. On first use, compare the complete SHA256 fingerprint with the one on the trusted Windows console. Click **信任并连接** only if they match. The plugin saves the host key in `~/.ssh/known_hosts` and continues over the same tunnel. Changed keys block the connection.
-5. If the server rejects the login key and offers both password and public key authentication, enter the standard local Windows account and password in **配置 Windows 登录密钥**. The plugin uses the password once to append a dedicated public key to that user's authorized keys. It then verifies key-only login. Writing to the shared administrators file requires a separate confirmation. Click a red error message for troubleshooting steps.
+5. If the server rejects the login key and offers both password and public key authentication, enter the standard local Windows account and password in **配置 Windows 登录密钥**. The plugin uses the password once to check the user's `authorized_keys`. If additional accounts have access, review the file and accounts, then select **修复权限并重新连接** to remove the listed grants from this file. The plugin preserves existing keys, adds its key if missing and verifies key-only login. Writing to the shared administrators file requires a separate confirmation. Click a red error message for troubleshooting steps.
 
 ## Install or update the helper
 

@@ -111,6 +111,8 @@ export function sshFailure(t, err, stderr, stdout = Buffer.alloc(0), elapsed) {
   if (err.code === 255 && !remote && !authenticated && !sent) {
     failure.unknownKey = unknownKeyType(detail, t)
     failure.loginMethods = loginMethods(detail)
+    if (failure.loginMethods)
+      failure.message = 'SSH 身份验证失败。请断开后重新连接，核对 Windows 账户并检查公钥文件权限。'
   }
   if (err.code === 255 && !remote) failure.sshInterrupted = true
   if (authenticated || sent) failure.sshSession = true
