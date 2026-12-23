@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { gzip, gzipSync } from 'node:zlib'
 import { errorWithDiagnostic } from './diagnostic.mjs'
@@ -94,17 +95,13 @@ function directoryExpr(path) {
   return "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + literal + "'))"
 }
 
-const guard = `
+const streamGuard = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 function StreamHash($stream) {
   $hash = [Security.Cryptography.SHA256]::Create()
   try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','') }
   finally { $hash.Dispose() }
-}
-function FileHash($file) {
-  $s = [IO.File]::OpenRead($file)
-  try { StreamHash $s } finally { $s.Dispose() }
 }
 function CheckPath([string]$path) {
   while ($path) {
@@ -114,6 +111,13 @@ function CheckPath([string]$path) {
     }
     $path = [IO.Path]::GetDirectoryName($path)
   }
+}
+`
+
+const guard = streamGuard + `
+function FileHash($file) {
+  $s = [IO.File]::OpenRead($file)
+  try { StreamHash $s } finally { $s.Dispose() }
 }
 `
 
@@ -158,25 +162,33 @@ try {
   }
   $resume = ''
   if ($missing[0] -eq '1' -and ${direct ? '$false' : '$true'}) {
-    $part = Join-Path $dir ('.dsh-node-' + $node.Substring(0,16) + '.part')
-    if (Test-Path -LiteralPath $part) {
+    $base = Join-Path $dir ('.dsh-node-' + $node.Substring(0,16))
+    foreach ($suffix in @('','.alt')) {
+      $part = $base + $suffix + '.part'
+      if ($suffix) { $resume = ' ALT' }
+      if (!(Test-Path -LiteralPath $part)) { break }
       CheckPath $part
       $item = Get-Item -LiteralPath $part -Force
       if ($item.PSIsContainer -or $item.Length -gt 128MB) { throw 'DSH_CONFLICT' }
-      # A just-disconnected SSH process may still own the write handle.
+      # Older receivers can hold the primary indefinitely. Never take over
+      # their handle or invent an unlimited series of new partial files.
+      $s = $null
       for ($attempt=0; ; $attempt++) {
         try { $s = [IO.File]::OpenRead($part); break }
         catch {
           if (($_.Exception.GetBaseException().HResult -band 65535) -notin @(32,33)) { throw }
-          if ($attempt -ge 10) { throw 'DSH_BUSY' }
+          if ($suffix) { throw 'DSH_BUSY' }
+          if ($attempt -ge 10) { break }
           Start-Sleep -Milliseconds 750
           CheckPath $part
         }
       }
+      if (!$s) { continue }
       try {
         if ($s.Length -gt 128MB) { throw 'DSH_CONFLICT' }
-        $resume = ' ' + $s.Length + ' ' + (StreamHash $s)
+        $resume += ' ' + $s.Length + ' ' + (StreamHash $s)
       } finally { $s.Dispose() }
+      break
     }
   }
   Write-Output "DSH_PLAN $cpu $mode $missing$resume"
@@ -193,105 +205,195 @@ function downloadScript(path, arch) {
 ${guard}
 $dir = ${directoryExpr(path)}
 $file = Join-Path $dir 'node.exe'
-$tmp = Join-Path $dir ('.dsh-download-' + [guid]::NewGuid() + '.tmp')
-$owned = $false
-try {
-  CheckPath $dir
-  [void][IO.Directory]::CreateDirectory($dir)
-  CheckPath $dir
+$tmp = Join-Path $dir '.dsh-download-${digests[arch].slice(0,16)}.part'
+$hash = '${digests[arch]}'
+function ProgressLine($line) {
+  [Console]::WriteLine($line)
+  [Console]::Out.Flush()
+}
+function FetchRange($out) {
+  $start = $out.Length
   $req = [Net.HttpWebRequest]::Create('https://nodejs.org/dist/v${version}/win-${arch}/node.exe')
   $req.AllowAutoRedirect = $false
   $req.Timeout = 20000
   $req.ReadWriteTimeout = 30000
-  $res = $req.GetResponse()
+  if ($start) { $req.AddRange([long]$start) }
+  try { $res = $req.GetResponse() }
+  catch [Net.WebException] {
+    $status = [int]$_.Exception.Response.StatusCode
+    if ($status -eq 416) { throw 'DSH_RANGE' }
+    if ($status -in @(408,429,500,502,503,504) -or
+        $_.Exception.Status -in @('Timeout','ConnectionClosed','ReceiveFailure','ConnectFailure')) {
+      throw ('DSH_NETWORK ' + $_.Exception.Message)
+    }
+    throw
+  }
   try {
-    $total = $res.ContentLength
-    if ([int]$res.StatusCode -ne 200 -or $total -gt 128MB) { throw 'DSH_HTTP' }
-    [Console]::WriteLine("DSH_TOTAL " + $total)
+    $length = $res.ContentLength
+    $total = $length
+    if ([int]$res.StatusCode -eq 206 -and $start) {
+      if ($res.Headers['Content-Range'] -notmatch '^bytes ([0-9]{1,9})-([0-9]{1,9})/([0-9]{1,9})$') { throw 'DSH_RANGE' }
+      $total = [long]$Matches[3]
+      if ([long]$Matches[1] -ne $start -or [long]$Matches[2] -ne $total-1 -or
+          $total -le $start -or ($length -ge 0 -and $length -ne $total-$start)) { throw 'DSH_RANGE' }
+      $out.Position = $start
+    } elseif ([int]$res.StatusCode -eq 200) {
+      # A proxy may ignore Range. Compare the existing prefix before appending.
+      if ($length -ge 0 -and $length -lt $start) { throw 'DSH_RANGE' }
+      $out.Position = 0
+      if ($start) { ProgressLine 'DSH_FULL' }
+    } else { throw 'DSH_HTTP' }
+    if ($total -gt 128MB -or $total -eq 0) { throw 'DSH_HTTP' }
+    ProgressLine "DSH_TOTAL $total"
     $source = $res.GetResponseStream()
-    $out = [IO.File]::Open($tmp,'CreateNew','Write','None')
-    $owned = $true
-    try {
-      $buf = [byte[]]::new(65536)
-      $next = 0
-      while (($n = $source.Read($buf,0,$buf.Length)) -gt 0) {
-        if ($out.Position + $n -gt 128MB) { throw 'DSH_HTTP' }
-        $out.Write($buf,0,$n)
-        if ($out.Position -ge $next -or $out.Position -eq $total) {
-          [Console]::WriteLine("DSH_BYTES " + $out.Position)
-          [Console]::Out.Flush()
-          $next = $out.Position + 256KB
-        }
+    $buf = [byte[]]::new(65536)
+    $old = [byte[]]::new($buf.Length)
+    $next = $start
+    while ($true) {
+      $size = $buf.Length
+      if ($out.Position -lt $start) { $size = [Math]::Min([long]$size,$start-$out.Position) }
+      try { $n = $source.Read($buf,0,$size) }
+      catch {
+        ProgressLine ("DSH_BYTES " + $out.Length)
+        throw ('DSH_READ ' + $_.Exception.GetBaseException().Message)
       }
-    } finally { $out.Dispose() }
+      if (!$n) { break }
+      if ($out.Position -lt $start) {
+        if ($out.Read($old,0,$n) -ne $n -or
+            [Convert]::ToBase64String($old,0,$n) -cne [Convert]::ToBase64String($buf,0,$n)) { throw 'DSH_HASH' }
+        continue
+      }
+      if ($out.Position + $n -gt 128MB -or ($total -gt 0 -and $out.Position + $n -gt $total)) { throw 'DSH_HTTP' }
+      $out.Write($buf,0,$n)
+      if ($out.Position -ge $next) {
+        ProgressLine ("DSH_BYTES " + $out.Position)
+        $next = $out.Position + 256KB
+      }
+    }
+    ProgressLine ("DSH_BYTES " + $out.Length)
+    if ($out.Position -lt $start -or ($total -gt 0 -and $out.Position -lt $total)) { throw 'DSH_INCOMPLETE' }
   } finally { $res.Dispose() }
-  [Console]::WriteLine('DSH_VERIFY')
-  if ((FileHash $tmp) -ne '${digests[arch]}') { throw 'DSH_HASH' }
+}
+try {
+  CheckPath $dir
+  [void][IO.Directory]::CreateDirectory($dir)
+  CheckPath $tmp
+  try { $out = [IO.File]::Open($tmp,'OpenOrCreate','ReadWrite','None') }
+  catch {
+    if (($_.Exception.GetBaseException().HResult -band 65535) -in @(32,33)) { throw 'DSH_DOWNLOAD_BUSY' }
+    throw
+  }
+  try {
+    if ($out.Length -gt 128MB) { throw 'DSH_CONFLICT' }
+    if ($out.Length) { ProgressLine ("DSH_RESUME " + $out.Length) }
+    if ($out.Length -and (StreamHash $out) -eq $hash) {
+      ProgressLine ("DSH_TOTAL " + $out.Length)
+      ProgressLine ("DSH_BYTES " + $out.Length)
+      ProgressLine 'DSH_VERIFY'
+    } else {
+      FetchRange $out
+      ProgressLine 'DSH_VERIFY'
+      $out.Position = 0
+      if ((StreamHash $out) -ne $hash) { throw 'DSH_HASH' }
+    }
+  } finally { $out.Dispose() }
   [IO.File]::Move($tmp,$file)
-  $owned = $false
   Write-Output 'DSH_INSTALLED'
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
-finally { if ($owned) { [IO.File]::Delete($tmp) } }
 }
 
 `.replaceAll('\n', '\r\n')
 }
 
+const downloadRetries = 3
 async function downloadOnWindows(run, target, path, arch, signal, report) {
   const file = 'node.exe'
   let bytes = 0, total
-  const update = () => report?.('windowsDownload', { file, bytes, total })
-  update()
-  const observe = observeLines(line => {
-    if (line === 'DSH_VERIFY') return report?.('verify', { file, bytes, total })
-    const length = Number(/^DSH_TOTAL (\d{1,9})$/.exec(line)?.[1])
-    if (length > 0 && length <= maxNode) { total = length; update() }
-    const value = Number(/^DSH_BYTES (\d{1,9})$/.exec(line)?.[1])
-    if (value > bytes && value <= (total ?? maxNode)) { bytes = value; update() }
-  })
-  const reply = await step(run, target, 'windowsDownload', ps + '-Command -',
-    downloadScript(path, arch), signal, undefined, observe)
-  if (!/^DSH_TOTAL (?:-1|\d{1,9})\r?\n(?:DSH_BYTES \d{1,9}\r?\n)+DSH_VERIFY\r?\nDSH_INSTALLED$/.test(reply))
-    throw new Error('Windows 直接下载未返回完整校验结果，请重新连接。')
+  for (let attempt = 0; ; attempt++) {
+    let offset = 0, full = false
+    const update = () => report?.('windowsDownload', { file, bytes, total, offset, attempt, full })
+    update()
+    if (attempt) await delay(1000 * 2 ** (attempt - 1), undefined, { signal })
+    const observe = observeLines(line => {
+      if (line === 'DSH_VERIFY') return report?.('verify', { file, bytes, total })
+      if (line === 'DSH_FULL') { full = true; return update() }
+      const marker = /^DSH_(RESUME|TOTAL|BYTES) (-1|[0-9]{1,9})$/.exec(line)
+      if (!marker) return
+      const value = Number(marker[2])
+      if (value > maxNode) return
+      if (marker[1] === 'RESUME' && value > 0) bytes = offset = value
+      else if (marker[1] === 'TOTAL') total = value > 0 ? value : undefined
+      else if (marker[1] === 'BYTES' && value > bytes && value <= (total ?? maxNode)) bytes = value
+      else return
+      update()
+    })
+    try {
+      const reply = await step(run, target, 'windowsDownload', ps + '-Command -',
+        downloadScript(path, arch), signal, undefined, observe)
+      if (!/^(?:DSH_RESUME \d{1,9}\r?\n(?:DSH_FULL\r?\n)?)?DSH_TOTAL (?:-1|\d{1,9})\r?\n(?:DSH_BYTES \d{1,9}\r?\n)+DSH_VERIFY\r?\nDSH_INSTALLED$/.test(reply)
+          || !bytes || (total && bytes !== total))
+        throw new Error('Windows 直接下载未返回完整校验结果，请重新连接。')
+      return
+    } catch (err) {
+      signal.throwIfAborted()
+      if (err.retryDownload && attempt < downloadRetries) continue
+      if (err.diagnostic) err.diagnostic += '\n[进度] Windows 已下载 ' + bytes +
+        (total ? ' / ' + total : '') + ' 字节，已自动重试 ' + attempt + ' 次'
+      throw err
+    }
+  }
 }
 
 // Keep one SSH stream on a healthy connection. The partial is never executed.
-// Recheck its length and SHA-256 under an exclusive lock before appending.
-function nodeCommand(path, digest, size, offset, prefix) {
+// Check the prefix under an exclusive lock. Close the handle before waiting
+// for each new frame, then check the length again before appending.
+function nodeCommand(path, digest, size, offset, prefix, alternate) {
   return command(`
-${guard}
+${streamGuard}
 $dir = ${directoryExpr(path)}
 $file = Join-Path $dir 'node.exe'
-$part = Join-Path $dir '.dsh-node-${digest.slice(0,16)}.part'
+$part = Join-Path $dir '.dsh-node-${digest.slice(0,16)}${alternate ? '.alt' : ''}.part'
 try {
   CheckPath $dir
   [void][IO.Directory]::CreateDirectory($dir)
-  CheckPath $part
-  $out = [IO.File]::Open($part,'${prefix ? 'Open' : 'CreateNew'}','ReadWrite','None')
-  try {
-    ${prefix ? `if ($out.Length -ne ${offset} -or (StreamHash $out) -ne '${prefix}') { throw 'DSH_CONFLICT' }` : ''}
-    $r = [IO.BinaryReader]::new([Console]::OpenStandardInput())
-    [Console]::WriteLine('DSH_READY')
-    [Console]::Out.Flush()
-    while ($out.Position -lt ${size}) {
-      try { $n = $r.ReadInt32() } catch { throw 'DSH_INCOMPLETE' }
-      if ($n -lt 1 -or $n -gt 65536) { throw 'DSH_HASH' }
-      $b = $r.ReadBytes($n)
-      if ($b.Length -ne $n) { throw 'DSH_INCOMPLETE' }
-      $z = [IO.Compression.GZipStream]::new([IO.MemoryStream]::new($b),[IO.Compression.CompressionMode]::Decompress)
-      $block = [IO.MemoryStream]::new()
+  $pos=[long]${offset}
+  $size=[long]${size}
+  function OpenPart {
+    CheckPath $part
+    $f=[IO.File]::Open($part,'Open','ReadWrite','None')
+    if ($f.Length -ne $pos) { $f.Dispose(); throw 'DSH_CONFLICT' }
+    $f
+  }
+  ${prefix ? `$f=OpenPart
+  try { if ((StreamHash $f) -ne '${prefix}') { throw 'DSH_CONFLICT' } }
+  finally { $f.Dispose() }` : `CheckPath $part
+  [IO.File]::Open($part,'CreateNew').Dispose()`}
+  $r=[IO.BinaryReader]::new([Console]::OpenStandardInput())
+  [Console]::WriteLine('DSH_READY')
+  [Console]::Out.Flush()
+  while ($pos -lt $size) {
+    try { $n=$r.ReadInt32() } catch { throw 'DSH_INCOMPLETE' }
+    if ($n -lt 1 -or $n -gt 65536) { throw 'DSH_HASH' }
+    $b=$r.ReadBytes($n)
+    if ($b.Length -ne $n) { throw 'DSH_INCOMPLETE' }
+    $z=[IO.Compression.GZipStream]::new([IO.MemoryStream]::new($b),[IO.Compression.CompressionMode]::Decompress)
+    $m=[IO.MemoryStream]::new()
+    try {
+      $z.CopyTo($m)
+      if ($m.Length -ne [Math]::Min([long]${blockSize},$size-$pos)) { throw 'DSH_HASH' }
+      $f=OpenPart
       try {
-        $z.CopyTo($block)
-        if ($block.Length -ne [Math]::Min([long]${blockSize},${size} - $out.Position)) { throw 'DSH_HASH' }
-        $block.WriteTo($out)
-      } finally { $z.Dispose(); $block.Dispose() }
-      $out.Flush()
-      [Console]::WriteLine("DSH_BYTES " + $out.Position)
-      [Console]::Out.Flush()
-    }
-    $out.Position = 0
-    if ((StreamHash $out) -ne '${digest}') { throw 'DSH_HASH' }
-  } finally { $out.Dispose() }
+        $f.Position=$pos
+        $m.WriteTo($f)
+        $pos=$f.Position
+      } finally { $f.Dispose() }
+    } finally { $z.Dispose(); $m.Dispose() }
+    [Console]::WriteLine("DSH_BYTES $pos")
+    [Console]::Out.Flush()
+  }
+  $f=OpenPart
+  try { if ((StreamHash $f) -ne '${digest}') { throw 'DSH_HASH' } }
+  finally { $f.Dispose() }
   [IO.File]::Move($part,$file)
   Write-Output 'DSH_INSTALLED'
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
@@ -369,7 +471,7 @@ async function step(run, t, stage, cmd, input, signal, total, onOutput) {
   try {
     // The block sender uses a receipt deadline and the overall session
     // deadline, so a healthy but slow transfer may take more than five minutes.
-    const timeout = stage === 'probe' ? 60000 : stage === 'node.exe' ? 0 : 300000
+    const timeout = stage === 'probe' ? 60000 : stage === 'node.exe' || stage === 'windowsDownload' ? 0 : 300000
     const result = await run(t, cmd, input, signal, timeout, 131072, onOutput)
     return result.stdout.toString('utf8').trim()
   } catch (err) {
@@ -383,10 +485,14 @@ async function step(run, t, stage, cmd, input, signal, total, onOutput) {
       throw describeStep(err, label)
     }
     const detail = err.diagnostic || ''
+    const interruptedDownload = stage === 'windowsDownload' && /\bDSH_(READ|NETWORK|INCOMPLETE)\b/.test(detail)
     const message = detail.includes('DSH_ARCH') ? '自动部署仅支持 Windows x64 和 ARM64。'
       : detail.includes('DSH_LINK') ? '运行器目录含链接或重解析点，已停止自动部署。'
       : detail.includes('DSH_BUSY') ? 'node.exe 续传文件仍被占用，请稍后重连或选择 Windows 直接下载。'
       : detail.includes('DSH_CONFLICT') ? '运行器目录存在不匹配的文件，已保留原文件。请选择其他空目录。'
+      : interruptedDownload ? 'Windows 直接下载中断，已保留下载进度。重新连接可继续下载。'
+      : detail.includes('DSH_DOWNLOAD_BUSY') ? 'Windows 直接下载仍在使用暂存文件，请稍后重新连接。'
+      : detail.includes('DSH_RANGE') ? 'Windows 直接下载收到不匹配的续传范围，已停止写入。'
       : detail.includes('DSH_INCOMPLETE') ? '上传 node.exe 时传输中断，重新连接可继续传输。'
       : stage === 'windowsDownload' ? (detail.includes('DSH_HASH')
         ? 'Windows 直接下载的 node.exe 校验失败，已停止部署。'
@@ -397,6 +503,7 @@ async function step(run, t, stage, cmd, input, signal, total, onOutput) {
       : '自动部署 ' + stage + ' 失败，请检查运行器目录写入权限和磁盘空间。'
     const failure = errorWithDiagnostic(message, '[deploy] ' + stage + '\n' + detail)
     failure.remoteCommand = true
+    if (interruptedDownload) failure.retryDownload = true
     if (stage === 'node.exe' && detail.includes('DSH_INCOMPLETE')) failure.recheck = true
     throw describeStep(failure, label)
   }
@@ -404,13 +511,13 @@ async function step(run, t, stage, cmd, input, signal, total, onOutput) {
 
 // A frame consists of a 32-bit little-endian length and one independent
 // gzip member. Limit outstanding data by Windows receipts, not pipe capacity.
-async function uploadRuntime(run, target, path, bytes, offset, prefix, signal, report, retry, idleMs) {
+async function uploadRuntime(run, target, path, bytes, offset, prefix, signal, report, retry, idleMs, alternate) {
   const file = 'node.exe', total = bytes.length
-  const cmd = nodeCommand(path, sha256(bytes), total, offset, prefix)
+  const cmd = nodeCommand(path, sha256(bytes), total, offset, prefix, alternate)
   const stop = new AbortController()
   const combined = AbortSignal.any([signal, stop.signal])
   let sent = offset, written = offset, stream, timer, ready = false, finished = false
-  const update = () => report?.(written === total ? 'verify' : 'upload', { file, bytes: written, total, offset })
+  const update = () => report?.(written === total ? 'verify' : 'upload', { file, bytes: written, total, offset, alternate })
   const watch = (delay = idleMs) => {
     clearTimeout(timer)
     timer = setTimeout(() => {
@@ -474,11 +581,11 @@ export function createTransport(home, { run = runSSH, getRuntime = runtime, idle
     const scripts = await Promise.all(files.slice(1).map(name => readFile(new URL(name, import.meta.url))))
     const plan = await step(run, target, 'probe', ps + '-Command -', probeScript(custom, scripts, direct), signal, undefined,
       observeLines(line => { if (line === 'DSH_CHECKING') report?.('probe') }))
-    const match = /^(?:DSH_CHECKING\r?\n)?DSH_PLAN (x64|arm64) (legacy|user|custom) ([01]{3})(?: ([0-9]{1,9}) ([a-fA-F0-9]{64}))?$/.exec(plan)
+    const match = /^(?:DSH_CHECKING\r?\n)?DSH_PLAN (x64|arm64) (legacy|user|custom) ([01]{3})( ALT)?(?: ([0-9]{1,9}) ([a-fA-F0-9]{64}))?$/.exec(plan)
     if (!match || (match[2] === 'custom') !== !!custom || (match[2] === 'legacy' && match[3] !== '000')
-        || (match[5] && match[3][0] !== '1'))
+        || ((match[4] || match[6]) && (direct || match[3][0] !== '1')))
       throw new Error('Windows 运行器检测结果异常，已停止自动部署。')
-    const [, arch, mode, missing, count, hash] = match
+    const [, arch, mode, missing, slot, count, hash] = match
     const path = custom || (mode === 'legacy' ? legacy : userPath)
     for (let i = 0; i < files.length; i++) {
       if (missing[i] !== '1') continue
@@ -494,7 +601,7 @@ export function createTransport(home, { run = runSSH, getRuntime = runtime, idle
         const offset = Number(count ?? 0), prefix = hash?.toLowerCase()
         if (prefix && (offset > bytes.length || sha256(bytes.subarray(0, offset)) !== prefix))
           throw new Error('运行器目录中的 node.exe 续传文件校验失败，原文件已保留。请更换空目录。')
-        await uploadRuntime(run, target, path, bytes, offset, prefix, signal, report, retry, idleMs)
+        await uploadRuntime(run, target, path, bytes, offset, prefix, signal, report, retry, idleMs, !!slot)
         continue
       }
       const file = files[i], bytes = scripts[i - 1]

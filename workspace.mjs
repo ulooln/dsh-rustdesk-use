@@ -192,11 +192,13 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       throw new Error('该端口正由另一个对话使用，请先断开或使用另一个主机配置。')
     const abort = new AbortController()
     const link = { target, project, abort, automatic, started: performance.now() }
-    link.report = (stage, { file, bytes, total, offset } = {}) => {
+    link.report = (stage, { file, bytes, total, offset, attempt, full, alternate } = {}) => {
       if (pending.get(id) !== link || abort.signal.aborted) return
       if (stage === 'retry') link.retry = true
       link.updated = performance.now()
       link.progress = { stage, file, bytes, total, offset }
+      if (stage === 'windowsDownload') Object.assign(link.progress, { attempt, full })
+      if (alternate) link.progress.alternate = true
     }
     pending.set(id, link)
     const combined = AbortSignal.any([signal, abort.signal, AbortSignal.timeout(600000)])

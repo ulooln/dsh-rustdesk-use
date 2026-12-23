@@ -38,8 +38,10 @@ ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -E sha256
 
 在 **RustDesk 连接 → 编辑 → 高级设置 → 运行时来源** 选择并保存，重新连接后生效。
 
-- **SSH 上传**是默认选项。Linux 端准备已校验的运行时，每块 32 KiB，压缩后通过同一个 SSH 会话传输。Windows 逐块写入 `.dsh-node-<摘要前缀>.part` 并确认。接收端就绪后，连续 30 秒没有新确认会中断本次上传。插件最多自动复查一次，核对已传长度和 SHA-256 后从确认过的位置续传。若上次进程还占用暂存文件，先短暂等待释放，仍被占用则停止。请勿在传输中删除或改写暂存文件。
-- **Windows 直接下载**适合测试机能访问 nodejs.org、通过隧道上传反复停住的情况。Windows 通过 HTTPS 下载固定版本和架构的官方 `node.exe`，核对插件内置的 SHA-256。此方式使用独立临时文件，不需要读取、删除或解锁旧的 `.part`。下载失败时可以手动切回 SSH 上传。插件不会自动切换来源。
+- **SSH 上传**是默认选项。Linux 端准备已校验的运行时，每块 32 KiB，压缩后通过同一个 SSH 会话传输。Windows 逐块写入 `.dsh-node-<摘要前缀>.part`，关闭文件后确认。接收端就绪后，连续 30 秒没有新确认会中断本次上传。插件最多自动复查一次，核对已传长度和 SHA-256 后续传。如果旧版上传经短暂等待后仍占用原文件，插件改用同目录中的 `.alt.part` 备用文件。两个文件都被占用时停止写入。
+- **Windows 直接下载**适合测试机能访问 nodejs.org、通过隧道上传反复停住的情况。Windows 通过 HTTPS 下载固定版本和架构的官方 `node.exe`，单独保存在 `.dsh-download-<摘要前缀>.part`，不会打开 SSH 上传文件。单次读取超时或下载中断后，插件最多自动重试三次。以后连接同一目录也能继续下载。服务器返回完整文件时会比对已有部分，期间进度可能暂时不变。安装前必须通过完整文件的 SHA-256 校验。
+
+请保留正在使用的暂存文件。beta.13 在直下失败后会清理当次下载，升级后首次直下可能需要从头开始。插件不会自动切换来源。若提示续传范围异常或校验失败，请检查网络代理，改用 SSH 上传或指定新的空目录重试。
 
 ![主机高级设置中的运行器目录和 Windows 直接下载选项](images/runner-dir.png)
 
@@ -126,7 +128,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.13.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.14.tgz"
 ```
 
 ### 检查侧栏入口
@@ -136,7 +138,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.13`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.14`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 

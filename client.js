@@ -184,7 +184,7 @@ window.__ModuleLoader__.load({
       }, [sessionId, action])
       const fallback = action === 'auto' ? 'tunnel' : action === 'trust' ? 'trust'
         : action === 'login' || action === 'adminLogin' ? 'login' : 'ssh'
-      const { stage = fallback, file, bytes, total, offset, retry } = sample || {}
+      const { stage = fallback, file, bytes, total, offset, retry, attempt, full, alternate } = sample || {}
       const elapsed = Math.floor(((sample?.elapsed || 0) + Math.max(0, now - (sample?.at ?? since.current))) / 1000)
       const quiet = sample ? Math.floor((sample.quiet + Math.max(0, now - sample.at)) / 1000) : 0
       const duration = Math.floor(elapsed / 60) + ' 分 ' + String(elapsed % 60).padStart(2, '0') + ' 秒'
@@ -210,14 +210,21 @@ window.__ModuleLoader__.load({
             'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': percent, 'aria-valuetext': count || undefined },
             h('span', { style: measured ? { width: (100 * bytes / total) + '%' } : undefined })),
           count && box('line', count, stage === 'upload' && hint('解压后')),
-          stage === 'windowsDownload' && hint('下载来源为 nodejs.org，完成后会核对 SHA-256。'),
+          stage === 'windowsDownload' && hint(attempt
+            ? '下载中断后正在重试（' + attempt + '/3），完成后会核对 SHA-256。'
+            : '下载来源为 nodejs.org，完成后会核对 SHA-256。'),
+          stage === 'windowsDownload' && offset > 0 && hint(full
+            ? '服务器返回了完整文件，核对已有内容后再写入剩余部分。'
+            : '从已保存的 ' + amount(offset) + ' 处继续下载。'),
           script && hint('文件大小 ' + amount(total) + '，等待 Windows 确认写入。'),
           info && hint(info),
           stage === 'upload' && offset > 0 && hint('已校验前 ' + amount(offset) + '，只传输剩余部分。'),
+          stage === 'upload' && alternate && hint('原续传文件仍被占用，已改用备用文件。'),
           retry && !offset && stage !== 'retry' && hint('连接曾中断，已触发自动复查。')),
         unavailable ? hint('暂时无法刷新进度，正在重试。连接请求仍在等待结果。')
           : quiet >= 15 && hint('已 ' + quiet + ' 秒没有新进度。' +
-            (stage === 'upload' && !script && bytes > offset && !retry
+            (stage === 'windowsDownload' && !(attempt >= 3) ? '读取超时后会自动重试。'
+              : stage === 'upload' && !script && bytes > offset && !retry
               ? '连续 30 秒未收到写入确认时，将自动复查并续传一次。' : '仍在等待响应。')))
     }
 
@@ -277,9 +284,17 @@ window.__ModuleLoader__.load({
         '确认 dsh Host 的系统、架构和执行权限。', '若下载或校验失败，请按部署指南核对固定版本和文件摘要。'],
       [/确认已|配置已变化|正在连接|没有绑定|打开一个 dsh|当前对话/, '连接状态已变化', '确认可能已过期，或当前对话与发起连接时不同。',
         '回到原对话，刷新状态并检查是否已连接。', '若已断开，重新发起连接并在两分钟内完成确认。'],
+      [/^Windows 直接下载中断/, 'Windows 下载中断', 'Windows 从 nodejs.org 获取文件时超时或连接中断，自动重试后仍未下载完成。',
+        '展开日志查看最后的下载字节数和重试次数。保持目录不变，重新连接即可继续下载。',
+        '若反复中断，请检查测试机的网络和代理，或在「编辑 → 高级设置 → 运行时来源」切换到「SSH 上传」。'],
+      [/^Windows 直接下载.*(?:校验失败|续传范围)/, '下载内容与预期不符', '下载的数据范围或文件摘要与预期不符，插件已停止安装。',
+        '检查测试机的网络代理，确认可以访问 nodejs.org。', '可在高级设置指定新的空目录重试，或改用「SSH 上传」。'],
+      [/^Windows 直接下载仍在使用/, '上次下载尚未结束', 'Windows 仍在写入同一目录中的下载文件。',
+        '请勿删除正在写入的文件。等待上次下载结束后，在同一目录重新连接。',
+        '也可在「编辑 → 高级设置 → 运行时来源」改用「SSH 上传」，使用独立的暂存文件。'],
       [/^Windows 直接下载/, 'Windows 直接下载失败', '目标机需要能通过 HTTPS 访问 nodejs.org，下载的文件必须与插件指定的版本及校验值一致。',
         '检查 Windows 的网络、系统时间和安装目录写入权限。', '若目标机无法联网，请在高级设置中改用「SSH 上传」。'],
-      [/续传文件仍被占用/, '上次上传尚未释放文件', 'Windows 仍在使用同一份续传文件，插件会保留它并停止写入。',
+      [/续传文件仍被占用/, '上次上传尚未释放文件', '原续传文件和备用文件都被占用，插件已停止写入并保留两个文件。',
         '请稍后重新连接，避免同时向同一目录上传。', '也可在高级设置中选择「Windows 直接下载」，它使用独立的临时文件。'],
       [/上传 node\.exe 时.*(?:SSH 已登录|传输中断|没有收到写入确认)|运行时上传中断/, '运行时传输中断', '已通过 SSH 登录，尚未确认 node.exe 完整写入。连接可能在传输或返回结果时中断。',
         '展开日志查看中断阶段和 Windows 最后报告的写入字节数。密钥交换警告本身无法说明中断原因。',

@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
 import { mkdtemp, readFile, writeFile, readdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -151,6 +153,28 @@ test('an occupied partial after an interruption keeps both failures in the diagn
   assert.equal(calls,3)
 })
 
+test('a busy primary uses a fixed backup, validates its prefix and fits a long Windows path', async () => {
+  const bytes = Buffer.from('abcdef')
+  const runnerDir = 'D:\\' + '测'.repeat(177)
+  for (const length of [0,3]) {
+    const events = []
+    const send = createTransport(base, {getRuntime:async()=>bytes,
+      run:async(t,cmd,data,sig,timeout,limit,emit)=>{
+        if (cmd.endsWith('-Command -')) return output('DSH_PLAN x64 custom 100 ALT' +
+          (length ? ' 3 ' + sha256(bytes.subarray(0,3)) : ''))
+        if (typeof data !== 'function') return ready()
+        assert.match(script(cmd),/\.alt\.part'/)
+        assert.ok(cmd.length < 7900)
+        const block = singleBlock(data,emit,bytes.length)
+        assert.deepEqual(block.bytes,bytes.subarray(length))
+        return block.reply
+      }
+    })
+    await send({...host,runnerDir},open,undefined,signal,undefined,(stage,info)=>events.push({stage,...info}))
+    assert.ok(events.some(e=>e.stage==='upload' && e.alternate && e.offset===length))
+  }
+})
+
 test('direct download is opt-in, pins the architecture and hash, and sends scripts over SSH', async () => {
   const events = []
   const calls = []
@@ -187,6 +211,101 @@ test('direct download integrity failure stops deployment without a silent fallba
   } })
   await assert.rejects(send({...host,runtimeSource:'windows'},open,undefined,signal),/Windows 直接下载.*校验失败/)
   assert.equal(calls,2)
+})
+
+test('Windows direct download recovers a stalled read and checks Range, full responses and the final hash',
+  { skip: process.platform !== 'win32', timeout: 60000 }, async t => {
+    const dir = await home()
+    const payload = Buffer.concat([Buffer.alloc(65536,11),Buffer.alloc(120003,42)])
+    const pinned = 'd702daa815eabbff763c7d3808e235cf031cf2ca70211b56847bc72f51e240e5'
+    const requests = [], events = []
+    let mode = 'stall'
+    const server = createServer((req,res) => {
+      requests.push(req.headers.range)
+      if (mode === 'stall' && !req.headers.range) {
+        res.writeHead(200, { 'Content-Length': payload.length })
+        res.write(payload.subarray(0,65536))
+        return // force a real HttpWebRequest.Read timeout
+      }
+      if (mode === 'whole') return res.end(payload)
+      const start = mode === 'wrong' ? 65535 : 65536
+      res.writeHead(206, {
+        'Content-Length': payload.length - start,
+        'Content-Range': 'bytes ' + start + '-' + (payload.length - 1) + '/' + payload.length
+      })
+      res.end(payload.subarray(start))
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server,'listening')
+    t.after(() => { server.close(); server.closeAllConnections() })
+    const endpoint = 'http://127.0.0.1:' + server.address().port + '/node.exe'
+    const send = createTransport(dir, { getRuntime: () => assert.fail('unexpected Linux download'),
+      run(target, cmd, data, sig, timeout, limit, emit) {
+        if (!cmd.endsWith('-Command -')) return ready() // never execute the fixture
+        if (!data.includes('HttpWebRequest')) return output('DSH_PLAN x64 custom 100')
+        const fixture = data.replace('https://nodejs.org/dist/v24.22.1/win-x64/node.exe',endpoint)
+          .replace(pinned,sha256(payload)).replace('ReadWriteTimeout = 30000','ReadWriteTimeout = 600')
+        assert.ok(fixture.includes(endpoint) && !fixture.includes('nodejs.org'))
+        return new Promise((resolve,reject) => {
+          const child = execFile(process.env.ComSpec,['/d','/c',cmd],{
+            cwd: dir, windowsHide:true, encoding:'buffer', timeout:12000, signal:sig
+          },(err,stdout,stderr) => err ? reject(sshFailure(target,err,stderr,stdout)) : resolve({stdout,stderr}))
+          child.stdout.on('data',emit)
+          child.stdin.on('error',()=>{})
+          child.stdin.end(fixture)
+        })
+      }
+    })
+    const connect = runnerDir => send({...host,runnerDir,runtimeSource:'windows'},open,undefined,signal,
+      undefined,(stage,info)=>events.push({stage,...info}))
+    await connect(dir)
+    assert.deepEqual(requests,[undefined,'bytes=65536-'])
+    assert.ok(events.some(e=>e.attempt===1 && e.offset===65536))
+    assert.deepEqual(await readFile(join(dir,'node.exe')),payload)
+    const saved = await home(), partial = join(saved,'.dsh-download-' + pinned.slice(0,16) + '.part')
+    await writeFile(partial,payload.subarray(0,65536))
+    mode = 'wrong'
+    await assert.rejects(connect(saved),/不匹配的续传范围/)
+    assert.deepEqual(await readFile(partial),payload.subarray(0,65536))
+    mode = 'whole'
+    await connect(saved)
+    assert.ok(events.some(e=>e.full))
+    assert.deepEqual(await readFile(join(saved,'node.exe')),payload)
+    assert.deepEqual(requests.slice(2),['bytes=65536-','bytes=65536-'])
+    const corrupt = await home(), partName = '.dsh-download-' + pinned.slice(0,16) + '.part'
+    const unexpected = Buffer.alloc(65536,99)
+    await writeFile(join(corrupt,partName),unexpected)
+    await assert.rejects(connect(corrupt),/校验失败/)
+    assert.deepEqual(await readFile(join(corrupt,partName)),unexpected)
+    assert.deepEqual(await readdir(corrupt),[partName])
+    // A disconnect after the last write can leave a complete, uninstalled file.
+    const complete = await home()
+    await writeFile(join(complete,partName),payload)
+    const before = requests.length
+    await connect(complete)
+    assert.equal(requests.length,before)
+    assert.deepEqual(await readFile(join(complete,'node.exe')),payload)
+  })
+
+test('direct read retries are bounded and cancellation during backoff stops the next request', async () => {
+  for (const cancel of [true,false]) {
+    const ctrl = new AbortController()
+    let calls = 0
+    const send = createTransport(base,{run:async (t,cmd,data,sig,timeout,limit,emit)=>{
+      if (++calls===1) return output('DSH_PLAN x64 user 100')
+      emit(Buffer.from('DSH_TOTAL 90000\r\nDSH_BYTES 65536\r\n'))
+      throw sshFailure(t,{code:1},Buffer.from('DSH_READ timeout'))
+    }})
+    await assert.rejects(send({...host,runtimeSource:'windows'},open,undefined,ctrl.signal,undefined,(_,info)=>{
+      if (cancel && info?.attempt===1) ctrl.abort()
+    }),err=>{
+      if (cancel) return err.name==='AbortError'
+      assert.match(err.message,/Windows 直接下载中断/)
+      assert.match(err.diagnostic,/65536 \/ 90000 字节，已自动重试 3 次/)
+      return true
+    })
+    assert.equal(calls,cancel?2:5)
+  }
 })
 
 test('invalid resume offsets and mismatched prefixes cannot start a write', async () => {
@@ -280,7 +399,8 @@ test('only a trusted, authenticated read-only probe can trigger a deployment', a
     await assert.rejects(send(host, open, undefined, signal), err => err.diagnostic.includes(issue))
     assert.equal(count, 1)
   }
-  for (const plan of ['DSH_PLAN x86 user 111','DSH_PLAN x64 custom 111','DSH_PLAN x64 legacy 111','banner\nDSH_PLAN x64 user 111']) {
+  for (const plan of ['DSH_PLAN x86 user 111','DSH_PLAN x64 custom 111','DSH_PLAN x64 legacy 111',
+    'DSH_PLAN x64 user 000 ALT','DSH_PLAN x64 user 100 ALT2','banner\nDSH_PLAN x64 user 111']) {
     const send = createTransport(base, { run: async () => output(plan), getRuntime: () => assert.fail() })
     await assert.rejects(send(host, open, undefined, signal), /检测结果异常/)
   }
@@ -394,7 +514,7 @@ test('real Windows PowerShell repairs a failed transfer in a custom directory, r
           corrupt = false
         }
         const child = execFile(process.env.ComSpec, ['/d','/c',cmd], {
-          cwd:dir, env, encoding:'buffer', windowsHide:true, timeout:30000, signal
+          cwd:dir, env, encoding:'buffer', windowsHide:true, timeout:60000, signal
         }, (err,stdout,stderr) => {
           if (cut) return reject(lost())
           if (err) return reject(sshFailure(t,err,stderr))
