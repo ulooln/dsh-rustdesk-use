@@ -6,86 +6,100 @@ const never = '此对话的审批策略为 never，dsh 不会弹出逐次确认�
 const askHint = '需要逐次确认时，请在 dsh 中选择支持审批的模式，例如「工作区内修改」。'
 const readonly = '只读模式仅允许无参数 vm_status 查看本地连接状态。'
 
-// One instance per verified connection. Neither settings nor authorizations
-// are host properties. Browser revisions never appear in the tool response.
-export function connectionAccess(sessions, policyOf) {
-  const states = new Map()
+// The verified workspace link owns one setting and one grant. Neither follows
+// a host profile, a session ID nor the chat that originally opened the panel.
+export function connectionAccess(sessions, policyOf, signal) {
+  const setting = (mode = 'follow', granted = false) => ({ mode, granted, revision: randomUUID() })
+  let state = setting()
+  signal.addEventListener('abort', () => { state = setting() }, { once: true })
 
-  function reset(id, mode = 'follow', grant = null) {
-    const next = { mode, grant, owner: mode === 'workspace' ? sessions.get(id) : null, revision: randomUUID() }
-    states.set(id, next)
-    return next
+  // Only invalidate in-flight operations from the affected caller. A policy
+  // change or disposal must not revoke or widen the other chats' access.
+  const changes = new WeakMap()
+  function invalidate(session) {
+    changes.set(session, Symbol())
   }
 
-  function invalidate(id) {
-    const state = states.get(id)
-    if (state) reset(id, state.mode === 'workspace' ? 'follow' : state.mode)
-  }
-
-  function evaluate(id, session) {
+  function evaluate(session) {
     let host
     try { if (session) host = policyOf?.(session) }
-    catch { /* Custom hosts can lack the permission projection. Never infer a grant. */ }
+    catch { /* A missing host projection cannot qualify for unattended access. */ }
     const { policy = 'unknown', preset = 'unknown', sandbox = 'unknown' } = host ?? {}
-    let state = states.get(id) ?? reset(id)
-    const live = session != null && session.id === id && sessions?.get(id) === session &&
-      session.header?.origin !== 'subagent'
-    const full = live && preset === 'danger-full-access' && sandbox === 'danger-full-access' && policy === 'never'
-    const canWorkspace = full || (live && preset === 'workspace-write' && sandbox === 'workspace-write' && policy === 'ask')
-    if (state.owner && (state.owner !== session || !canWorkspace)) state = reset(id)
-    const canGrant = state.mode === 'follow' && full
-    if (state.grant && (!canGrant || state.grant !== session)) state = reset(id, state.mode)
+    const { mode, granted } = state
+    const full = preset === 'danger-full-access' && sandbox === 'danger-full-access' && policy === 'never'
+    const writable = ['workspace-write', 'danger-full-access'].includes(sandbox) &&
+      ['ask', 'never'].includes(policy) && preset !== 'read-only'
+    // Only a live main chat can initiate a grant. Tool calls are already bound
+    // by workspaceOf(), including side chats absent from the main session list.
+    const main = !signal.aborted && !!session?.id && session.header?.origin !== 'subagent'
+    const canGrant = main && mode === 'follow' && !granted && full
+    const canWorkspace = main && (full || (preset === 'workspace-write' && sandbox === 'workspace-write' && policy === 'ask'))
 
     let effect = 'prompt', message = '每次远程操作都需要 dsh 批准。'
-    if (state.mode === 'readonly' || sandbox === 'read-only' || preset === 'read-only') {
+    if (signal.aborted) {
+      effect = 'blocked'
+      message = '连接已关闭，工作区授权已失效。请断开后重新连接。'
+    } else if (mode === 'readonly' || sandbox === 'read-only' || preset === 'read-only') {
       effect = 'blocked'
       message = readonly
-    } else if (state.mode === 'workspace') {
-      effect = 'workspace'
-      message = '工作区内操作免审批。Windows 沙箱限制写入和删除，允许私有临时目录，不限制读取和联网。' +
-        (policy === 'never' ? 'never 禁止区外审批，请切换到支持审批的会话模式。' : '区外写入需单次审批。')
-    } else if (state.grant) {
+    } else if (granted && full) {
       effect = 'authorized'
-      message = '当前对话已授权本次连接，可执行命令、传输文件和查询任务。'
+      message = '当前对话可执行任意 PowerShell 命令、传输文件和查询任务。'
+    } else if (mode === 'workspace' || granted) {
+      // The grant is shared, but a less privileged caller cannot borrow
+      // the granting chat's full-access preset or its one-off approvals.
+      if (writable) {
+        effect = 'workspace'
+        message = (granted ? '当前对话受 dsh 写入权限限制。' : '') +
+          '区内操作免审批。Windows 沙箱限制写入和删除，允许私有临时目录，不限制读取和联网。' +
+          (policy === 'never' ? 'never 禁止区外审批。' : '区外写入需单次审批。')
+      } else {
+        effect = 'blocked'
+        message = '无法确认当前对话的 dsh 写入权限，已停止远程操作。'
+      }
     } else if (policy === 'never') {
       effect = 'blocked'
       message = never + (canGrant
-        ? '请在「RustDesk 连接 → 远程操作权限」中手动授权本次连接。'
-        : full ? '请选「跟随会话」后手动授权，或使用「工作区操作」。' : askHint)
+        ? '请在「RustDesk 连接 → 远程操作权限」中为工作区授权本次连接。'
+        : mode === 'follow' ? '请从同一工作区的主对话设置远程操作权限。' : askHint)
     } else if (policy !== 'ask') {
       message = '无法确认会话权限。每次操作仍须由 dsh 批准。'
     }
-    return { state, info: { mode: state.mode, policy, preset, effect, message, canGrant: canGrant && !state.grant, canWorkspace } }
+    return { scope: 'workspace', mode, granted, policy, preset, effect, message, canGrant, canWorkspace }
   }
 
-  function describe(id, session, sidebar) {
-    const { state, info } = evaluate(id, session)
+  function describe(session, sidebar = false) {
+    const info = evaluate(session)
     return sidebar ? { ...info, revision: state.revision } : info
   }
 
-  function change(id, { revision, setting }) {
+  function change(id, { revision, setting: action, scope }) {
+    // An old browser may still display beta.16's single-chat consent text.
+    if (scope !== 'workspace') throw new Error('远程操作权限现由整个工作区共享，请刷新网页后重新确认。')
+    if (signal.aborted || revision !== state.revision) throw new Error(stale)
     const session = sessions?.get(id)
-    const { state, info } = evaluate(id, session)
-    if (revision !== state.revision) throw new Error(stale)
-    if (setting === 'grant') {
-      if (!info.canGrant || state.grant) throw new Error('仅当前使用「完全权限」且审批策略为 never 的主对话可授权本次连接。')
-      reset(id, 'follow', session)
-    } else if (setting === 'revoke') {
-      invalidate(id)
+    if (!session || session.id !== id) throw new Error('无法确认发起设置的对话，请在工作区主对话中刷新后重试。')
+    const info = evaluate(session)
+    if (action === 'grant') {
+      if (!info.canGrant) throw new Error('仅当前使用「完全权限」且审批策略为 never 的主对话可授权本次连接。')
+      state = setting('follow', true)
+    } else if (action === 'revoke') {
+      if (!state.granted) throw new Error(stale)
+      state = setting()
     } else {
-      if (!modes.includes(setting)) throw new Error('无效的远程操作权限。')
-      if (setting === 'ask' && info.policy === 'never') throw new Error(never + askHint)
-      if (setting === 'workspace' && !info.canWorkspace) throw new Error('当前对话不支持工作区操作。')
-      reset(id, setting)
+      if (!modes.includes(action)) throw new Error('无效的远程操作权限。')
+      if (action === 'ask' && info.policy === 'never') throw new Error(never + askHint)
+      if (action === 'workspace' && !info.canWorkspace) throw new Error('当前对话不支持工作区操作。')
+      state = setting(action)
     }
   }
 
   async function authorize(session, approval, request, outside) {
     request.signal.throwIfAborted()
-    const { state, info } = evaluate(session.id, session)
+    const selected = state
+    const version = changes.get(session)
+    const info = evaluate(session)
     if (info.effect === 'blocked') throw new Error(info.message)
-    // An explicit connection grant is only applicable to this live, full-access
-    // session. A refusal or failure from DSH is always final for the operation.
     const workspace = info.effect === 'workspace'
     if (workspace && outside && info.policy !== 'ask') throw new Error(never + '本次操作超出工作区。' + askHint)
     if (info.effect === 'prompt' || (workspace && outside)) {
@@ -96,9 +110,9 @@ export function connectionAccess(sessions, policyOf) {
     }
     function recheck() {
       request.signal.throwIfAborted()
-      const current = evaluate(session.id, session)
-      if (current.state !== state || current.info.effect !== info.effect ||
-          current.info.policy !== info.policy || current.info.preset !== info.preset)
+      const current = evaluate(session)
+      if (state !== selected || changes.get(session) !== version || current.effect !== info.effect ||
+          current.policy !== info.policy || current.preset !== info.preset)
         throw new Error(stale)
     }
     return { recheck, confined: workspace && !outside, canAsk: info.policy === 'ask' }

@@ -138,12 +138,12 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     for (const [id, link] of pending) if (link.target.name === key && link !== keep) detach(id)
   }
 
-  function status(id, sessionId, session, sidebar = false) {
+  function status(id, session, sidebar = false) {
     const l = links.get(id)
     if (!l) return null
     const { name, port, exchangeDir } = l.target
     return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname, runner: l.runner,
-      access: l.access.describe(sessionId, session, sidebar),
+      access: l.access.describe(session, sidebar),
       windows: l.machine.release, arch: l.machine.arch, root: l.machine.root,
       automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError,
       ...(sidebar && l.lastDiagnostic ? { lastDiagnostic: l.lastDiagnostic } : {}), lastJob: l.lastJob }
@@ -215,7 +215,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     } else await checkTarget(target)
     signal.throwIfAborted()
     Object.assign(link, { machine: meta, runner: reply.runner, verifiedAt: Date.now(),
-      access: connectionAccess(sessions, policyOf) })
+      access: connectionAccess(sessions, policyOf, abort.signal) })
     managed?.signal.addEventListener('abort', () => {
       link.lastError = managed.error()
       link.lastDiagnostic = managed.diagnostic?.()
@@ -327,10 +327,10 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       const link = links.get(id)
       if (!id || id !== body.expectedWorkspaceId || !link || link.abort.signal.aborted)
         throw new Error('连接已变化，请刷新状态后再设置远程操作权限。')
-      if (body.setting === 'workspace' && link.target.runnerDir && link.machine.root) {
+      if (['workspace', 'grant'].includes(body.setting) && link.target.runnerDir && link.machine.root) {
         const rel = win32.relative(link.machine.root, link.target.runnerDir)
         if (!win32.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..\\'))
-          throw new Error('请先将 Windows 运行器目录移到 Windows 工作区之外，再启用工作区操作。')
+          throw new Error('请先将 Windows 运行器目录移到 Windows 工作区之外，再设置工作区授权。')
       }
       link.access.change(sessionId, body)
     } else if (action === 'disconnect') {
@@ -351,7 +351,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       exchangeDir: join(homedir(), 'vm-exchange') }, hosts: Object.keys(table).map(k => {
       const t = profile(targetFor(table, k))
       return { ...t, peer: rustdeskPeer(t) }
-    }), active: status(id, sessionId, sessions?.get(sessionId), true) }
+    }), active: status(id, sessions?.get(sessionId), true) }
   }
 
   async function tool(op, args, exec, approval) {
@@ -361,7 +361,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     const id = workspace?.id
     const l = links.get(id)
     if (!l) throw new Error('当前 dsh 工作区没有绑定远程主机。请从左侧栏的「RustDesk 连接」选择主机，禁止改为在本机执行。')
-    if (op === 'status' && !args.job) return status(id, session.id, session)
+    if (op === 'status' && !args.job) return status(id, session)
     if (l.abort.signal.aborted) throw new Error('自动隧道已关闭，请断开后重新连接。')
     const { target: t, project } = l
     const signal = AbortSignal.any([exec.signal, l.abort.signal, shutdown.signal])
@@ -393,7 +393,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       if (!['exchange', 'workspace'].includes(base)) throw new Error('无效的本地文件目录。')
       // Both endpoints are owner-selected roots. Never resolve arbitrary model
       // input to decide scope. Pin the canonical base through approval and I/O.
-      const access = l.access.describe(session.id, session)
+      const access = l.access.describe(session)
       if (access.effect === 'blocked') throw new Error(access.message)
       if (base === 'workspace' || access.effect === 'workspace') {
         const root = await realpath(workspace.path)
@@ -467,8 +467,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     return res
   }
 
-  function invalidateAccess(sessionId) {
-    for (const link of links.values()) link.access.invalidate(sessionId)
+  function invalidateAccess(session) {
+    for (const link of links.values()) link.access.invalidate(session)
   }
 
   return { ui, tool, invalidateAccess, dispose() {

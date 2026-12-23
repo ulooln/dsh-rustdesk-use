@@ -128,7 +128,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.16.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.17.tgz"
 ```
 
 ### 检查侧栏入口
@@ -138,7 +138,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.16`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.17`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -163,11 +163,11 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ### 远程操作权限
 
-连接后在 **RustDesk 连接 → 远程操作权限** 中选择。每个对话分别设置，断开或重启后回到「跟随会话」。无参数 `vm_status` 只看本地状态，返回的 `access` 包含当前模式、dsh 策略和生效结果。只读会话、宿主的工具限制和审批拒绝始终有效。
+连接后在 **RustDesk 连接 → 远程操作权限** 中选择。权限设置仅保留在当前 dsh 工作区的本次连接中，断开或重启后回到「跟随会话」。无参数 `vm_status` 只看本地状态。`access.scope` 为 `workspace`，`granted` 表示是否已为本次连接明确授权，`effect` 表示实际调用者当前能做什么。只读会话、宿主的工具限制和审批拒绝始终有效。
 
 | 面板选项 | 当前对话能做什么 |
 | --- | --- |
-| 跟随会话（默认） | 支持审批时通过 dsh 审批每次操作。在「完全权限 + never」的主对话可主动选择「授权本次连接」并核对账户、路径后确认。未授权前无法执行。 |
+| 跟随会话（默认） | 支持审批时通过 dsh 审批每次操作。在「完全权限 + never」主对话中点击「授权本次连接」，核对工作区、主机和账户后确认。该工作区内的完全权限对话都可直接使用。 |
 | 工作区操作 | 选择 dsh「工作区内修改 + ask」时，区内操作免逐次审批，区外操作按次申请。完全权限主对话也可以选择此项，`never` 下区外操作会被拒绝。 |
 | 只读 | 仅允许无参数 `vm_status`，不查询远端任务。 |
 | 逐次确认 | 命令、传输和远端任务查询都交给 dsh 审批。`never` 会直接拒绝审批请求，因此该选项禁用。 |
@@ -178,7 +178,9 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 首次执行受限命令时，插件自动通过 SSH 部署并校验沙箱组件，无需安装 Windows Sandbox、dsh 或系统服务。Linux 主控端首次下载 Koffi 需要 `tar` 和访问 `registry.npmjs.org` 的能力，也可[提前准备缓存](../THIRD_PARTY.md)。已核验的旧版运行器会保留，必要时并排补充新版脚本。运行器目录应位于 Windows 工作区之外。组件不可用时停止，不会自动放宽权限。
 
-**授权本次连接**会允许此对话执行任意 Windows PowerShell 命令、传输文件和读取任务结果。其他对话不会继承。撤销、切换权限、会话释放或断开都会使授权失效。已提交的远端进程仍可能继续运行。
+**授权范围**包括同一 dsh 工作区的现有对话、新对话和支持工具调用的侧聊。无需在侧聊中再打开面板。完全权限对话可以执行任意 Windows PowerShell 命令、传输文件和查询任务。工作区写入受限的对话继续使用沙箱，区外操作按调用者的审批策略处理。单次批准只用于发起申请的那次操作。只读对话保持只读。无法确认写入权限时不自动放行。
+
+**撤销授权**对整个工作区生效。从其他同区对话点击「撤销授权」、切换远程操作模式或断开连接都会清除旧授权。切换对话、关闭发起授权的对话或更改某个对话的 dsh 权限不会清除其他对话的授权。重连同一主机也需重新授权。已提交的远端进程仍可能继续运行。
 
 ## 5. 工作区和断开
 

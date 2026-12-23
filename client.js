@@ -288,7 +288,7 @@ window.__ModuleLoader__.load({
         '确认两端使用相同的公共或自建服务器。', '自建服务请核对 hbbs 地址和服务器公钥。跟随客户端时确认本机能读取网络设置。'],
       [/rdcli|自动隧道需要 Linux|自动配置登录密钥需要 Linux/i, '主控端组件不可用', '自动连接依赖 Linux 环境和对应架构的工具，下载或执行权限可能受限。',
         '确认 dsh Host 的系统、架构和执行权限。', '若下载或校验失败，请按部署指南核对固定版本和文件摘要。'],
-      [/远程操作权限|审批策略|授权本次连接|连接已变化/, '检查当前对话的权限', '同一工作区中的对话共享连接，每个对话分别授权。never 会阻止逐次审批。',
+      [/远程操作权限|审批策略|授权本次连接|连接已变化/, '检查工作区授权', '同一工作区的对话共享本次连接的授权。实际操作仍受各自的 dsh 权限限制，never 会阻止逐次审批。',
         '刷新状态并核对当前对话的 dsh 权限模式。', '需要逐次审批时，请切换到「工作区内修改」等支持审批的模式。'],
       [/确认已|配置已变化|正在连接|没有绑定|dsh 工作区/, '检查工作区连接', '同一 dsh 工作区中的对话共用连接。首次登录或指纹确认只能在发起连接的对话中完成。',
         '核对当前工作区，刷新状态并检查是否已连接。', '如需切换主机，请在原工作区断开，再重新连接。'],
@@ -491,26 +491,29 @@ window.__ModuleLoader__.load({
       }, [])
       return h('dialog', { ref, className: 'panel trust', 'aria-label': '授权本次连接',
         onCancel: e => { e.preventDefault(); cancel() } },
-        box('admin-warning', h('strong', null, '允许此对话直接操作 Windows？'),
-          '授权后，此对话可以用下方账户执行任意 PowerShell 命令、传输文件及读取任务结果，期间不会逐次弹窗。'),
+        box('admin-warning', h('strong', null, '为整个工作区授权本次连接？'),
+          '此工作区现有和新建的对话（包括侧聊）共享授权。完全权限对话可用下方账户执行任意 PowerShell 命令、传输文件及读取任务结果，无需逐次确认。'),
         h('dl', { className: 'facts' },
+          h('dt', null, 'dsh 工作区'), h('dd', null, workspace.title),
           h('dt', null, '主机'), h('dd', null, host.name + ' · ' + active.hostname),
           h('dt', null, 'Windows 用户'), h('dd', null, host.user),
           h('dt', null, '远端目录'), h('dd', null, active.root),
           h('dt', null, '本地工作区'), h('dd', null, workspace.path),
           h('dt', null, '本地交换目录'), h('dd', null, host.exchangeDir)),
-        hint('仅对当前对话和本次连接有效。断开或更改权限后失效，其他对话需要单独授权。请只对可信测试机授权。'),
+        hint('切换或关闭对话不会撤销授权。撤销、更换远程操作模式或断开连接后，整个工作区的授权失效。请确认此工作区中的对话和插件都可信。'),
         box('bar', button('取消', cancel, { autoFocus: true }), button('确认授权', confirm, { className: 'primary' })))
     }
 
     function RemoteAccess({ active, workspace, host, busy, run }) {
-      const { mode, policy, preset, effect, message, revision, canGrant, canWorkspace } = active.access
+      const { mode, policy, preset, effect, message, revision, canGrant, canWorkspace, granted, scope } = active.access
       const [review, setReview] = useState(false)
       const label = { 'danger-full-access': '完全权限', 'workspace-write': '工作区内修改',
         'read-only': '只读', auto: '自动审核', custom: '自定义', unknown: '权限未知' }[preset] || preset
-      const change = setting => run('access', { revision, setting })
+      if (scope !== 'workspace') return hint('请重启 dsh 并刷新页面以启用工作区共享授权。')
+      const change = setting => run('access', { revision, setting, scope })
       return box('access',
         box('line', h('strong', null, '远程操作权限'), h('small', { className: 'push' }, '当前对话 · ' + label + ' · ' + policy)),
+        hint(granted ? '本工作区已授权 · 所有对话共享，断开后失效。' : '此设置由本工作区的所有对话共享，包括侧聊。'),
         box('segment', ...[['follow', '跟随会话'], ['workspace', '工作区操作'], ['readonly', '只读'], ['ask', '逐次确认']].map(([id, text]) =>
           button(text, () => { if (mode !== id) change(id) }, { key: id, 'aria-pressed': mode === id,
             disabled: !!busy || (id === 'ask' && policy === 'never') || (id === 'workspace' && !canWorkspace),
@@ -518,7 +521,7 @@ window.__ModuleLoader__.load({
               : id === 'workspace' && !canWorkspace ? '需使用工作区内修改或完全权限的主对话' : undefined }))),
         h('small', { className: effect === 'authorized' ? 'ok' : undefined }, message),
         effect === 'workspace' && hint('首次运行命令会自动部署 dsh 写入沙箱。文件传输可用本地 dsh 工作区，区外交换目录需审批。'),
-        effect === 'authorized' ? button('撤销授权', () => change('revoke'), { disabled: !!busy, className: 'warn' })
+        granted ? button('撤销授权', () => change('revoke'), { disabled: !!busy, className: 'warn' })
           : canGrant && button('授权本次连接', () => setReview(true), { disabled: !!busy, className: 'primary' }),
         review && h(GrantDialog, { host, active, workspace, cancel: () => setReview(false),
           confirm: () => { setReview(false); change('grant') } }))
@@ -626,7 +629,13 @@ window.__ModuleLoader__.load({
           if (action === 'tunnel') setNote({ text: value.tunnel.note })
           if (action === 'disconnect') setNote({ text: active.automatic ? '已断开当前工作区的连接并关闭自动隧道。Windows 文件已保留。' : '已断开当前工作区的连接。请在 RustDesk 中关闭不再使用的手动隧道。' })
           if (action === 'list' && value.active) setKey(value.active.name)
-        } catch (err) { setNote({ error: true, text: err.message, diagnostic: err.diagnostic }) }
+        } catch (err) {
+          if (action === 'access') {
+            // Another tab may have changed the shared setting. Refresh, never replay.
+            try { receive(await api('list', sessionId)) } catch { /* keep the original error */ }
+          }
+          setNote({ error: true, text: err.message, diagnostic: err.diagnostic })
+        }
         finally { setBusy('') }
       }
       useEffect(() => {

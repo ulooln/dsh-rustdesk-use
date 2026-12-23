@@ -77,7 +77,7 @@ test('approval, disconnect and workspace isolation, no replay after SSH failure'
   vm.dispose()
 })
 
-test('main, sibling and detached side chats share a workspace, never their approvals', async t => {
+test('main, sibling and detached side chats share a workspace, one-off approvals stay with the caller', async t => {
   const workspaceRegistry = registry(['main','peer'], ['elsewhere'])
   const [first, second] = workspaceRegistry.list()
   const detached = new Map([
