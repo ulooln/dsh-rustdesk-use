@@ -30,13 +30,18 @@ ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -E sha256
 
 - **留空**时优先使用已有的 `%USERPROFILE%\DshVM\runtime`。如果该目录不存在，且旧版 `C:\DshVM` 有完整的三个文件，插件会核验后复用。新安装使用前者，普通账户通常可写。
 - **指定目录**时填写本地绝对路径，例如 `D:\测试 工具\DshVM`。请选择仅受信账户可写的专用目录，避免链接、共享网络路径和盘符根目录。不展开环境变量。修改位置后重新连接，旧文件会保留，工作区仍在 `%USERPROFILE%\DshVM\work`。
-- 自动连接与「连接已有隧道」均会在 SSH 身份验证后检查 `node.exe`、`runner.mjs` 和 `wire.mjs`。只有缺少 `node.exe` 才会由 Linux 主控端准备对应架构的 Node.js。插件压缩并通过 SSH 传输缺失项，先在同一目录验证临时文件的 SHA-256，再移动到最终位置。连接成功后，主机详情会显示运行器目录和部署状态。
+- 自动连接与「连接已有隧道」均会在 SSH 身份验证后检查 `node.exe`、`runner.mjs` 和 `wire.mjs`。只有缺少 `node.exe` 时才会使用选定的运行时来源。两个脚本始终通过 SSH 补传。文件先在同一目录核验 SHA-256，再移动到最终位置。
 - 若内容冲突，插件保留原文件并停止。换一个空目录或核对原文件后再连接。中断后重连将复查已完成的文件。插件不注册开机服务，不修改系统 PATH。手动预装可使用与插件相同的脚本和对应架构的官方 Node.js 22 或 24，非固定摘要的运行时需通过 Windows 的 OpenJS 签名检查。
 - **离线缓存**可在 Linux 端将[对应版本和架构](../THIRD_PARTY.md)的官方二进制文件放在插件数据目录 `bin/node-v24.22.1-win-x64.exe` 或 `bin/node-v24.22.1-win-arm64.exe`。默认目录为 `~/.dsh/rustdesk-use`。缓存仍会校验，Windows 无需下载运行时。
 
-在部署 `node.exe` 时，Windows 会在运行器目录写入 `.dsh-node-<摘要前缀>.part`。已登录的 SSH 会话在检查或传输过程中异常中断时，插件最多自动复查一次。若仍未完成，保留目录并重新连接即可。插件会核对暂存文件的长度和 SHA-256，并与 Linux 端已校验的运行时逐段比对。确认一致后只发送剩余部分，最后校验完整文件再改名。部分文件不会启动。若内容不匹配，原文件会保留，请改用新的专用空目录。
+### 选择运行时来源
 
-![设置带空格的 Windows 运行器目录](images/runner-dir.png)
+在 **RustDesk 连接 → 编辑 → 高级设置 → 运行时来源** 选择并保存，重新连接后生效。
+
+- **SSH 上传**是默认选项。Linux 端准备已校验的运行时，每块 32 KiB，压缩后通过同一个 SSH 会话传输。Windows 逐块写入 `.dsh-node-<摘要前缀>.part` 并确认。接收端就绪后，连续 30 秒没有新确认会中断本次上传。插件最多自动复查一次，核对已传长度和 SHA-256 后从确认过的位置续传。若上次进程还占用暂存文件，先短暂等待释放，仍被占用则停止。请勿在传输中删除或改写暂存文件。
+- **Windows 直接下载**适合测试机能访问 nodejs.org、通过隧道上传反复停住的情况。Windows 通过 HTTPS 下载固定版本和架构的官方 `node.exe`，核对插件内置的 SHA-256。此方式使用独立临时文件，不需要读取、删除或解锁旧的 `.part`。下载失败时可以手动切回 SSH 上传。插件不会自动切换来源。
+
+![主机高级设置中的运行器目录和 Windows 直接下载选项](images/runner-dir.png)
 
 ### 查看连接进度
 
@@ -44,7 +49,7 @@ ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -E sha256
 
 ![运行器上传进度，示例数据](images/connecting.png)
 
-- Linux 下载组件时显示已下载量。只在已知总大小时显示百分比。SSH 握手、压缩和启动等没有固定总量的步骤使用等待动画。
+- Linux 或 Windows 下载组件时显示下载方和已下载量。只在已知总大小时显示百分比。SSH 握手和启动等没有固定总量的步骤使用等待动画。
 - 上传 `node.exe` 时，进度来自 Windows 已写入的解压后字节数，包含本次续传前已校验的部分。百分比表示当前文件的进度。达到 100% 后仍需完成完整性校验、脚本部署和工作区启动，看到「已验证」后才可以开始测试。
 - 连续 15 秒没有新进度时，面板显示等待时长。进度查询暂时失败会自动重试，不会重新发起连接。关闭进度面板会暂停刷新，在同一对话重新打开即可继续查看。首次连接需要确认指纹或登录信息时，请保持面板打开。
 
@@ -121,7 +126,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.12.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.0-beta.13.tgz"
 ```
 
 ### 检查侧栏入口
@@ -131,7 +136,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.12`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.0-beta.13`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 

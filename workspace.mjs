@@ -15,7 +15,9 @@ function profile(t) {
   const serverMode = t.serverMode ?? 'default'
   const extra = serverMode === 'custom' ? { server: t.server, publicKey: t.publicKey } : {}
   const runnerDir = runnerDirectory(t.runnerDir)
-  return targetFor({ [name]: { rustdeskId, port, user, identityFile, exchangeDir, runnerDir, serverMode, ...extra } }, name)
+  const runtimeSource = t.runtimeSource ?? 'ssh'
+  if (!['ssh', 'windows'].includes(runtimeSource)) throw new Error('请选择有效的运行时来源。')
+  return targetFor({ [name]: { rustdeskId, port, user, identityFile, exchangeDir, runnerDir, runtimeSource, serverMode, ...extra } }, name)
 }
 
 export function createWorkspace(home, { send = createTransport(home), tunnel = openTunnel, manage = startManaged,

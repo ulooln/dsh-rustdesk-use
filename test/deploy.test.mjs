@@ -20,6 +20,19 @@ const output = text => ({ stdout: Buffer.from(text), stderr: Buffer.alloc(0) })
 const ready = () => output(encode({ state: 'ready', os: 'Windows', hostname: 'lab' }))
 const script = cmd => Buffer.from(cmd.split(' ').at(-1), 'base64').toString('utf16le')
 
+function frameData(frame) {
+  assert.equal(frame.readUInt32LE(0),frame.length - 4)
+  return gunzipSync(frame.subarray(4))
+}
+
+function singleBlock(send, emit, size) {
+  let bytes
+  send({ write(frame) { bytes = frameData(frame) }, end() {} })
+  const reply = 'DSH_READY\r\nDSH_BYTES ' + size + '\r\nDSH_INSTALLED\r\n'
+  emit(Buffer.from(reply))
+  return { bytes, reply: output(reply) }
+}
+
 function lost(status = -1) {
   return sshFailure(host, { code: 255 }, Buffer.from([
     'debug1: identity file /private/testkey type 3',
@@ -56,21 +69,124 @@ test('interrupted upload rechecks the prefix, sends only the suffix or accepts a
     const uploads = []
     const send = createTransport(base, {
       getRuntime: async () => bytes,
-      run: async (t, cmd, data) => {
+      run: async (t, cmd, data, sig, timeout, limit, emit) => {
         if (cmd.endsWith('-Command -')) {
           if (++probes === 1) return output('DSH_PLAN x64 user 100')
           return output(complete ? 'DSH_PLAN x64 user 000' : 'DSH_PLAN x64 user 100 3 ' + sha256(bytes.subarray(0,3)))
         }
         if (script(cmd).includes('ProcessStartInfo')) return ready()
-        uploads.push(gunzipSync(data).toString())
+        const block = singleBlock(data,emit,6)
+        uploads.push(block.bytes.toString())
         if (uploads.length === 1) throw lost()
-        return output('DSH_BYTES 6\r\nDSH_INSTALLED\r\n')
+        return block.reply
       }
     })
     assert.equal((await send(host, open, undefined, signal)).meta.state, 'ready')
     assert.equal(probes, 2)
     assert.deepEqual(uploads,complete ? ['abcdef'] : ['abcdef','def'])
   }
+})
+
+test('a stall at 65536 bounds the send window and resumes from a verified prefix', {timeout:3000}, async () => {
+  const bytes = Buffer.alloc(32768 * 12 + 37, 45)
+  let probes = 0, uploads = 0
+  const reports = []
+  const send = createTransport(base, {
+    idleMs: 40, getRuntime: async () => bytes,
+    run: async (target, cmd, input, sig, timeout, limit, emit) => {
+      if (cmd.endsWith('-Command -')) {
+        return output('DSH_PLAN x64 user 100' + (++probes === 1 ? '' : ' 65536 ' + sha256(bytes.subarray(0,65536))))
+      }
+      if (typeof input !== 'function') return ready()
+      assert.equal(timeout, 0)
+      const resume = ++uploads === 2
+      let written = resume ? 65536 : 0
+      const queue = []
+      input({ write: frame => queue.push(frameData(frame)), end() {} })
+      assert.equal(queue.length,1)
+      let reply = 'DSH_READY\r\n'
+      emit(Buffer.from(reply))
+      while (queue.length && (resume || written < 65536)) {
+        assert.ok(queue.length <= (resume ? 2 : 4))
+        const block = queue.shift()
+        assert.ok(block.length <= 32768)
+        assert.deepEqual(block,bytes.subarray(written,written+block.length))
+        written += block.length
+        const line = 'DSH_BYTES ' + written + '\r\n'
+        reply += line
+        emit(Buffer.from(line))
+      }
+      if (!resume) {
+        assert.equal(written,65536)
+        assert.equal(queue.length,4)
+        return new Promise((resolve,reject) => sig.addEventListener('abort', () => reject(sig.reason), {once:true}))
+      }
+      assert.equal(written,bytes.length)
+      return output(reply + 'DSH_INSTALLED\r\n')
+    }
+  })
+  const result = await send(host,open,undefined,signal,undefined,(stage,info)=>reports.push({stage,...info}))
+  assert.equal(result.meta.state,'ready')
+  assert.equal(uploads,2)
+  assert.equal(probes,2)
+  assert.equal(reports.filter(e=>e.stage==='retry').length,1)
+  assert.ok(reports.some(e=>e.offset===65536 && e.bytes===65536))
+})
+
+test('an occupied partial after an interruption keeps both failures in the diagnosis', async () => {
+  let calls = 0
+  const send = createTransport(base, { getRuntime: async () => Buffer.alloc(65536),
+    run: async t => {
+      calls++
+      if (calls===1) return output('DSH_PLAN x64 user 100')
+      if (calls===2) throw lost()
+      throw sshFailure(t, {code:1}, Buffer.from('DSH_BUSY'))
+    }
+  })
+  await assert.rejects(send(host,open,undefined,signal), err=>{
+    assert.match(err.message,/运行时上传中断.*续传文件仍被占用/)
+    assert.match(err.diagnostic,/首次尝试[\s\S]*上传 node\.exe[\s\S]*重新检查[\s\S]*DSH_BUSY/)
+    return true
+  })
+  assert.equal(calls,3)
+})
+
+test('direct download is opt-in, pins the architecture and hash, and sends scripts over SSH', async () => {
+  const events = []
+  const calls = []
+  const send = createTransport(base, { getRuntime: () => assert.fail('Linux download'),
+    run: async (t, cmd, data, sig, timeout, limit, emit) => {
+      if (calls.length === 0) {
+        calls.push('probe')
+        return output('DSH_PLAN arm64 user 111')
+      }
+      if (cmd.endsWith('-Command -')) {
+        calls.push('direct')
+        assert.match(data,/https:\/\/nodejs\.org\/dist\/v24\.22\.1\/win-arm64\/node\.exe/)
+        assert.match(data,/8bea91dc437fe01e7d92ef0efc6c9eaf654369aaba9b2d3e9841552ea7b95a00/)
+        assert.match(data,/AllowAutoRedirect = \$false/)
+        const reply = 'DSH_TOTAL 1000\r\nDSH_BYTES 750\r\nDSH_BYTES 1000\r\nDSH_VERIFY\r\nDSH_INSTALLED'
+        emit(Buffer.from(reply))
+        return output(reply)
+      }
+      if (script(cmd).includes('ProcessStartInfo')) { calls.push('launch'); return ready() }
+      calls.push(/Join-Path \$dir '([a-z.]+)'/.exec(script(cmd))[1])
+      return output('DSH_INSTALLED')
+    }
+  })
+  await send({...host,runtimeSource:'windows'},open,undefined,signal,undefined,(stage,info)=>events.push({stage,...info}))
+  assert.deepEqual(calls,['probe','direct','runner.mjs','wire.mjs','launch'])
+  assert.ok(events.some(e=>e.stage==='windowsDownload' && e.bytes===750 && e.total===1000))
+})
+
+test('direct download integrity failure stops deployment without a silent fallback', async () => {
+  let calls = 0
+  const send = createTransport(base, { getRuntime: () => assert.fail('Linux download'), run: async t => {
+    if (++calls===1) return output('DSH_PLAN x64 user 111')
+    throw sshFailure(t,{code:1},Buffer.from('DSH_HASH'))
+  } })
+  await assert.rejects(send({...host,runtimeSource:'windows'},open,undefined,signal),/Windows 直接下载.*校验失败/)
+  assert.equal(calls,2)
 })
 
 test('invalid resume offsets and mismatched prefixes cannot start a write', async () => {
@@ -176,13 +292,18 @@ test('fresh deployment, one missing script and lazy reuse of an existing legacy 
     const sent = []
     const send = createTransport(base, {
       getRuntime: async (_, arch) => { assert.equal(arch, 'arm64'); return Buffer.from('sample') },
-      run: async (t, cmd, data) => {
+      run: async (t, cmd, data, sig, timeout, limit, emit) => {
         if (cmd.endsWith('-Command -')) return output('DSH_PLAN ' + plan)
         const code = script(cmd)
         if (code.includes('DSH_INSTALLED')) {
           const name = /Join-Path \$dir '([a-z.]+)'/.exec(code)[1]
           sent.push(name)
           const expected = name === 'node.exe' ? Buffer.from('sample') : await readFile(new URL('../' + name, import.meta.url))
+          if (name === 'node.exe') {
+            const block = singleBlock(data,emit,expected.length)
+            assert.deepEqual(block.bytes,expected)
+            return block.reply
+          }
           assert.deepEqual(gunzipSync(data), expected)
           return output('DSH_INSTALLED')
         }
@@ -263,25 +384,36 @@ test('real Windows PowerShell repairs a failed transfer in a custom directory, r
       '8bea91dc437fe01e7d92ef0efc6c9eaf654369aaba9b2d3e9841552ea7b95a00'].includes(sha256(binary))
     const send = createTransport(dir, {
       getRuntime: async () => { downloads++; return binary },
-      run: (t, cmd, data) => new Promise((resolve, reject) => {
+      run: (t, cmd, data, signal, timeout, limit, emit) => new Promise((resolve, reject) => {
         // Only the pinned runtime has a resumable filename known to the probe.
-        const node = cmd.includes('-EncodedCommand ') && script(cmd).includes('DSH_BYTES')
-        if (node) sizes.push(data.length)
+        const node = typeof data === 'function'
+        if (node) sizes.push(0)
         const cut = node && pinned && sizes.length === 1
-        if (cut) data = data.subarray(0, 4000000)
         if (corrupt && cmd.includes('-EncodedCommand ') && script(cmd).includes("Join-Path $dir 'wire.mjs'")) {
           data = gzipSync(Buffer.from('corrupt'))
           corrupt = false
         }
         const child = execFile(process.env.ComSpec, ['/d','/c',cmd], {
-          cwd:dir, env, encoding:'buffer', windowsHide:true, timeout:30000
+          cwd:dir, env, encoding:'buffer', windowsHide:true, timeout:30000, signal
         }, (err,stdout,stderr) => {
           if (cut) return reject(lost())
           if (err) return reject(sshFailure(t,err,stderr))
           resolve({stdout,stderr})
         })
         child.stdin.on('error', () => {})
-        child.stdin.end(data)
+        if (emit) child.stdout.on('data',emit)
+        if (node) {
+          data({
+            get writableEnded() { return child.stdin.writableEnded },
+            write(frame) {
+              if (child.stdin.writableEnded) return
+              sizes[sizes.length - 1] += gunzipSync(frame.subarray(4)).length
+              if (cut && sizes[0] > 4_000_000) child.stdin.end(frame.subarray(0, 12))
+              else child.stdin.write(frame)
+            },
+            end() { child.stdin.end() }
+          })
+        } else child.stdin.end(data)
       })
     })
     await assert.rejects(send(target, open, undefined, signal), /校验失败/)
@@ -292,7 +424,7 @@ test('real Windows PowerShell repairs a failed transfer in a custom directory, r
     const { runner } = await send(target, open, undefined, signal)
     assert.equal(runner.installed,false)
     assert.equal(downloads, pinned ? 2 : 1)
-    if (pinned) assert.ok(sizes[1] < sizes[0] - 3000000)
+    if (pinned) assert.equal(sizes[1],binary.length - sizes[0] + 32768)
     const bytes = Buffer.from([0,255,10,13,0,128,250])
     await send(target,{...open,op:'push',remote:'unit.bin'},bytes,signal,runner)
     assert.deepEqual((await send(target,{...open,op:'pull',remote:'unit.bin'},undefined,signal,runner)).data,bytes)

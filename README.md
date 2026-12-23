@@ -6,7 +6,7 @@
 
 在 Linux 上用 DeepSeek Harness 开发，把需要原生 Windows 的构建和测试交给另一台机器。你可以留在同一个 dsh 对话里，把程序传过去，在 Windows 上运行，再把测试报告取回来。
 
-> **开发版 0.2.0-beta.12 · 实验性插件**
+> **开发版 0.2.0-beta.13 · 实验性插件**
 >
 > 适合在专用 Windows 测试机或可还原的虚拟机上试用。自动隧道还没有完成真实 Linux 到 Windows 的端到端验证。项目按需维护，暂不承诺持续更新、性能优化或长期兼容。
 
@@ -35,7 +35,7 @@ dsh plugin --profile web add "$PWD"
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-本次修订应输出 `0.2.0-beta.12`。重启对应的 dsh Web 服务，强制刷新网页。左侧栏的 **RustDesk 连接** 应在 **自动化任务** 下方。若未显示，参阅[安装检查](docs/setup.md#检查侧栏入口)。如果使用单独下载的新版 TGZ，将第一条命令中的 `"$PWD"` 换成该 TGZ 的绝对路径。
+本次修订应输出 `0.2.0-beta.13`。重启对应的 dsh Web 服务，强制刷新网页。左侧栏的 **RustDesk 连接** 应在 **自动化任务** 下方。若未显示，参阅[安装检查](docs/setup.md#检查侧栏入口)。如果使用单独下载的新版 TGZ，将第一条命令中的 `"$PWD"` 换成该 TGZ 的绝对路径。
 
 ### 已发布的 beta.1
 
@@ -59,7 +59,7 @@ dsh plugin --profile web add ./dsh-rustdesk-use-0.2.0-beta.1.tgz
 2. 打开一个 dsh 对话，选择左侧栏 **RustDesk 连接 → 添加主机**。核对服务器与高级设置，输入设备 ID 和密码后点击 **连接**。
 3. 首次连接时，对照目标主机[核实 SHA256 指纹](docs/setup.md#首次确认指纹)，点 **信任并连接**。插件会保存 SSH 主机公钥，后续自动校验。已登记的主机公钥发生变化时会停止连接。
 4. 如果现有密钥无法登录且服务器允许密码和公钥认证，按弹窗提示输入 Windows 用户名和密码，点击[配置密钥并连接](docs/setup.md#配置-windows-登录密钥)。之后使用专用密钥登录。插件不保存 Windows 密码，管理员共享授权需要单独确认。
-5. SSH 登录后，插件会检查并补齐运行器。要指定安装位置，在 **编辑 → 高级设置 → Windows 运行器目录** 填写例如 `D:\Tools\DshVM`，或留空[自动选择](docs/setup.md#运行器目录和自动部署)。首次下载由 Linux 端完成。核对返回的主机名、运行器和工作区后再测试。遇到红色报错时可点击 **查看原因**。
+5. SSH 登录后，插件会检查并补齐运行器。要指定安装位置，在 **编辑 → 高级设置 → Windows 运行器目录** 填写例如 `D:\Tools\DshVM`，或留空[自动选择](docs/setup.md#运行器目录和自动部署)。默认由 Linux 准备运行时并分块上传。如果 SSH 反复停传，可以在[运行时来源](docs/setup.md#选择运行时来源)中选择「Windows 直接下载」。核对返回的主机名、运行器和工作区后再测试。遇到红色报错时可点击 **查看原因**。
 
 > 用 vm_status 核对目标，用 vm_exec 在远端执行 `[Environment]::OSVersion.VersionString`，告诉我主机名、系统版本和退出码。如果失败就停下来，不要在本地重试。
 

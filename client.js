@@ -140,11 +140,13 @@ window.__ModuleLoader__.load({
       probe: [2, '正在检查 Windows 运行器', '核对系统架构、文件完整性和可续传的位置。'],
       retry: [2, '连接中断，正在重新检查', '即将核对 Windows 已接收的文件。'],
       cache: [3, '正在校验本地运行时', '检查 Linux 端缓存的 node.exe。'],
-      compress: [3, '正在压缩 node.exe', '准备通过 SSH 传输到 Windows。'],
+      windowsDownload: [3, 'Windows 正在直接下载 node.exe'],
       verify: [3, '正在校验 node.exe', '等待 Windows 确认完整文件的 SHA-256。'],
       launch: [4, '正在启动 Windows 运行器', '等待运行器返回主机信息和工作区。']
     }
     function amount(bytes, total) {
+      if (total >= 1048576 && bytes > 0 && bytes < 1048576)
+        return (bytes / 1024).toFixed(0) + ' KiB / ' + (total / 1048576).toFixed(1) + ' MiB'
       const scale = (total || bytes) >= 1048576 ? 1048576 : 1024
       const unit = scale === 1048576 ? ' MiB' : ' KiB'
       return (bytes / scale).toFixed(1) + (total ? ' / ' + (total / scale).toFixed(1) : '') + unit
@@ -190,8 +192,10 @@ window.__ModuleLoader__.load({
         : stage === 'upload' ? [3, (offset ? '正在续传 ' : '正在上传 ') + file] : phases[stage] || phases[fallback]
       const script = stage === 'upload' && file !== 'node.exe'
       const measured = !script && Number.isFinite(bytes) && total > 0
-      const percent = measured ? Math.floor(100 * bytes / total) : undefined
+      const percent = measured ? (bytes > 0 && bytes * 100 < total
+        ? Math.floor(10000 * bytes / total) / 100 : Math.floor(100 * bytes / total)) : undefined
       const count = stage === 'download' ? 'Linux 已下载 ' + amount(bytes, total)
+        : stage === 'windowsDownload' ? 'Windows 已下载 ' + amount(bytes, total)
         : script ? null : stage === 'upload' || stage === 'verify' ? 'Windows 已写入 ' + amount(bytes, total) : null
       return box('connecting',
         box('line', h('strong', null, name), h('small', { className: 'push' }, '已用 ' + duration)),
@@ -205,13 +209,16 @@ window.__ModuleLoader__.load({
           h('div', { className: 'meter', role: 'progressbar', 'aria-label': title,
             'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': percent, 'aria-valuetext': count || undefined },
             h('span', { style: measured ? { width: (100 * bytes / total) + '%' } : undefined })),
-          count && box('line', count, stage !== 'download' && hint('解压后')),
+          count && box('line', count, stage === 'upload' && hint('解压后')),
+          stage === 'windowsDownload' && hint('下载来源为 nodejs.org，完成后会核对 SHA-256。'),
           script && hint('文件大小 ' + amount(total) + '，等待 Windows 确认写入。'),
           info && hint(info),
           stage === 'upload' && offset > 0 && hint('已校验前 ' + amount(offset) + '，只传输剩余部分。'),
           retry && !offset && stage !== 'retry' && hint('连接曾中断，已触发自动复查。')),
         unavailable ? hint('暂时无法刷新进度，正在重试。连接请求仍在等待结果。')
-          : quiet >= 15 && hint('已 ' + quiet + ' 秒没有新进度，仍在等待响应。'))
+          : quiet >= 15 && hint('已 ' + quiet + ' 秒没有新进度。' +
+            (stage === 'upload' && !script && bytes > offset && !retry
+              ? '连续 30 秒未收到写入确认时，将自动复查并续传一次。' : '仍在等待响应。')))
     }
 
     function TrustDialog({ challenge, decide }) {
@@ -270,10 +277,14 @@ window.__ModuleLoader__.load({
         '确认 dsh Host 的系统、架构和执行权限。', '若下载或校验失败，请按部署指南核对固定版本和文件摘要。'],
       [/确认已|配置已变化|正在连接|没有绑定|打开一个 dsh|当前对话/, '连接状态已变化', '确认可能已过期，或当前对话与发起连接时不同。',
         '回到原对话，刷新状态并检查是否已连接。', '若已断开，重新发起连接并在两分钟内完成确认。'],
-      [/上传 node\.exe 时.*(?:SSH 已登录|传输中断)/, '运行时传输中断', '已通过 SSH 登录，尚未确认 node.exe 完整写入。连接可能在传输或返回结果时中断。',
+      [/^Windows 直接下载/, 'Windows 直接下载失败', '目标机需要能通过 HTTPS 访问 nodejs.org，下载的文件必须与插件指定的版本及校验值一致。',
+        '检查 Windows 的网络、系统时间和安装目录写入权限。', '若目标机无法联网，请在高级设置中改用「SSH 上传」。'],
+      [/续传文件仍被占用/, '上次上传尚未释放文件', 'Windows 仍在使用同一份续传文件，插件会保留它并停止写入。',
+        '请稍后重新连接，避免同时向同一目录上传。', '也可在高级设置中选择「Windows 直接下载」，它使用独立的临时文件。'],
+      [/上传 node\.exe 时.*(?:SSH 已登录|传输中断|没有收到写入确认)|运行时上传中断/, '运行时传输中断', '已通过 SSH 登录，尚未确认 node.exe 完整写入。连接可能在传输或返回结果时中断。',
         '展开日志查看中断阶段和 Windows 最后报告的写入字节数。密钥交换警告本身无法说明中断原因。',
         '保留原目录，重新连接。插件会核验已接收的部分，校验通过后续传。',
-        '若多次在同一位置中断，检查目标盘剩余空间和同一时间的 Windows OpenSSH 事件。'],
+        '若反复中断且测试机可以联网，进入「编辑 → 高级设置 → 运行时来源」改用「Windows 直接下载」。'],
       [/Windows 命令返回了 255|远端退出码 255/, 'Windows 命令返回了 255', 'SSH 已收到远端退出状态。日志中的阶段能区分运行器检查、文件写入和启动。',
         '先核对该阶段的 Windows 错误输出和 OpenSSH 事件。', '确认测试账户可以使用 PowerShell 并访问运行器目录。'],
       [/SSH 已登录/, 'SSH 登录后未收到完整结果', '已完成账户认证。SSH 会话可能在 Windows 执行命令或回传结果时中断。',
@@ -433,6 +444,12 @@ window.__ModuleLoader__.load({
         field('Windows 用户', 'user', 'dshtest')),
       field('Windows 运行器目录', 'runnerDir', '自动选择，或填写 D:\\Tools\\DshVM', { required: false, maxLength: 180 }),
       hint('留空时复用已有安装，首次部署到 %USERPROFILE%\\DshVM\\runtime。更换目录会保留原文件和测试工作区。'),
+      box('field', '运行时来源', box('segment',
+        button('SSH 上传', () => update({ runtimeSource: 'ssh' }), { 'aria-pressed': draft.runtimeSource !== 'windows' }),
+        button('Windows 直接下载', () => update({ runtimeSource: 'windows' }), { 'aria-pressed': draft.runtimeSource === 'windows' }))),
+      hint(draft.runtimeSource === 'windows'
+        ? '缺少 node.exe 时，由 Windows 从 nodejs.org 下载并校验。两个脚本仍通过 SSH 传输。'
+        : 'Linux 准备 node.exe，通过 SSH 分块上传并支持续传。测试机无需联网下载。'),
       field('Linux SSH 私钥路径', 'identityFile', '/home/dev/.ssh/dsh_win11'),
       field('Linux 文件交换目录', 'exchangeDir', '/home/dev/project/vm-exchange'),
       hint('请预先建立交换目录。首次连接可使用 Windows 账户密码自动配置登录密钥。已有密钥可在上方填写路径。'))),
@@ -579,6 +596,7 @@ window.__ModuleLoader__.load({
           ['RustDesk ID', t.rustdeskId],
           ['服务器', t.serverMode === 'custom' ? t.server : modes[t.serverMode]],
           ['Windows 用户', t.user], ['文件交换目录', t.exchangeDir],
+          ['运行时来源', t.runtimeSource === 'windows' ? 'Windows 直接下载' : 'SSH 上传'],
           ['Windows 运行器', here && active.runner ? active.runner.path + (active.runner.installed ? ' · 已部署' : ' · 已复用') : t.runnerDir || '自动选择']
         ]
         if (here) facts.push(['Windows', active.hostname + ' · ' + active.windows + ' · ' + active.arch],

@@ -7,7 +7,7 @@
 | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | 宿主提供工具注册、连接、审批和 React 环境。插件不捆绑宿主。 |
 | [RustDesk](https://github.com/rustdesk/rustdesk) | 用户另行安装客户端，负责被控端授权和手动隧道。插件不分发客户端。 |
 | [rdcli v0.2.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.2.0) | 自动模式在 Linux 主控端按需从上游获取独立进程。上游采用 [AGPL-3.0](https://github.com/4nkitd/rustdesk-cli/blob/v0.2.0/LICENSE)，见[对应源码](https://github.com/4nkitd/rustdesk-cli/tree/v0.2.0)。未随此仓库、插件包或 Windows 包分发。 |
-| [OpenSSH](https://www.openssh.com/) 和 [Node.js](https://nodejs.org/) | 主控端需有 OpenSSH 和 Node.js。Windows 端缺少 node.exe 时由 Linux 端下载、核验并通过 SSH 部署。仓库及标准脚本包不含二进制文件。 |
+| [OpenSSH](https://www.openssh.com/) 和 [Node.js](https://nodejs.org/) | 主控端需有 OpenSSH 和 Node.js。Windows 缺少 node.exe 时默认由 Linux 端通过 SSH 部署，也可选择让 Windows 直接下载并校验。仓库及标准脚本包不含二进制文件。 |
 
 ## 自动下载核对
 

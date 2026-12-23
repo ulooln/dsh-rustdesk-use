@@ -23,7 +23,7 @@ test('read progress concurrently, scoped to the pending session and cleared on a
       return { signal: sig, close() {}, error: () => '已断开' }
     },
     send: createTransport(dir, {
-      getRuntime: async () => Buffer.from('abcdef'),
+      getRuntime: async () => Buffer.concat([Buffer.from('ab'), Buffer.alloc(3 * 32768)]),
       run: async (_, cmd, input, sig, timeout, limit, emit) => {
         if (cmd.endsWith('-Command -')) {
           emit(Buffer.from('DSH_CHECKING\r\n'))
@@ -31,11 +31,12 @@ test('read progress concurrently, scoped to the pending session and cleared on a
         }
         if (emit) {
           // Partial lines, stale offsets and invalid markers cannot advance the bar.
-          emit(Buffer.from('DSH_BY'))
-          emit(Buffer.from('TES 4\r\nDSH_BYTES 3\nDSH_BYTES 7\nDSH_BYTES 5'))
+          input({ write() {}, end() {} })
+          emit(Buffer.from('DSH_READY\r\nDSH_BY'))
+          emit(Buffer.from('TES 32770\r\nDSH_BYTES 3\nDSH_BYTES 123456\nDSH_BYTES 65538'))
           uploading.resolve(emit)
           await finish.promise
-          return output('DSH_BYTES 4\r\nDSH_BYTES 5\r\nDSH_BYTES 6\r\nDSH_INSTALLED\r\n')
+          return output('DSH_READY\r\nDSH_BYTES 32770\r\nDSH_BYTES 65538\r\nDSH_BYTES 98306\r\nDSH_INSTALLED\r\n')
         }
         return output(encode({ state: 'ready', os: 'Windows', hostname: 'test' }))
       }
@@ -49,12 +50,12 @@ test('read progress concurrently, scoped to the pending session and cleared on a
   const { progress } = await ui('progress')
   const { elapsed, quiet, ...state } = progress
   assert.ok(elapsed >= quiet && quiet >= 0)
-  assert.deepEqual(state, { stage: 'upload', file: 'node.exe', bytes: 4, total: 6, offset: 2, retry: false })
+  assert.deepEqual(state, { stage: 'upload', file: 'node.exe', bytes: 32770, total: 98306, offset: 2, retry: false })
   assert.deepEqual(await ui('progress', { sessionId: 'b' }), { progress: null })
   assert.equal((await ui('list')).connecting, host.name)
   emit(Buffer.from('\r\n'))
-  assert.equal((await ui('progress')).progress.bytes, 5)
-  emit(Buffer.from('DSH_BYTES 6\n'))
+  assert.equal((await ui('progress')).progress.bytes, 65538)
+  emit(Buffer.from('DSH_BYTES 98306\n'))
   assert.equal((await ui('progress')).progress.stage, 'verify')
   finish.resolve()
   assert.equal((await connected).active.name, host.name)

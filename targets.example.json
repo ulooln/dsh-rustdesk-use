@@ -5,6 +5,7 @@
     "port": 22011,
     "user": "dshtest",
     "runnerDir": "",
+    "runtimeSource": "ssh",
     "identityFile": "/home/dev/.ssh/dsh_win11",
     "exchangeDir": "/home/dev/project/vm-exchange"
   }

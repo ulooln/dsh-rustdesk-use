@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { gzip } from 'node:zlib'
+import { gzip, gzipSync } from 'node:zlib'
 import { errorWithDiagnostic } from './diagnostic.mjs'
 import { request, runSSH } from './transport.mjs'
 import { partsOf, sha256 } from './wire.mjs'
@@ -17,6 +17,7 @@ const legacy = 'C:\\DshVM'
 const userPath = '%USERPROFILE%\\DshVM\\runtime'
 const maxNode = 128 * 1024 * 1024
 const compress = promisify(gzip)
+const blockSize = 32 * 1024
 
 export function runnerDirectory(value) {
   if (value == null || value === '') return ''
@@ -117,7 +118,7 @@ function CheckPath([string]$path) {
 `
 
 // Read-only. The optional partial is untrusted until both sides check its prefix.
-function probeScript(custom, scripts) {
+function probeScript(custom, scripts, direct) {
   const hashes = scripts.map(data => "'" + sha256(data) + "'").join(',')
   return `& {
 ${guard}
@@ -156,13 +157,26 @@ try {
     $missing += '0'
   }
   $resume = ''
-  if ($missing[0] -eq '1') {
+  if ($missing[0] -eq '1' -and ${direct ? '$false' : '$true'}) {
     $part = Join-Path $dir ('.dsh-node-' + $node.Substring(0,16) + '.part')
     if (Test-Path -LiteralPath $part) {
       CheckPath $part
       $item = Get-Item -LiteralPath $part -Force
       if ($item.PSIsContainer -or $item.Length -gt 128MB) { throw 'DSH_CONFLICT' }
-      $resume = ' ' + $item.Length + ' ' + (FileHash $part)
+      # A just-disconnected SSH process may still own the write handle.
+      for ($attempt=0; ; $attempt++) {
+        try { $s = [IO.File]::OpenRead($part); break }
+        catch {
+          if (($_.Exception.GetBaseException().HResult -band 65535) -notin @(32,33)) { throw }
+          if ($attempt -ge 10) { throw 'DSH_BUSY' }
+          Start-Sleep -Milliseconds 750
+          CheckPath $part
+        }
+      }
+      try {
+        if ($s.Length -gt 128MB) { throw 'DSH_CONFLICT' }
+        $resume = ' ' + $s.Length + ' ' + (StreamHash $s)
+      } finally { $s.Dispose() }
     }
   }
   Write-Output "DSH_PLAN $cpu $mode $missing$resume"
@@ -170,6 +184,75 @@ try {
 }
 
 `.replaceAll('\n', '\r\n')
+}
+
+// Direct downloads are opt-in. The URL and expected hash are pinned here,
+// never supplied by a host profile, SSH output, redirect or download header.
+function downloadScript(path, arch) {
+  return `& {
+${guard}
+$dir = ${directoryExpr(path)}
+$file = Join-Path $dir 'node.exe'
+$tmp = Join-Path $dir ('.dsh-download-' + [guid]::NewGuid() + '.tmp')
+$owned = $false
+try {
+  CheckPath $dir
+  [void][IO.Directory]::CreateDirectory($dir)
+  CheckPath $dir
+  $req = [Net.HttpWebRequest]::Create('https://nodejs.org/dist/v${version}/win-${arch}/node.exe')
+  $req.AllowAutoRedirect = $false
+  $req.Timeout = 20000
+  $req.ReadWriteTimeout = 30000
+  $res = $req.GetResponse()
+  try {
+    $total = $res.ContentLength
+    if ([int]$res.StatusCode -ne 200 -or $total -gt 128MB) { throw 'DSH_HTTP' }
+    [Console]::WriteLine("DSH_TOTAL " + $total)
+    $source = $res.GetResponseStream()
+    $out = [IO.File]::Open($tmp,'CreateNew','Write','None')
+    $owned = $true
+    try {
+      $buf = [byte[]]::new(65536)
+      $next = 0
+      while (($n = $source.Read($buf,0,$buf.Length)) -gt 0) {
+        if ($out.Position + $n -gt 128MB) { throw 'DSH_HTTP' }
+        $out.Write($buf,0,$n)
+        if ($out.Position -ge $next -or $out.Position -eq $total) {
+          [Console]::WriteLine("DSH_BYTES " + $out.Position)
+          [Console]::Out.Flush()
+          $next = $out.Position + 256KB
+        }
+      }
+    } finally { $out.Dispose() }
+  } finally { $res.Dispose() }
+  [Console]::WriteLine('DSH_VERIFY')
+  if ((FileHash $tmp) -ne '${digests[arch]}') { throw 'DSH_HASH' }
+  [IO.File]::Move($tmp,$file)
+  $owned = $false
+  Write-Output 'DSH_INSTALLED'
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+finally { if ($owned) { [IO.File]::Delete($tmp) } }
+}
+
+`.replaceAll('\n', '\r\n')
+}
+
+async function downloadOnWindows(run, target, path, arch, signal, report) {
+  const file = 'node.exe'
+  let bytes = 0, total
+  const update = () => report?.('windowsDownload', { file, bytes, total })
+  update()
+  const observe = observeLines(line => {
+    if (line === 'DSH_VERIFY') return report?.('verify', { file, bytes, total })
+    const length = Number(/^DSH_TOTAL (\d{1,9})$/.exec(line)?.[1])
+    if (length > 0 && length <= maxNode) { total = length; update() }
+    const value = Number(/^DSH_BYTES (\d{1,9})$/.exec(line)?.[1])
+    if (value > bytes && value <= (total ?? maxNode)) { bytes = value; update() }
+  })
+  const reply = await step(run, target, 'windowsDownload', ps + '-Command -',
+    downloadScript(path, arch), signal, undefined, observe)
+  if (!/^DSH_TOTAL (?:-1|\d{1,9})\r?\n(?:DSH_BYTES \d{1,9}\r?\n)+DSH_VERIFY\r?\nDSH_INSTALLED$/.test(reply))
+    throw new Error('Windows 直接下载未返回完整校验结果，请重新连接。')
 }
 
 // Keep one SSH stream on a healthy connection. The partial is never executed.
@@ -187,22 +270,25 @@ try {
   $out = [IO.File]::Open($part,'${prefix ? 'Open' : 'CreateNew'}','ReadWrite','None')
   try {
     ${prefix ? `if ($out.Length -ne ${offset} -or (StreamHash $out) -ne '${prefix}') { throw 'DSH_CONFLICT' }` : ''}
-    $stream = [IO.Compression.GZipStream]::new([Console]::OpenStandardInput(),[IO.Compression.CompressionMode]::Decompress)
-    $buf = [byte[]]::new(65536)
-    $next = $out.Position
-    try {
-      while (($n = $stream.Read($buf,0,$buf.Length)) -gt 0) {
-        if ($out.Position + $n -gt ${size}) { throw 'DSH_HASH' }
-        $out.Write($buf,0,$n)
-        if ($out.Position -ge $next -or $out.Position -eq ${size}) {
-          $out.Flush()
-          [Console]::WriteLine("DSH_BYTES " + $out.Position)
-          [Console]::Out.Flush()
-          $next = $out.Position + 256KB
-        }
-      }
-    } finally { $stream.Dispose() }
-    if ($out.Length -lt ${size}) { throw 'DSH_INCOMPLETE' }
+    $r = [IO.BinaryReader]::new([Console]::OpenStandardInput())
+    [Console]::WriteLine('DSH_READY')
+    [Console]::Out.Flush()
+    while ($out.Position -lt ${size}) {
+      try { $n = $r.ReadInt32() } catch { throw 'DSH_INCOMPLETE' }
+      if ($n -lt 1 -or $n -gt 65536) { throw 'DSH_HASH' }
+      $b = $r.ReadBytes($n)
+      if ($b.Length -ne $n) { throw 'DSH_INCOMPLETE' }
+      $z = [IO.Compression.GZipStream]::new([IO.MemoryStream]::new($b),[IO.Compression.CompressionMode]::Decompress)
+      $block = [IO.MemoryStream]::new()
+      try {
+        $z.CopyTo($block)
+        if ($block.Length -ne [Math]::Min([long]${blockSize},${size} - $out.Position)) { throw 'DSH_HASH' }
+        $block.WriteTo($out)
+      } finally { $z.Dispose(); $block.Dispose() }
+      $out.Flush()
+      [Console]::WriteLine("DSH_BYTES " + $out.Position)
+      [Console]::Out.Flush()
+    }
     $out.Position = 0
     if ((StreamHash $out) -ne '${digest}') { throw 'DSH_HASH' }
   } finally { $out.Dispose() }
@@ -278,9 +364,13 @@ function observeLines(visit) {
 }
 
 async function step(run, t, stage, cmd, input, signal, total, onOutput) {
-  const label = stage === 'probe' ? '检查 Windows 运行器' : '上传 ' + stage
+  const label = stage === 'probe' ? '检查 Windows 运行器'
+    : stage === 'windowsDownload' ? 'Windows 直接下载 node.exe' : '上传 ' + stage
   try {
-    const result = await run(t, cmd, input, signal, stage === 'probe' ? 60000 : 300000, 65536, onOutput)
+    // The block sender uses a receipt deadline and the overall session
+    // deadline, so a healthy but slow transfer may take more than five minutes.
+    const timeout = stage === 'probe' ? 60000 : stage === 'node.exe' ? 0 : 300000
+    const result = await run(t, cmd, input, signal, timeout, 131072, onOutput)
     return result.stdout.toString('utf8').trim()
   } catch (err) {
     signal.throwIfAborted()
@@ -295,8 +385,12 @@ async function step(run, t, stage, cmd, input, signal, total, onOutput) {
     const detail = err.diagnostic || ''
     const message = detail.includes('DSH_ARCH') ? '自动部署仅支持 Windows x64 和 ARM64。'
       : detail.includes('DSH_LINK') ? '运行器目录含链接或重解析点，已停止自动部署。'
+      : detail.includes('DSH_BUSY') ? 'node.exe 续传文件仍被占用，请稍后重连或选择 Windows 直接下载。'
       : detail.includes('DSH_CONFLICT') ? '运行器目录存在不匹配的文件，已保留原文件。请选择其他空目录。'
       : detail.includes('DSH_INCOMPLETE') ? '上传 node.exe 时传输中断，重新连接可继续传输。'
+      : stage === 'windowsDownload' ? (detail.includes('DSH_HASH')
+        ? 'Windows 直接下载的 node.exe 校验失败，已停止部署。'
+        : 'Windows 直接下载失败，请检查测试机访问 nodejs.org 的网络和目录权限。')
       : detail.includes('DSH_HASH') ? '运行器文件传输校验失败，请检查 SSH 通道后重连。'
       : err.remoteExit === 255 ? label + (stage === 'probe' ? '时，' : ' 时，') + 'Windows 命令返回了 255。'
       : stage === 'probe' ? '无法检查 Windows 运行器目录，请检查 PowerShell 和目录读取权限。'
@@ -308,11 +402,77 @@ async function step(run, t, stage, cmd, input, signal, total, onOutput) {
   }
 }
 
-export function createTransport(home, { run = runSSH, getRuntime = runtime } = {}) {
-  async function deploy(target, signal, report) {
+// A frame consists of a 32-bit little-endian length and one independent
+// gzip member. Limit outstanding data by Windows receipts, not pipe capacity.
+async function uploadRuntime(run, target, path, bytes, offset, prefix, signal, report, retry, idleMs) {
+  const file = 'node.exe', total = bytes.length
+  const cmd = nodeCommand(path, sha256(bytes), total, offset, prefix)
+  const stop = new AbortController()
+  const combined = AbortSignal.any([signal, stop.signal])
+  let sent = offset, written = offset, stream, timer, ready = false, finished = false
+  const update = () => report?.(written === total ? 'verify' : 'upload', { file, bytes: written, total, offset })
+  const watch = (delay = idleMs) => {
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      const error = errorWithDiagnostic('上传 node.exe 时长时间没有收到写入确认，已暂停传输。',
+        '[阶段] 上传 node.exe\n[进度] 等待 ' + delay / 1000 + ' 秒，Windows 已确认 ' +
+        written + ' / ' + total + ' 字节，本次交给 SSH ' + (sent - offset) + ' 字节（解压后）')
+      error.recheck = ready
+      error.sshSession = ready
+      stop.abort(error)
+    }, delay)
+  }
+  function pump() {
+    if (!stream || combined.aborted || finished || stream.destroyed || stream.writableEnded) return
+    const limit = written === offset ? 1 : retry ? 2 : 4
+    while (sent < total && sent - written < limit * blockSize) {
+      const end = Math.min(sent + blockSize, total)
+      const zipped = gzipSync(bytes.subarray(sent, end), { level: 1 })
+      const frame = Buffer.allocUnsafe(4 + zipped.length)
+      frame.writeUInt32LE(zipped.length)
+      zipped.copy(frame, 4)
+      sent = end
+      stream.write(frame)
+    }
+    if (sent === total) stream.end()
+  }
+  const input = stdin => { stream = stdin; pump() }
+  const receive = observeLines(line => {
+    if (finished || combined.aborted) return
+    if (line === 'DSH_READY' && !ready) {
+      ready = true
+      watch()
+      return
+    }
+    const count = Number(/^DSH_BYTES ([0-9]{1,9})$/.exec(line)?.[1])
+    if (count > written && count <= sent && count === Math.min(written + blockSize, total)) {
+      written = count
+      watch()
+      update()
+      pump()
+    }
+  })
+  update()
+  // Allow the SSH handshake and prefix verification to complete before
+  // switching to the shorter inter-block deadline.
+  watch(60000)
+  try {
+    const reply = await step(run, target, file, cmd, input, combined, total, receive)
+    combined.throwIfAborted()
+    if (written !== total || !ready || !/^DSH_READY\r?\n(?:DSH_BYTES [0-9]{1,9}\r?\n)*DSH_INSTALLED$/.test(reply))
+      throw new Error('未确认运行器文件写入结果，请重新连接。')
+  } finally {
+    finished = true
+    clearTimeout(timer)
+  }
+}
+
+export function createTransport(home, { run = runSSH, getRuntime = runtime, idleMs = 30000 } = {}) {
+  async function deploy(target, signal, report, retry = false) {
     const custom = runnerDirectory(target.runnerDir)
+    const direct = target.runtimeSource === 'windows'
     const scripts = await Promise.all(files.slice(1).map(name => readFile(new URL(name, import.meta.url))))
-    const plan = await step(run, target, 'probe', ps + '-Command -', probeScript(custom, scripts), signal, undefined,
+    const plan = await step(run, target, 'probe', ps + '-Command -', probeScript(custom, scripts, direct), signal, undefined,
       observeLines(line => { if (line === 'DSH_CHECKING') report?.('probe') }))
     const match = /^(?:DSH_CHECKING\r?\n)?DSH_PLAN (x64|arm64) (legacy|user|custom) ([01]{3})(?: ([0-9]{1,9}) ([a-fA-F0-9]{64}))?$/.exec(plan)
     if (!match || (match[2] === 'custom') !== !!custom || (match[2] === 'legacy' && match[3] !== '000')
@@ -323,32 +483,27 @@ export function createTransport(home, { run = runSSH, getRuntime = runtime } = {
     for (let i = 0; i < files.length; i++) {
       if (missing[i] !== '1') continue
       signal.throwIfAborted()
-      if (i === 0) report?.('cache')
-      const bytes = i === 0 ? await getRuntime(home, arch, signal, undefined, report) : scripts[i - 1]
-      const offset = i === 0 ? Number(count ?? 0) : 0
-      const prefix = i === 0 ? hash?.toLowerCase() : undefined
-      if (prefix && (offset > bytes.length || sha256(bytes.subarray(0, offset)) !== prefix))
-        throw new Error('运行器目录中的 node.exe 续传文件校验失败，原文件已保留。请更换空目录。')
-      const file = files[i]
-      if (i === 0) report?.('compress', { file, offset, total: bytes.length })
-      const payload = await compress(bytes.subarray(offset), { level: 1 })
-      signal.throwIfAborted()
-      const cmd = i === 0 ? nodeCommand(path, sha256(bytes), bytes.length, offset, prefix)
-        : installCommand(path, files[i], sha256(bytes))
-      const total = bytes.length
-      let written = offset
-      const update = () => report?.(written === total ? 'verify' : 'upload', { file, bytes: written, total, offset })
-      update()
-      const progress = i === 0 ? observeLines(line => {
-        const count = Number(/^DSH_BYTES ([0-9]{1,9})$/.exec(line)?.[1])
-        if (count > written && count <= total) {
-          written = count
-          update()
+      if (i === 0) {
+        if (direct) {
+          await downloadOnWindows(run, target, path, arch, signal, report)
+          continue
         }
-      }) : undefined
-      const reply = await step(run, target, file, cmd, payload, signal, total, progress)
-      const installed = i === 0 ? /^(?:DSH_BYTES [0-9]{1,9}\r?\n)*DSH_INSTALLED$/.test(reply) : reply === 'DSH_INSTALLED'
-      if (!installed) throw new Error('未确认运行器文件写入结果，请重新连接。')
+        report?.('cache')
+        const bytes = await getRuntime(home, arch, signal, undefined, report)
+        signal.throwIfAborted()
+        const offset = Number(count ?? 0), prefix = hash?.toLowerCase()
+        if (prefix && (offset > bytes.length || sha256(bytes.subarray(0, offset)) !== prefix))
+          throw new Error('运行器目录中的 node.exe 续传文件校验失败，原文件已保留。请更换空目录。')
+        await uploadRuntime(run, target, path, bytes, offset, prefix, signal, report, retry, idleMs)
+        continue
+      }
+      const file = files[i], bytes = scripts[i - 1]
+      const payload = await compress(bytes, { level: 1 })
+      signal.throwIfAborted()
+      const cmd = installCommand(path, file, sha256(bytes))
+      report?.('upload', { file, bytes: 0, total: bytes.length })
+      const reply = await step(run, target, file, cmd, payload, signal, bytes.length)
+      if (reply !== 'DSH_INSTALLED') throw new Error('未确认运行器文件写入结果，请重新连接。')
     }
     return { path, installed: missing !== '000' }
   }
@@ -362,10 +517,12 @@ export function createTransport(home, { run = runSSH, getRuntime = runtime } = {
         // One fresh authenticated probe, never a blind replay. This also
         // handles a completed transfer whose acknowledgement was lost.
         report?.('retry')
-        try { runner = await deploy(target, signal, report) }
+        try { runner = await deploy(target, signal, report, true) }
         catch (last) {
           signal.throwIfAborted()
           last.diagnostic = '[首次尝试]\n' + first.diagnostic.slice(0, 1500) + '\n[重新检查]\n' + (last.diagnostic || last.message)
+          if (first.diagnostic.includes('上传 node.exe') && last.remoteCommand && last.diagnostic.includes('[deploy] probe'))
+            last.message = '运行时上传中断，复查时遇到问题。' + last.message
           throw last
         }
       }

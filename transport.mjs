@@ -140,7 +140,8 @@ export async function runSSH(t, command, input, signal, timeout, maxBuffer = 655
     // A closed input pipe can race the client's own exit and diagnostics.
     if (onOutput) child.stdout?.on('data', onOutput)
     child.stdin.on('error', () => {})
-    child.stdin.end(input)
+    if (typeof input === 'function') input(child.stdin)
+    else child.stdin.end(input)
   })
 }
 
