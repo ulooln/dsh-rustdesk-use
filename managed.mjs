@@ -14,7 +14,7 @@ const assets = {
   arm64: ['arm64', '4549eb26eec98895a140763a8222b7ee2dd6f26af6e68ac5f84f6eef2f221878']
 }
 
-export async function binary(home, signal, { platform = process.platform, arch = process.arch, download = fetch } = {}) {
+export async function binary(home, signal, { platform = process.platform, arch = process.arch, download = fetch, report } = {}) {
   if (platform !== 'linux' || !Object.hasOwn(assets, arch))
     throw new Error('自动隧道需要 Linux x64 或 ARM64 的 dsh Host，当前平台可用手动隧道。')
   const [cpu, digest] = assets[arch]
@@ -31,14 +31,18 @@ export async function binary(home, signal, { platform = process.platform, arch =
     if (err.code !== 'ENOENT') throw err
     const url = 'https://github.com/4nkitd/rustdesk-cli/releases/download/v0.2.0/rdcli-linux-' + cpu
     try {
+      report?.('download', { file: 'rdcli', bytes: 0 })
       const resp = await download(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]) })
       if (!resp.ok) throw new Error()
+      const length = Number(resp.headers?.get('content-length'))
+      const total = !resp.headers?.get('content-encoding') && length > 0 && length <= 16 * 1024 * 1024 ? length : undefined
       const chunks = []
       let size = 0
       for await (const chunk of resp.body) {
         size += chunk.length
         if (size > 16 * 1024 * 1024) throw new Error()
         chunks.push(chunk)
+        report?.('download', { file: 'rdcli', bytes: size, total: size <= total ? total : undefined })
       }
       bytes = Buffer.concat(chunks)
     } catch {
@@ -96,8 +100,9 @@ export async function startManaged(home, t, password, signal, deps = {}) {
   if (typeof password !== 'string' || !password || password.includes('\0') || password.length > 512)
     throw new Error('请填写 RustDesk 设备密码。')
   const options = await serverArgs(t, signal, deps.option)
-  const program = await (deps.binary ?? binary)(home, signal)
+  const program = await (deps.binary ?? binary)(home, signal, { report: deps.report })
   signal.throwIfAborted()
+  deps.report?.('listen')
   const args = [...options, 'tunnel', t.rustdeskId, '-L', t.port + ':127.0.0.1:22']
   let diagnosticSecret = password
   const env = { HOME: homedir(), RDC_CONFIG: join(home, 'rdcli-empty.toml'), RDC_PASSWORD: password }

@@ -33,7 +33,7 @@ export function runnerDirectory(value) {
 
 // Only pinned official Windows builds can be downloaded. Never execute
 // Windows binaries on the host. Recheck the cache before each upload.
-export async function runtime(home, arch, signal, download = fetch) {
+export async function runtime(home, arch, signal, download = fetch, report) {
   if (!Object.hasOwn(digests, arch)) throw new Error('自动部署暂不支持该 Windows 架构。')
   const dir = join(home, 'bin')
   await mkdir(dir, { recursive: true, mode: 0o700 })
@@ -50,14 +50,18 @@ export async function runtime(home, arch, signal, download = fetch) {
   const url = 'https://nodejs.org/dist/v' + version + '/win-' + arch + '/node.exe'
   let data
   try {
+    report?.('download', { file: 'node.exe', bytes: 0 })
     const response = await download(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]) })
     if (!response.ok) throw new Error('HTTP ' + response.status)
+    const length = Number(response.headers?.get('content-length'))
+    const total = !response.headers?.get('content-encoding') && length > 0 && length <= maxNode ? length : undefined
     const chunks = []
     let size = 0
     for await (const chunk of response.body) {
       size += chunk.length
       if (size > maxNode) throw new Error('File too large')
       chunks.push(chunk)
+      report?.('download', { file: 'node.exe', bytes: size, total: size <= total ? total : undefined })
     }
     data = Buffer.concat(chunks, size)
   } catch (err) {
@@ -65,6 +69,7 @@ export async function runtime(home, arch, signal, download = fetch) {
     throw errorWithDiagnostic('下载 Windows Node.js 失败，请检查 Linux 主控端到 nodejs.org 的网络或按文档预置缓存。',
       '[Node.js] ' + url + '\n' + (err.cause?.code || err.message))
   }
+  report?.('cache')
   if (sha256(data) !== digests[arch]) throw new Error('Windows Node.js 下载校验失败，已停止部署。')
   const tmp = cache + '.' + randomUUID() + '.tmp'
   try {
@@ -117,6 +122,8 @@ function probeScript(custom, scripts) {
   return `& {
 ${guard}
 try {
+  [Console]::WriteLine('DSH_CHECKING')
+  [Console]::Out.Flush()
   $arch = $env:PROCESSOR_ARCHITEW6432
   if (!$arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
   switch ($arch) {
@@ -187,10 +194,11 @@ try {
       while (($n = $stream.Read($buf,0,$buf.Length)) -gt 0) {
         if ($out.Position + $n -gt ${size}) { throw 'DSH_HASH' }
         $out.Write($buf,0,$n)
-        if ($out.Position -ge $next) {
+        if ($out.Position -ge $next -or $out.Position -eq ${size}) {
           $out.Flush()
           [Console]::WriteLine("DSH_BYTES " + $out.Position)
-          $next = $out.Position + 1MB
+          [Console]::Out.Flush()
+          $next = $out.Position + 256KB
         }
       }
     } finally { $stream.Dispose() }
@@ -258,10 +266,21 @@ function describeStep(err, label) {
   return err
 }
 
-async function step(run, t, stage, cmd, input, signal, total) {
+// SSH can split a progress line between chunks or combine multiple lines.
+// The complete stdout is still validated separately before accepting success.
+function observeLines(visit) {
+  let pending = ''
+  return chunk => {
+    const lines = (pending + chunk.toString('utf8')).split('\n')
+    pending = lines.pop()
+    for (const line of lines) visit(line.replace(/\r$/, ''))
+  }
+}
+
+async function step(run, t, stage, cmd, input, signal, total, onOutput) {
   const label = stage === 'probe' ? '检查 Windows 运行器' : '上传 ' + stage
   try {
-    const result = await run(t, cmd, input, signal, stage === 'probe' ? 60000 : 300000)
+    const result = await run(t, cmd, input, signal, stage === 'probe' ? 60000 : 300000, 65536, onOutput)
     return result.stdout.toString('utf8').trim()
   } catch (err) {
     signal.throwIfAborted()
@@ -290,11 +309,12 @@ async function step(run, t, stage, cmd, input, signal, total) {
 }
 
 export function createTransport(home, { run = runSSH, getRuntime = runtime } = {}) {
-  async function deploy(target, signal) {
+  async function deploy(target, signal, report) {
     const custom = runnerDirectory(target.runnerDir)
     const scripts = await Promise.all(files.slice(1).map(name => readFile(new URL(name, import.meta.url))))
-    const plan = await step(run, target, 'probe', ps + '-Command -', probeScript(custom, scripts), signal)
-    const match = /^DSH_PLAN (x64|arm64) (legacy|user|custom) ([01]{3})(?: ([0-9]{1,9}) ([a-fA-F0-9]{64}))?$/.exec(plan)
+    const plan = await step(run, target, 'probe', ps + '-Command -', probeScript(custom, scripts), signal, undefined,
+      observeLines(line => { if (line === 'DSH_CHECKING') report?.('probe') }))
+    const match = /^(?:DSH_CHECKING\r?\n)?DSH_PLAN (x64|arm64) (legacy|user|custom) ([01]{3})(?: ([0-9]{1,9}) ([a-fA-F0-9]{64}))?$/.exec(plan)
     if (!match || (match[2] === 'custom') !== !!custom || (match[2] === 'legacy' && match[3] !== '000')
         || (match[5] && match[3][0] !== '1'))
       throw new Error('Windows 运行器检测结果异常，已停止自动部署。')
@@ -303,31 +323,46 @@ export function createTransport(home, { run = runSSH, getRuntime = runtime } = {
     for (let i = 0; i < files.length; i++) {
       if (missing[i] !== '1') continue
       signal.throwIfAborted()
-      const bytes = i === 0 ? await getRuntime(home, arch, signal) : scripts[i - 1]
+      if (i === 0) report?.('cache')
+      const bytes = i === 0 ? await getRuntime(home, arch, signal, undefined, report) : scripts[i - 1]
       const offset = i === 0 ? Number(count ?? 0) : 0
       const prefix = i === 0 ? hash?.toLowerCase() : undefined
       if (prefix && (offset > bytes.length || sha256(bytes.subarray(0, offset)) !== prefix))
         throw new Error('运行器目录中的 node.exe 续传文件校验失败，原文件已保留。请更换空目录。')
+      const file = files[i]
+      if (i === 0) report?.('compress', { file, offset, total: bytes.length })
       const payload = await compress(bytes.subarray(offset), { level: 1 })
       signal.throwIfAborted()
       const cmd = i === 0 ? nodeCommand(path, sha256(bytes), bytes.length, offset, prefix)
         : installCommand(path, files[i], sha256(bytes))
-      const reply = await step(run, target, files[i], cmd, payload, signal, bytes.length)
+      const total = bytes.length
+      let written = offset
+      const update = () => report?.(written === total ? 'verify' : 'upload', { file, bytes: written, total, offset })
+      update()
+      const progress = i === 0 ? observeLines(line => {
+        const count = Number(/^DSH_BYTES ([0-9]{1,9})$/.exec(line)?.[1])
+        if (count > written && count <= total) {
+          written = count
+          update()
+        }
+      }) : undefined
+      const reply = await step(run, target, file, cmd, payload, signal, total, progress)
       const installed = i === 0 ? /^(?:DSH_BYTES [0-9]{1,9}\r?\n)*DSH_INSTALLED$/.test(reply) : reply === 'DSH_INSTALLED'
       if (!installed) throw new Error('未确认运行器文件写入结果，请重新连接。')
     }
     return { path, installed: missing !== '000' }
   }
 
-  return async (target, meta, data, signal, runner) => {
+  return async (target, meta, data, signal, runner, report) => {
     if (meta.op === 'open') {
-      try { runner = await deploy(target, signal) }
+      try { runner = await deploy(target, signal, report) }
       catch (first) {
         signal.throwIfAborted()
         if (!first.recheck) throw first
         // One fresh authenticated probe, never a blind replay. This also
         // handles a completed transfer whose acknowledgement was lost.
-        try { runner = await deploy(target, signal) }
+        report?.('retry')
+        try { runner = await deploy(target, signal, report) }
         catch (last) {
           signal.throwIfAborted()
           last.diagnostic = '[首次尝试]\n' + first.diagnostic.slice(0, 1500) + '\n[重新检查]\n' + (last.diagnostic || last.message)
@@ -336,6 +371,7 @@ export function createTransport(home, { run = runSSH, getRuntime = runtime } = {
       }
     }
     if (!runner) throw new Error('未验证 Windows 运行器，请重新连接。')
+    if (meta.op === 'open') report?.('launch')
     try {
       const result = await request(target, meta, data, signal, launch(runner.path), run)
       return { ...result, runner }

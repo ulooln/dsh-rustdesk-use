@@ -42,6 +42,7 @@ window.__ModuleLoader__.load({
 .rdvm .top .signal{font-size:12px;display:flex;align-items:center;gap:7px}
 .rdvm .push{margin-left:auto}
 .rdvm .grid{display:grid;grid-template-columns:174px minmax(0,1fr);min-height:372px}
+.rdvm .grid.in-progress{min-height:312px}
 .rdvm .hosts{padding:16px 10px;border-right:1px solid var(--vm-line);background:var(--vm-soft);min-width:0}
 .rdvm .hosts button{width:100%;justify-content:flex-start;margin-bottom:5px;text-align:left;gap:9px}
 .rdvm .hosts .chosen,.rdvm .segment button[aria-pressed=true]{background:#2885ef1a;color:var(--vm-fg);font-weight:600;box-shadow:inset 0 0 0 1px #287cdf4d}
@@ -56,6 +57,23 @@ window.__ModuleLoader__.load({
 .rdvm .sub{display:flex;flex-direction:column;gap:11px}
 .rdvm .bar{margin-top:auto;border-top:1px solid var(--vm-line);padding-top:15px}
 .rdvm .message{font-size:12px;overflow-wrap:anywhere;white-space:pre-wrap;padding:9px 11px;border-radius:8px;background:var(--vm-soft)}
+.rdvm .connecting{display:flex;flex-direction:column;gap:22px;padding:4px 0;min-width:0;font-variant-numeric:tabular-nums}
+.rdvm .connecting strong{overflow-wrap:anywhere}
+.rdvm .steps{display:flex;margin:0;padding:0;list-style:none;color:var(--vm-muted);font-size:12px}
+.rdvm .steps li{flex:1;text-align:center;position:relative;display:grid;justify-items:center;gap:6px}
+.rdvm .steps li:not(:first-child):before{content:"";position:absolute;top:12px;width:calc(100% - 32px);right:calc(50% + 16px);height:2px;background:var(--vm-line)}
+.rdvm .steps li span{border-radius:50%;display:grid;place-items:center;height:26px;width:26px;background:var(--vm-soft);font-weight:600}
+.rdvm .steps .done span{background:color-mix(in srgb,var(--vm-ok) 12%,transparent);color:var(--vm-ok)}
+.rdvm .steps .current{font-weight:600;color:var(--vm-fg)}
+.rdvm .steps .current span{background:var(--vm-accent);color:white}
+.rdvm .steps :is(.current,.done):not(:first-child):before{background:var(--vm-ok)}
+.rdvm .transfer{padding:16px;border-radius:12px;background:var(--vm-soft);display:grid;gap:12px}
+.rdvm .transfer .percent{font-weight:650;font-size:18px}
+.rdvm .meter{overflow:hidden;height:8px;border-radius:6px;background:var(--vm-line)}
+.rdvm .meter span{display:block;height:100%;background:#3085ec;border-radius:inherit;transition:width .35s ease}
+.rdvm .meter:not([aria-valuenow]) span{width:35%;animation:rdvm-wait 1.65s infinite ease-in-out}
+@keyframes rdvm-wait{from{transform:translateX(-100%)}to{transform:translateX(290%)}}
+@media(prefers-reduced-motion:reduce){.rdvm .meter span{transition:none}.rdvm .meter:not([aria-valuenow]) span{animation:none;background:repeating-linear-gradient(110deg,#3085ec 0 6px,transparent 6px 10px);width:100%}}
 .rdvm button.problem{width:100%;justify-content:space-between;text-align:left;gap:12px;line-height:1.6;color:var(--vm-bad);border:1px solid color-mix(in srgb,currentColor 16%,transparent);background:color-mix(in srgb,currentColor 5%,transparent)}
 .rdvm button.problem:hover{background:color-mix(in srgb,currentColor 10%,transparent)}
 .rdvm .problem span:first-child{min-width:0;max-height:6.4em;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -95,9 +113,9 @@ window.__ModuleLoader__.load({
       h('rect', { x: 2.5, y: 3.5, width: 19, height: 13, rx: 2.5 }),
       h('path', { d: 'M12 17v3.5M8 20.5h8m-9-13 2.5 2.4L7 12.5m5 0h4' }))
 
-    async function api(action, sessionId, extra = {}) {
+    async function api(action, sessionId, extra = {}, signal) {
       const response = await fetch('api/rustdesk-use', {
-        method: 'POST', credentials: 'same-origin',
+        method: 'POST', credentials: 'same-origin', signal,
         headers: { 'content-type': 'application/json', 'x-dsh-rustdesk-use': '1' },
         body: JSON.stringify({ action, sessionId, ...extra })
       })
@@ -109,6 +127,91 @@ window.__ModuleLoader__.load({
         throw error
       }
       return reply.value
+    }
+
+    const steps = ['隧道', 'SSH', '检查', '部署', '启动']
+    const phases = {
+      tunnel: [0, '正在准备 RustDesk 隧道', '检查服务器配置和隧道组件。'],
+      listen: [0, '正在启动端口映射', '等待本地端口开始监听。'],
+      ssh: [1, '正在验证 SSH 连接', '等待 Windows 响应并验证登录身份。'],
+      fingerprint: [1, '正在读取 SSH 主机指纹'],
+      trust: [1, '正在核对并保存主机公钥'],
+      login: [1, '正在配置 Windows 登录密钥'],
+      probe: [2, '正在检查 Windows 运行器', '核对系统架构、文件完整性和可续传的位置。'],
+      retry: [2, '连接中断，正在重新检查', '即将核对 Windows 已接收的文件。'],
+      cache: [3, '正在校验本地运行时', '检查 Linux 端缓存的 node.exe。'],
+      compress: [3, '正在压缩 node.exe', '准备通过 SSH 传输到 Windows。'],
+      verify: [3, '正在校验 node.exe', '等待 Windows 确认完整文件的 SHA-256。'],
+      launch: [4, '正在启动 Windows 运行器', '等待运行器返回主机信息和工作区。']
+    }
+    function amount(bytes, total) {
+      const scale = (total || bytes) >= 1048576 ? 1048576 : 1024
+      const unit = scale === 1048576 ? ' MiB' : ' KiB'
+      return (bytes / scale).toFixed(1) + (total ? ' / ' + (total / scale).toFixed(1) : '') + unit
+    }
+    function ConnectionProgress({ sessionId, action, name, onIdle }) {
+      const [sample, setSample] = useState(null)
+      const [unavailable, setUnavailable] = useState(false)
+      const [now, setNow] = useState(() => performance.now())
+      const since = useRef(now)
+      useEffect(() => {
+        let stopped = false, next, timeout, controller
+        const tick = setInterval(() => setNow(performance.now()), 1000)
+        async function poll() {
+          controller = new AbortController()
+          timeout = setTimeout(() => controller.abort(), 4500)
+          try {
+            const { progress } = await api('progress', sessionId, {}, controller.signal)
+            if (stopped) return
+            setUnavailable(false)
+            if (progress) setSample({ ...progress, at: performance.now() })
+            else if (onIdle) { onIdle(); return }
+          } catch {
+            if (!stopped) setUnavailable(true)
+          } finally { clearTimeout(timeout) }
+          if (!stopped) next = setTimeout(poll, 650)
+        }
+        void poll()
+        return () => {
+          stopped = true
+          controller?.abort()
+          clearTimeout(next)
+          clearTimeout(timeout)
+          clearInterval(tick)
+        }
+      }, [sessionId, action])
+      const fallback = action === 'auto' ? 'tunnel' : action === 'trust' ? 'trust'
+        : action === 'login' || action === 'adminLogin' ? 'login' : 'ssh'
+      const { stage = fallback, file, bytes, total, offset, retry } = sample || {}
+      const elapsed = Math.floor(((sample?.elapsed || 0) + Math.max(0, now - (sample?.at ?? since.current))) / 1000)
+      const quiet = sample ? Math.floor((sample.quiet + Math.max(0, now - sample.at)) / 1000) : 0
+      const duration = Math.floor(elapsed / 60) + ' 分 ' + String(elapsed % 60).padStart(2, '0') + ' 秒'
+      const [current, title, info] = stage === 'download' ? [file === 'rdcli' ? 0 : 3, '正在下载 ' + file]
+        : stage === 'upload' ? [3, (offset ? '正在续传 ' : '正在上传 ') + file] : phases[stage] || phases[fallback]
+      const script = stage === 'upload' && file !== 'node.exe'
+      const measured = !script && Number.isFinite(bytes) && total > 0
+      const percent = measured ? Math.floor(100 * bytes / total) : undefined
+      const count = stage === 'download' ? 'Linux 已下载 ' + amount(bytes, total)
+        : script ? null : stage === 'upload' || stage === 'verify' ? 'Windows 已写入 ' + amount(bytes, total) : null
+      return box('connecting',
+        box('line', h('strong', null, name), h('small', { className: 'push' }, '已用 ' + duration)),
+        h('ol', { className: 'steps', 'aria-label': '连接步骤' }, ...steps.map((label, i) =>
+          h('li', { key: label, className: i < current ? 'done' : i === current ? 'current' : '',
+            'aria-current': i === current ? 'step' : undefined },
+            h('span', { 'aria-hidden': true }, i < current ? '✓' : i + 1), label))),
+        box('transfer',
+          box('line', h('strong', { role: 'status' }, title),
+            measured && h('span', { className: 'percent push' }, percent + '%')),
+          h('div', { className: 'meter', role: 'progressbar', 'aria-label': title,
+            'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': percent, 'aria-valuetext': count || undefined },
+            h('span', { style: measured ? { width: (100 * bytes / total) + '%' } : undefined })),
+          count && box('line', count, stage !== 'download' && hint('解压后')),
+          script && hint('文件大小 ' + amount(total) + '，等待 Windows 确认写入。'),
+          info && hint(info),
+          stage === 'upload' && offset > 0 && hint('已校验前 ' + amount(offset) + '，只传输剩余部分。'),
+          retry && !offset && stage !== 'retry' && hint('连接曾中断，已触发自动复查。')),
+        unavailable ? hint('暂时无法刷新进度，正在重试。连接请求仍在等待结果。')
+          : quiet >= 15 && hint('已 ' + quiet + ' 秒没有新进度，仍在等待响应。'))
     }
 
     function TrustDialog({ challenge, decide }) {
@@ -347,7 +450,10 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState(null)
       const [key, setKey] = useState('')
       const [project, setProject] = useState('default')
-      const [busy, setBusy] = useState('')
+      const [busy, updateBusy] = useState('')
+      const busyRef = useRef('')
+      const setBusy = action => { busyRef.current = action; updateBusy(action) }
+      const [visible, setVisible] = useState(!layout)
       const [note, setNote] = useState(null)
       const [removing, setRemoving] = useState(false)
       const [challenge, setChallenge] = useState(null)
@@ -381,6 +487,7 @@ window.__ModuleLoader__.load({
         else void run(accept ? 'trust' : 'cancelTrust', { token })
       }
       const { hosts, active } = snapshot
+      const connecting = ['auto','connect','trust','login','adminLogin'].includes(busy) ? busy : snapshot.connecting ? 'watch' : ''
       const selected = hosts.find(t => t.name === key) ?? hosts.find(t => t.name === active?.name) ?? hosts[0]
       const here = selected && selected.name === active?.name
       const existing = draft && hosts.some(t => t.name === draft.name) && draft.peer != null
@@ -423,7 +530,7 @@ window.__ModuleLoader__.load({
         finally { password = undefined; setBusy('') }
       }
       async function run(action, payload) {
-        if (busy) return
+        if (busyRef.current) return
         setBusy(action)
         setNote(null)
         try {
@@ -455,6 +562,7 @@ window.__ModuleLoader__.load({
           if (selected !== id) { previous = selected; return }
           layout.selectPanel(previous)
           dialog.current.showModal()
+          setVisible(true)
           void run('list')
         }
         const unsubscribe = layout.panelInfo.subscribe(syncPanel)
@@ -509,25 +617,30 @@ window.__ModuleLoader__.load({
       return box(layout ? 'rdvm' : 'rdvm inline',
         challenge && h(challenge.step === 'login' ? LoginDialog : challenge.step === 'admin' ? AdminDialog : TrustDialog, { challenge, decide }),
         h(layout ? 'dialog' : 'section', { ref: dialog, className: 'panel', 'aria-label': 'RustDesk 连接',
-          onClose: () => { cancelPending(); setChallenge(null); clearPassword(); setNote(null); setRemoving(false); setDraft(null) } },
+          onClose: () => { setVisible(false); cancelPending(); setChallenge(null); clearPassword(); setNote(null); setRemoving(false); setDraft(null) } },
           box('top', box('badge', monitor(21)), h('strong', null, 'RustDesk 连接'),
-            box('signal push ' + signal, indicator, active?.lastError ? '需检查连接' : active ? '已验证 · ' + active.name : '未连接'),
+            box('signal push ' + signal, indicator, connecting ? '连接中' : active?.lastError ? '需检查连接' : active ? '已验证 · ' + active.name : '未连接'),
             layout && button('✕', () => dialog.current.close(), { className: 'plain', 'aria-label': '关闭' })),
-          box('grid',
+          box(connecting ? 'grid in-progress' : 'grid',
             box('hosts',
-              button('＋ 添加主机', create, { disabled: !!busy }),
+              button('＋ 添加主机', create, { disabled: !!busy || !!connecting }),
               ...hosts.map(t => button(
                 h('span', { className: 'label' }, t.name, hint(t.rustdeskId)),
                 () => choose(t.name),
-                { key: t.name, className: 'plain' + (selected === t && !draft ? ' chosen' : ''), disabled: !!busy }))),
+                { key: t.name, className: 'plain' + (selected === t && !draft ? ' chosen' : ''), disabled: !!busy || !!connecting }))),
             box('detail',
-              draft ? h(HostForm, { draft, setDraft, existing, cancel: () => setDraft(null), inputRef: passwordRef, canConnect: !!sessionId && !active,
+              connecting ? visible && h(ConnectionProgress, { sessionId, action: connecting,
+                name: snapshot.connecting || draft?.name || selected?.name || '连接主机',
+                onIdle: connecting === 'watch' ? () => {
+                  setSnapshot(s => ({ ...s, connecting: null }))
+                  void run('list')
+                } : undefined })
+              : draft ? h(HostForm, { draft, setDraft, existing, cancel: () => setDraft(null), inputRef: passwordRef, canConnect: !!sessionId && !active,
                 save: (host, connect) => connect ? automatic(host, true) : run('save', { host, createOnly: !existing }), busy })
               : selected ? details(selected)
               : box('sub', h('strong', null, busy ? '正在读取…' : '添加远程主机'),
                   hint('在当前对话中传输文件、构建和测试程序。请准备好 Windows 测试账户和 RustDesk ID。'),
                   box('line', button('添加第一台主机', create, { className: 'primary', disabled: !!busy }))),
-              ['auto','connect','trust','login','adminLogin'].includes(busy) && h('div', { role: 'status', className: 'message' }, '正在连接并检查 Windows 运行器，首次传输请稍候…'),
               note && !note.error && h('div', { role: 'status', className: 'message' }, note.text),
               failed && h(ErrorNotice, { message: failedMessage, diagnostic: failedDiagnostic })))))
     }

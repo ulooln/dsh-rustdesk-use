@@ -26,6 +26,16 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   const shutdown = new AbortController()
   let queue = Promise.resolve()
 
+  // Keep telemetry on the pending connection only. Never expose link.target,
+  // prompts, tokens, SSH output or the connection request to progress readers.
+  function connectionProgress(id) {
+    const link = pending.get(id)
+    if (!link?.progress || link.waiting) return null
+    const now = performance.now()
+    return { ...link.progress, elapsed: Math.floor(now - link.started),
+      quiet: Math.floor(now - link.updated), retry: !!link.retry }
+  }
+
   function serialize(fn) {
     const work = queue.then(fn)
     queue = work.catch(() => {})
@@ -120,12 +130,14 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     const target = configured ?? link.target
     signal.throwIfAborted()
     let reply
-    try { reply = await send(target, { op: 'open', project }, undefined, signal) }
+    link.report('ssh')
+    try { reply = await send(target, { op: 'open', project }, undefined, signal, undefined, link.report) }
     catch (err) {
       const fail = message => connectionError(link, err, message)
       if (err.remoteCommand || err.sshSession) throw fail()
       const detail = err.diagnostic || err.message
       if (firstAttempt && err.unknownKey) {
+        link.report('fingerprint')
         const candidate = await hostKeys.inspect(target, err.unknownKey, signal)
         return challenge(id, link, signal, 'trust', candidate)
       }
@@ -163,6 +175,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       abort.abort()
     }, { once: true })
     pending.delete(id)
+    delete link.report
+    delete link.progress
     links.set(id, link)
   }
 
@@ -175,12 +189,19 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if ([...links.values(), ...pending.values()].some(portInUse))
       throw new Error('该端口正由另一个对话使用，请先断开或使用另一个主机配置。')
     const abort = new AbortController()
-    const link = { target, project, abort, automatic }
+    const link = { target, project, abort, automatic, started: performance.now() }
+    link.report = (stage, { file, bytes, total, offset } = {}) => {
+      if (pending.get(id) !== link || abort.signal.aborted) return
+      if (stage === 'retry') link.retry = true
+      link.updated = performance.now()
+      link.progress = { stage, file, bytes, total, offset }
+    }
     pending.set(id, link)
     const combined = AbortSignal.any([signal, abort.signal, AbortSignal.timeout(600000)])
     try {
       if (automatic) {
-        const start = manage(home, target, body.password, combined)
+        link.report('tunnel')
+        const start = manage(home, target, body.password, combined, { report: link.report })
         delete body.password
         link.managed = await start
       }
@@ -204,6 +225,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       throw new Error('本次确认已失效，请重新连接。')
     stopWaiting(link) // Consume before awaiting anything, including another confirmation.
     if (body.action === 'cancelTrust') return discard(id, link)
+    link.report(waiting.type === 'trust' ? 'trust' : 'login')
     try {
       if (Date.now() >= waiting.deadline) throw new Error('本次确认已超时，请重新连接。')
       const combined = AbortSignal.any([signal, shutdown.signal, link.abort.signal,
@@ -238,6 +260,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   async function ui(body, signal) {
     const { action, sessionId: id } = body
     if (id != null && (typeof id !== 'string' || id.length > 256)) throw new Error('无效会话')
+    if (action === 'progress') return { progress: connectionProgress(id) }
     const result = {}
     if (action === 'save' || action === 'remove') {
       const key = identifier(body.host?.name)
@@ -256,6 +279,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       }
     } else if (action !== 'list') throw new Error('未知操作')
     const table = await read()
+    if (action === 'list' && connectionProgress(id)) result.connecting = pending.get(id).target.name
     return { ...result, defaults: { user: 'dshtest', identityFile: join(homedir(), '.ssh', 'dsh_vm'),
       exchangeDir: join(homedir(), 'vm-exchange') }, hosts: Object.keys(table).map(k => {
       const t = profile(targetFor(table, k))

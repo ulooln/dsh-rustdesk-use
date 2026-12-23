@@ -126,7 +126,7 @@ export function sshFailure(t, err, stderr, stdout = Buffer.alloc(0), elapsed) {
   return failure
 }
 
-export async function runSSH(t, command, input, signal, timeout, maxBuffer = 65536) {
+export async function runSSH(t, command, input, signal, timeout, maxBuffer = 65536, onOutput) {
   signal.throwIfAborted()
   const started = performance.now()
   return new Promise((resolve, reject) => {
@@ -138,6 +138,7 @@ export async function runSSH(t, command, input, signal, timeout, maxBuffer = 655
       resolve({ stdout, stderr })
     })
     // A closed input pipe can race the client's own exit and diagnostics.
+    if (onOutput) child.stdout?.on('data', onOutput)
     child.stdin.on('error', () => {})
     child.stdin.end(input)
   })

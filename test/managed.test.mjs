@@ -51,7 +51,8 @@ test('listener, Windows verification, no credential on disk/argv/in tool status,
   let verified = false, launched
   const spawned = new Promise(resolve => { launched = resolve })
   const vm = createWorkspace(dir, {
-    manage: (...params) => startManaged(...params, {
+    manage: (home, t, pass, signal, hooks) => startManaged(home, t, pass, signal, {
+      ...hooks,
       binary: async () => '/pinned/rdcli',
       spawn(program, args, opts) {
         assert.equal(program, '/pinned/rdcli')
@@ -149,7 +150,8 @@ test('a remote exit with an OpenSSH warning and CP936 path error survives automa
   const warning = '** WARNING: connection is not using a post-quantum key exchange algorithm.\n** UTF-8 提示\n'
   const stderr = Buffer.concat([Buffer.from(warning), Buffer.from('cfb5cdb3d5d2b2bbb5bdd6b8b6a8b5c4c2b7beb6a1a30d0a', 'hex')])
   const vm = createWorkspace(dir, {
-    manage: (...params) => startManaged(...params, {
+    manage: (home, t, pass, signal, hooks) => startManaged(home, t, pass, signal, {
+      ...hooks,
       binary: async () => 'fixture', spawn: () => { setImmediate(child.ready); return child }
     }),
     send: async host => { throw sshFailure(host, { code: 1 }, stderr) }
