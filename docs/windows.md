@@ -40,12 +40,16 @@ RustDesk TCP 隧道的目标仍为 `127.0.0.1:22`。用普通测试账户配置 
 
 ## 完整模式下的工作区写入沙箱
 
-要在 B 下执行工作区受限命令，先退出助手。在 B 自己的助手目录中放置下列两个文件，使用安装器时目录为 `%LOCALAPPDATA%\DshDesktop`，手动运行时为 `desktop-helper.mjs` 所在目录。
+安装版助手在启动时检查写入沙箱。缺少 Koffi 时，助手通过 HTTPS 从 `registry.npmjs.org` 下载适用架构的固定版本，校验压缩包，用系统自带的 `tar.exe` 解出所需文件，再校验原生库。通过检查的文件会复用，不覆盖已有冲突文件。
 
-- 本 Windows 包中的 `windows-acl-ed8a775ed6f36afb.mjs`，安装器会自动复制此文件。
-- [依赖说明](https://github.com/ulooln/dsh-rustdesk-use/blob/main/THIRD_PARTY.md)列出的官方 Koffi 3.1.1 原生文件（离线说明见 ZIP 中的 `THIRD_PARTY.md`），按架构命名为 `koffi-3.1.1-x64.node` 或 `koffi-3.1.1-arm64.node`。本包不含此二进制文件，请先核对 SHA-256。
+配对后在 `vm_status` 中检查 `capabilities.workspaceSandbox` 和 `desktop.workspaceExec`。准备失败时请查看面板或 `desktop.sandboxIssue`。受限命令会停止。窗口操作仍需区外权限，文件工具不依赖 Koffi。
 
-重新打开助手并配对。确认面板显示「写入沙箱可用」。助手会在配对和受限命令执行前核验文件。旧助手、文件缺失或校验失败时，工作区文件工具仍可用，受限命令会停止。沙箱限制写入，不隔离读取或联网。需要操作窗口时请显式选择交互测试并按区外操作授权。
+离线环境或手动运行方式下，请退出助手，在 `%LOCALAPPDATA%\DshDesktop`（手动运行时为 `desktop-helper.mjs` 所在目录）检查下列文件。
+
+- 安装器从 ZIP 中复制的 `windows-acl-ed8a775ed6f36afb.mjs`。
+- [依赖说明](https://github.com/ulooln/dsh-rustdesk-use/blob/main/THIRD_PARTY.md)中列出的 Koffi 3.1.1 原生文件，按对应 Node.js 架构命名为 `koffi-3.1.1-x64.node` 或 `koffi-3.1.1-arm64.node`。请核对 SHA-256。离线说明也收录在 ZIP 的 `THIRD_PARTY.md` 中。
+
+重新启动并配对。助手在配对和每次受限执行前复核组件。沙箱限制写入，不隔离读取或联网。需要操作窗口时请显式选择交互测试并按区外操作授权。
 
 [完整部署指南](https://github.com/ulooln/dsh-rustdesk-use/blob/main/docs/setup.md) · [安全说明](https://github.com/ulooln/dsh-rustdesk-use/blob/main/SECURITY.md)
 

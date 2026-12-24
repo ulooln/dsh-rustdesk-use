@@ -146,7 +146,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.1-beta.9.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.1-beta.10.tgz"
 ```
 
 ### 检查侧栏入口
@@ -156,7 +156,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.1-beta.9`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.1-beta.10`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -192,7 +192,9 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## Computer Use
 
-1. 更新插件和桌面助手至 `0.2.1-beta.9` 或更新版本，配对后确认 `vm_status` 返回 `mode=full` 且 `capabilities.computerUse=true`。请使用已解锁的普通测试账户。窗口组件依赖 Windows PowerShell 5.1、.NET Framework 和支持每显示器 DPI 的 Windows 10/11。
+从 beta.9 升级时，断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
+
+1. 更新插件和桌面助手至 `0.2.1-beta.10` 或更新版本，配对后确认 `vm_status` 返回 `mode=full` 且 `capabilities.computerUse=true`。请使用已解锁的普通测试账户。窗口组件依赖 Windows PowerShell 5.1、.NET Framework 和支持每显示器 DPI 的 Windows 10/11。
 2. 所有 `vm_computer_use` 操作都按区外操作检查权限。只读模式禁用。工作区模式下需要区外审批，`never` 无法逐次批准。完全权限加 `never` 时先在面板给本次连接授权。无论采用哪种模式，应用访问和系统键鼠仍需分别通过 dsh 对话授权。没有人工答复通道时会停止。
 3. `getApps` 列出当前桌面普通账户可用的应用名称和 `appId`。`getWindows` 带上选定的 `appId`，批准后返回标题和 `windowId`。之后的请求都带这两个 ID。窗口最小化时请先手动还原，窗口不在前台时可尝试 `activate`。Windows 可能拒绝切换前台。
 4. `screenshot` 只请求目标窗口的图像。图片作为 dsh 附件发送，模型需支持图片输入。硬件加速或受保护内容可能显示黑屏。窗口截图上限为 16777216 像素和 16 MiB。
@@ -222,7 +224,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 选择「工作区操作」且写入沙箱可用时，`vm_exec` 启动的 PowerShell 和子进程使用 dsh 的 Windows 写入沙箱，可写 Windows 工作区和私有临时目录。它不隔离文件读取和网络。确需在区外写入时，将这部分命令单独提交，设置 `sandbox_permissions: "require_escalated"` 并用 `justification` 说明目的和范围。批准允许整条命令使用 Windows 登录账户的完整权限。不会自动以更高权限重跑失败的脚本。此操作不会将普通用户提升为管理员。
 
-精简模式首次执行受限命令时，插件自动通过 SSH 部署并校验沙箱组件，无需安装 Windows Sandbox、dsh 或系统服务。Linux 主控端首次下载 Koffi 需要 `tar` 和访问 `registry.npmjs.org` 的能力，也可[提前准备缓存](../THIRD_PARTY.md)。已核验的旧版运行器会保留，必要时并排补充新版脚本。运行器目录应位于 Windows 工作区之外。完整模式要求 B 本地安装[写入沙箱组件](windows.md#完整模式下的工作区写入沙箱)。缺少组件时，文件工具仍可用，受限命令返回 `sandbox_unavailable`。
+精简模式首次执行受限命令时，插件自动通过 SSH 部署并校验沙箱组件，无需安装 Windows Sandbox、dsh 或系统服务。Linux 主控端首次下载 Koffi 需要 `tar` 和访问 `registry.npmjs.org` 的能力，也可[提前准备缓存](../THIRD_PARTY.md)。已核验的旧版运行器会保留，必要时并排补充新版脚本。运行器目录应位于 Windows 工作区之外。完整模式下，安装版助手启动时自动检查[写入沙箱组件](windows.md#完整模式下的工作区写入沙箱)，缺失时由 Windows 通过 HTTPS 下载并校验。失败原因显示在面板和桌面助手中。缺少组件时，文件工具仍可用，受限命令返回 `sandbox_unavailable`。
 
 **授权范围**包括同一 dsh 工作区的现有对话、新对话和支持工具调用的侧聊。无需在侧聊中再打开面板。完全权限对话可以执行任意 Windows PowerShell 命令、传输文件和查询任务。工作区写入受限的对话继续使用写入沙箱，交互测试和区外操作按调用者的审批策略处理。单次批准只用于发起申请的那次操作。只读对话保持只读。无法确认写入权限时不自动放行。
 

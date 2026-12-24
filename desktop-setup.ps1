@@ -94,6 +94,7 @@ Write-Host $action $package.version '到' $dest
 $message = "将$action DSH 桌面测试助手 $($package.version) 到 $dest。"
 if ($current) { $message += "`n当前版本 $current。" }
 if ($managed) { $message += "`n仅信任自己的测试主机。以后从下列目录检查更新，每次仍需你确认。`n$parent" }
+$message += "`n助手首次启动时会检查写入沙箱。缺少 Koffi 3.1.1 时会从 registry.npmjs.org 下载并校验。"
 $message += "`n`n助手随当前用户登录可见启动。配对后允许该工作区执行命令、操作桌面和传输文件。`n`n是否确认$action？"
 if ($wsh.Popup($message,0,"DSH 桌面助手 · $action",305) -ne 1) { return }
 

@@ -2,7 +2,7 @@
 
 [中文](README.md) · [Setup guide](docs/setup.md) · [Windows helper](docs/windows.md) · [Changes](CHANGELOG.md)
 
-Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.1-beta.9`** is experimental. Install this version from source. The older GitHub Release has a different interface.
+Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.1-beta.10`** is experimental. Install this version from source. The older GitHub Release has a different interface.
 
 ## Choose a runtime
 
@@ -13,7 +13,7 @@ Build on Linux and run software tests on a dedicated Windows PC or VM from DeepS
 | Requirements | RustDesk tunnel, SSH and the provisioned runner | Keep SSH connected and pair the visible helper on B |
 | Locked screen | Ordinary commands supported | Ordinary commands on a connected, previously paired session with a compatible helper |
 | Computer Use | Unavailable | Pair the updated helper on an unlocked desktop |
-| Workspace write sandbox | Provisioned on first confined command | Local ACL runner and verified Koffi component required |
+| Workspace write sandbox | Provisioned on first confined command | The installed helper prepares and verifies Koffi on startup |
 
 ![Example showing full mode selected before pairing](docs/images/helper.png)
 
@@ -47,7 +47,7 @@ After SSH authentication, DSH checks for the matching kit in the Windows runner 
 
 Use a dedicated local runner directory writable only by trusted accounts and already readable by B. DSH leaves permissions unchanged. If B cannot open the entry, choose an appropriate **Windows 运行器目录** in advanced settings or use **手动获取 ZIP**. Use `Remove-Desktop.cmd` to disable logon startup.
 
-A needs SSH forwarding to `127.0.0.1:49579` on the same machine. Type `P` and press Enter in the unlocked helper. Enter the code in the panel within two minutes and select **配对并切换**. Check `mode`, `user`, `root`, `capabilities` and `access.effect` in `vm_status`. For window tests, use `vm_exec` with `interactive=true`. These require an unlocked desktop and permission to operate outside the write sandbox. For window interaction check `capabilities.computerUse` and use `vm_computer_use`. Start with `getApps` and `getWindows`. Use `activate` if needed, then `screenshot` with an image-capable model. Use the latest snapshot ID and its pixel coordinates for each pointer action. An operation on the foreground window briefly shows a blue frame and pointer marker.
+A needs SSH forwarding to `127.0.0.1:49579` on the same machine. Type `P` and press Enter in the unlocked helper. Enter the code in the panel within two minutes and select **配对并切换**. Check `mode`, `user`, `root`, `capabilities` and `access.effect` in `vm_status`. For window tests, use `vm_exec` with `interactive=true`. These require an unlocked desktop and permission to operate outside the write sandbox. When upgrading from beta.9, disconnect the previous pairing, reconnect via SSH and accept the helper update on the Windows desktop before pairing again. The installed helper checks Koffi 3.1.1 at startup and downloads missing components from registry.npmjs.org. If verification fails, the panel explains why confined commands remain unavailable. For window interaction check `capabilities.computerUse` and use `vm_computer_use`. Start with `getApps` and `getWindows`. Use `activate` if needed, then `screenshot` with an image-capable model. Use the latest snapshot ID and its pixel coordinates for each pointer action. An operation on the foreground window briefly shows a blue frame and pointer marker.
 
 DSH asks in the conversation for access to each application, then separately for system input. These permissions expire with the pairing and are private to the requesting chat. Workspace approval alone cannot grant application access. The desktop user can disconnect with D and Enter. Screenshots become model attachments and can include sensitive content.
 

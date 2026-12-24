@@ -31,7 +31,7 @@ Windows 运行时采用 [Node.js v24.22.1](https://nodejs.org/dist/v24.22.1/)，
 
 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的 Windows ACL 命令行运行器和相关 Win32 进程模块采用 MIT 许可。插件包含由 `@deepseek-ai/dsh-sandbox-windows-acl/runner` 0.2.2-rc.5 打包的 [JavaScript 文件](vendor/windows-acl.mjs)，文件头保留上游版权和许可。构建时移除未使用的技能注册依赖，改为从运行器同目录加载固定架构的 Koffi 原生库。使用对应版本的 dsh 依赖和 esbuild 0.28.2 时，可执行 `node scripts/build-acl.mjs <dsh 的 node_modules> <esbuild 的 node_modules>` 重新生成。
 
-[Koffi](https://github.com/Koromix/koffi) 3.1.1 的原生库按需由 dsh 主机下载。插件校验整个 npm 压缩包，从中解出单个文件并核对 SHA-256。不会执行 npm 安装脚本。被控端通过 SSH 接收并校验。离线使用时，将对应包中的 `package/win32_<架构>/koffi.node` 按下表重命名并放入 `$DSH_HOME/rustdesk-use/bin/`。默认 `DSH_HOME` 为 `~/.dsh`。
+[Koffi](https://github.com/Koromix/koffi) 3.1.1 的原生库在精简模式下由 dsh 主机按需下载，完整模式下由安装版桌面助手启动时按需下载。插件校验整个 npm 压缩包，从中解出单个文件并核对 SHA-256。不会执行 npm 安装脚本。精简模式的被控端通过 SSH 接收并校验。精简模式离线使用时，将对应包中的 `package/win32_<架构>/koffi.node` 按下表重命名并放入 `$DSH_HOME/rustdesk-use/bin/`。默认 `DSH_HOME` 为 `~/.dsh`。完整模式离线使用时，将同名文件放到桌面账户的 `%LOCALAPPDATA%\DshDesktop` 目录，重新启动助手并配对。
 
 | 官方包 | 本地缓存文件 | 原生文件 SHA-256 |
 | --- | --- | --- |

@@ -385,7 +385,9 @@ test('expired ACL prompts close the exchange and cannot be confirmed',async t=>{
 })
 
 test('Windows reviews explicit and inherited grants, protects other entries and reuses the public key',
-  {skip:process.platform!=='win32',timeout:90000},async t=>{
+  // This budget covers all nested scenarios and PowerShell launches together.
+  // Each command and the contention watchdog retain their own shorter limits.
+  {skip:process.platform!=='win32',timeout:240000},async t=>{
     const root=await dir()
     const folder=join(root,'.ssh')
     const file=join(folder,'authorized_keys')

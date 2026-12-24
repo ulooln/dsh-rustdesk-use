@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { mkdtemp, mkdir, copyFile, readFile, writeFile, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { sandboxFiles, desktopSandbox } from '../sandbox.mjs'
+import { sandboxFiles, desktopSandbox, prepareDesktopSandbox } from '../sandbox.mjs'
 import { createTransport } from '../deploy.mjs'
 import { sshFailure } from '../transport.mjs'
 import { sha256 } from '../wire.mjs'
@@ -105,4 +106,75 @@ test('real Windows ACL confines the existing runner and child PowerShell, detect
     assert.equal(await desktopSandbox(path),undefined)
     await assert.rejects(run('three',"Set-Content .\\unsafe.txt 'bad'"),/沙箱执行失败/)
     await assert.rejects(readFile(join(root,'unsafe.txt')), {code:'ENOENT'})
+  })
+
+test('desktop startup provisions verified Koffi locally and preserves an existing conflict', {skip:!offline}, async()=>{
+  for (const arch of ['x64','arm64']) {
+    const dir=await home()
+    const file=join(dir,'koffi-3.1.1-'+arch+'.node')
+    const acl=join(dir,'windows-acl-ed8a775ed6f36afb.mjs')
+    const download=async(url,options)=>{
+      assert.equal(options.redirect,'error')
+      assert.equal(url,'https://registry.npmjs.org/@koromix/koffi-win32-'+arch+'/-/koffi-win32-'+arch+'-3.1.1.tgz')
+      return new Response(await archive(arch))
+    }
+    const reuse=async()=>assert.fail('download should not run')
+    await copyFile(new URL('../vendor/windows-acl.mjs',import.meta.url),acl)
+    assert.match(await prepareDesktopSandbox(dir,{arch,download:async()=>new Response('bad')}),/校验失败/)
+    await assert.rejects(readFile(file),{code:'ENOENT'})
+    assert.match(await prepareDesktopSandbox(dir,{arch,download:async()=>{throw new Error('offline')}}),/Windows 网络/)
+    assert.equal(await prepareDesktopSandbox(dir,{arch,download}),undefined)
+    assert.equal(await desktopSandbox(dir,arch),acl)
+    assert.equal(await prepareDesktopSandbox(dir,{arch,download:reuse}),undefined)
+    await writeFile(file,'conflict')
+    assert.match(await prepareDesktopSandbox(dir,{arch,download:reuse}),/保留/)
+    assert.equal(await readFile(file,'utf8'),'conflict')
+    assert.equal(await desktopSandbox(dir,arch),undefined)
+    assert.equal((await readdir(dir)).length,2)
+  }
+})
+
+test('desktop sandbox preparation fails closed without a trusted local ACL module',async()=>{
+  const dir=await home()
+  const download=async()=>assert.fail('download should not run')
+  assert.match(await prepareDesktopSandbox(dir,{arch:'x86',download}),/ARM64/)
+  assert.match(await prepareDesktopSandbox(dir,{arch:'x64',download}),/读取/)
+  await writeFile(join(dir,'windows-acl-ed8a775ed6f36afb.mjs'),'wrong')
+  assert.match(await prepareDesktopSandbox(dir,{arch:'x64',download}),/校验失败/)
+})
+
+test('installed desktop components enforce workspace boundaries in a real PowerShell child',
+  {skip: process.platform!=='win32' || !offline},async()=>{
+    const base=await home(), dir=join(base,'DshDesktop')
+    await mkdir(dir)
+    for (const file of ['sandbox.mjs','runner.mjs','wire.mjs','desktop-helper.mjs'])
+      await copyFile(new URL('../'+file,import.meta.url),join(dir,file))
+    await copyFile(new URL('../vendor/windows-acl.mjs',import.meta.url),join(dir,'windows-acl-ed8a775ed6f36afb.mjs'))
+    const error=await prepareDesktopSandbox(dir,{download:async()=>new Response(await archive(process.arch))})
+    assert.equal(error,undefined)
+    // Supply the same argv[1] and installed module directory as the desktop
+    // helper, without opening a pairing port or attaching to the user's desktop.
+    const script=[
+      "import {desktopSandbox} from './sandbox.mjs'",
+      "import {handle} from './runner.mjs'",
+      "import {receive} from './wire.mjs'",
+      "const dir=process.cwd(), project='demo', base=process.argv[2]",
+      "await handle({meta:{project,op:'open'}},base)",
+      "for(const [job,command] of [['one',\"Set-Content .\\\\ok.txt 'inside'\"],['two',\"Set-Content ..\\\\outside.txt 'bad'\"]]) {",
+      "  const acl=await desktopSandbox(dir)",
+      "  const packet=await handle({meta:{project,op:'workspaceExec',job,command,seconds:10}},base,acl)",
+      "  const {meta}=await receive([packet])",
+      "  if(meta.state!=='finished') throw new Error(JSON.stringify(meta))",
+      "  console.log(meta.exitCode)",
+      "}"
+    ].join('\n')
+    const {stdout}=await promisify(execFile)(process.execPath,
+      ['--input-type=module','-e',script,join(dir,'desktop-helper.mjs'),base],
+      {cwd:dir,windowsHide:true,timeout:35000})
+    const [inside,outside]=stdout.trim().split(/\s+/).map(Number)
+    assert.equal(inside,0)
+    assert.ok(outside>0)
+    const work=join(base,'DshVM','work')
+    assert.match(await readFile(join(work,'demo','ok.txt'),'utf8'),/inside/)
+    await assert.rejects(readFile(join(work,'outside.txt')),{code:'ENOENT'})
   })

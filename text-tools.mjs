@@ -17,7 +17,10 @@ export function textOperation(op, args) {
   const write = op === 'write', patch = op === 'apply_patch'
   const start = args.offset ?? 0
   if (!Number.isSafeInteger(start) || start < 0) throw new Error('文本偏移量无效。')
-  if (op === 'search') text(args.query)
+  if (op === 'search') {
+    if (args.query === '') throw new Error('搜索内容不能为空。')
+    text(args.query)
+  }
   if (write) text(args.content,true)
   if (patch) { text(args.before); text(args.after,true) }
   const change = write || patch
@@ -41,7 +44,10 @@ export function textOperation(op, args) {
       const data = await read()
       prior = sha256(data)
       if (revision !== undefined && prior !== revision) throw new Error('文件已变化，请重新读取。')
-      const value = text(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data),true)
+      let value
+      try { value = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data) }
+      catch { throw new Error('文件不是有效的 UTF-8 文本，可能是二进制文件或使用了其他编码。请用 vm_pull 下载。') }
+      if (value.includes('\0')) throw new Error('文件包含空字符，可能是二进制文件。请用 vm_pull 下载。')
       // Paging offsets count UTF-16 code units. Never split an emoji across pages.
       const splitsPair = i => i > 0 && i < value.length && /[\uDC00-\uDFFF]/.test(value[i])
       if (splitsPair(start)) throw new Error('偏移量位于字符中间。请使用返回的 nextOffset。')
@@ -59,7 +65,8 @@ export function textOperation(op, args) {
           matches.push({offset:pos,snippet:value.slice(splitsPair(left)?left-1:left,splitsPair(right)?right+1:right)})
           pos+=args.query.length
         }
-        return {state:'searched',path,sha256:prior,matches,nextOffset:pos<0?null:pos}
+        const more = pos >= 0 && value.indexOf(args.query,pos) >= 0
+        return {state:'searched',path,sha256:prior,matches,nextOffset:more ? pos : null}
       }
       if (patch) {
         const i=value.indexOf(args.before)

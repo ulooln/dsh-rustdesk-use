@@ -93,8 +93,57 @@ public static class DshWindow {
         public string appId, name, path, windowId;
     }
 
+    // Query only. WindowsPrincipal.IsInRole can require a duplicable primary
+    // token. Read enabled group SIDs directly so a filtered admin's deny-only
+    // SID is not mistaken for an elevated desktop application.
+    const uint TokenQuery = 0x0008;
+    const uint Enabled = 0x00000004;
+    const int TokenGroups = 2, TokenElevation = 20;
+    [StructLayout(LayoutKind.Sequential)] struct Group {
+        public IntPtr sid;
+        public uint attributes;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Groups {
+        public uint count;
+        public Group first;
+    }
+    [DllImport("advapi32.dll",SetLastError=true)]
+    static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr data, int length, out int required);
+    static readonly SecurityIdentifier admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null);
+
+    public static bool StandardOwner(IntPtr process, SecurityIdentifier user) {
+        IntPtr token;
+        Check(OpenProcessToken(process,TokenQuery,out token),"无法读取窗口所属进程的身份。");
+        try {
+            using (var owner = new WindowsIdentity(token)) {
+                if (!user.Equals(owner.User)) return false;
+            }
+            int size;
+            GetTokenInformation(token,TokenGroups,IntPtr.Zero,0,out size);
+            int start = Marshal.OffsetOf(typeof(Groups),"first").ToInt32();
+            int stride = Marshal.SizeOf(typeof(Group));
+            Check(size>=start && size<=1024*1024,"无法查询窗口账户的组信息。");
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try {
+                int used;
+                Check(GetTokenInformation(token,TokenElevation,buf,sizeof(int),out used) && used==4,"无法核对进程提升状态。");
+                if (Marshal.ReadInt32(buf)!=0) return false;
+                Check(GetTokenInformation(token,TokenGroups,buf,size,out used) && used>=start && used<=size,
+                    "无法读取窗口账户的组信息。");
+                int count = Marshal.ReadInt32(buf);
+                Check(count>=0 && count<=(used-start)/stride,"窗口账户的组信息无效。");
+                for (int i=0;i<count;i++) {
+                    var g = (Group)Marshal.PtrToStructure(IntPtr.Add(buf,start+i*stride),typeof(Group));
+                    if ((g.attributes & Enabled)!=0 && admins.Equals(new SecurityIdentifier(g.sid))) return false;
+                }
+                return true;
+            } finally { Marshal.FreeHGlobal(buf); }
+        } finally { CloseHandle(token); }
+    }
+
     // Never read titles, capture content or send input during discovery.
-    static Target Identify(IntPtr h) {
+    static Target Identify(IntPtr h, out bool failed) {
+        failed = false;
         int pid, cloaked;
         if (!IsWindowVisible(h) || GetWindowThreadProcessId(h,out pid)==0 ||
             DwmGetWindowAttribute(h,14,out cloaked,4)!=0 || cloaked!=0) return null;
@@ -102,14 +151,7 @@ public static class DshWindow {
             using (var p = Process.GetProcessById(pid))
             using (var self = Process.GetCurrentProcess())
             using (var me = WindowsIdentity.GetCurrent()) {
-                IntPtr token;
-                if (p.SessionId!=self.SessionId || pid==self.Id || !OpenProcessToken(p.Handle,8,out token)) return null;
-                try {
-                    using (var owner = new WindowsIdentity(token)) {
-                        if (!me.User.Equals(owner.User) || new WindowsPrincipal(owner).IsInRole(WindowsBuiltInRole.Administrator))
-                            return null;
-                    }
-                } finally { CloseHandle(token); }
+                if (p.SessionId!=self.SessionId || pid==self.Id || !StandardOwner(p.Handle,me.User)) return null;
                 string path = p.MainModule.FileName;
                 if (String.IsNullOrEmpty(path) || path.Length>512 || !Path.IsPathRooted(path)) return null;
                 string id;
@@ -119,7 +161,10 @@ public static class DshWindow {
                 return new Target { hwnd=h, appId=id, path=path, name=Path.GetFileName(path),
                     windowId=pid+":"+p.StartTime.ToUniversalTime().Ticks+":"+h.ToInt64() };
             }
-        } catch { return null; } // Closed or inaccessible processes are never targets.
+        } catch {
+            failed = true;
+            return null;
+        }
     }
 
     static object Discover(Action a) {
@@ -127,8 +172,11 @@ public static class DshWindow {
         var windows = new List<object>();
         var seen = new HashSet<string>();
         bool listing = a.method=="getApps";
-        EnumWindows(delegate(IntPtr h, IntPtr unused) {
-            var t = Identify(h);
+        int failures = 0;
+        bool enumerated = EnumWindows(delegate(IntPtr h, IntPtr unused) {
+            bool failed;
+            var t = Identify(h,out failed);
+            if (failed) failures++;
             if (t==null) return true;
             if (listing) {
                 if (seen.Add(t.appId)) apps.Add(new { t.appId, t.name, t.path });
@@ -140,13 +188,18 @@ public static class DshWindow {
             return apps.Count<100 && windows.Count<100;
         }, IntPtr.Zero);
         Unlocked();
+        Check(enumerated || apps.Count>=100 || windows.Count>=100,"Windows 未能枚举桌面窗口。");
+        if (listing && apps.Count==0 && failures>0)
+            throw new InvalidOperationException("没有可用的普通权限窗口。有 " + failures + " 个窗口无法核对所属账户或权限，请在同一账户打开普通应用后重试。");
         if (listing) return new { state="ok", apps };
         return new { state="ok", windows };
     }
 
     static void Verify(Action a, IntPtr hwnd) {
         Unlocked();
-        var target = Identify(hwnd);
+        bool failed;
+        var target = Identify(hwnd,out failed);
+        Check(!failed,"无法核对目标窗口的所属账户或权限。");
         Check(target!=null && target.appId==a.appId && target.windowId==a.windowId, "目标窗口已变化，请重新选择。");
         Check(!IsIconic(hwnd), "请先还原目标窗口。");
     }

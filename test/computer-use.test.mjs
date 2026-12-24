@@ -141,7 +141,7 @@ test('only bounded single-window actions are allowed on either end',()=>{
   assert.deepEqual(computerAction({method:'getApps',code:'ignored'}),{method:'getApps'})
 })
 
-test('PowerShell 5.1 compiles the window component and draws the cue off screen', {skip:process.platform!=='win32'}, async()=>{
+test('PowerShell 5.1 checks the current process with a query-only token and draws the cue off screen', {skip:process.platform!=='win32'}, async()=>{
   const env={...process.env}
   for (const key of Object.keys(env)) if(key.toLowerCase()==='psmodulepath') delete env[key]
   const ps=join(env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe')
@@ -150,6 +150,16 @@ $codec=[Web.Script.Serialization.JavaScriptSerializer]::new()
 $action=$codec.DeserializeObject([Console]::ReadLine())
 if ($action.text -cne '测试文字') {throw 'Input encoding mismatch'}
 if (![DshWindow]::Connected()) {throw 'Peer absent'}
+# Exercise the exact token query against our own process without accessing the desktop.
+$me=[Security.Principal.WindowsIdentity]::GetCurrent()
+$p=[Diagnostics.Process]::GetCurrentProcess()
+try {
+  $admin=[Security.Principal.WindowsPrincipal]::new($me).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  $ok=[DshWindow]::StandardOwner($p.Handle,$me.User)
+  if ($ok -eq $admin) {throw 'Wrong token filtering'}
+  $foreign=[Security.Principal.SecurityIdentifier]::new('S-1-0-0')
+  if ([DshWindow]::StandardOwner($p.Handle,$foreign)) {throw 'Accepted another account'}
+} finally {$me.Dispose();$p.Dispose()}
 $bitmap=[Drawing.Bitmap]::new(240,150)
 $g=[Drawing.Graphics]::FromImage($bitmap)
 try {

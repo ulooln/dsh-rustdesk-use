@@ -8,7 +8,7 @@ import { createWorkspace } from '../workspace.mjs'
 import { registry } from './registry.mjs'
 
 const signal = new AbortController().signal
-async function fixture(t, {sandbox=true, beforeSend, computerUse}={}) {
+async function fixture(t, {sandbox=true, beforeSend, computerUse, sandboxIssue}={}) {
   const dir=await mkdtemp(join(resolve(process.env.VM_TEST_DIR || tmpdir()),'mode-'))
   const sessions=new Map(['main','side'].map(id=>[id,{id,header:{}}]))
   const host={name:'test',user:'A',port:22012,rustdeskId:'123456789',identityFile:join(dir,'key'),exchangeDir:dir}
@@ -35,7 +35,7 @@ async function fixture(t, {sandbox=true, beforeSend, computerUse}={}) {
     sessions,computerUse,workspaceRegistry:registry(['main','side']),
     policyOf:()=>({policy:'never',preset:'danger-full-access',sandbox:'danger-full-access'}),
     send:(_,m,data)=>ssh(m,data),
-    pair:async()=>({machine:{hostname:'win',root:'B-root',user:'B',sessionId:2,computerUse:!!computerUse,workspaceExec:sandbox,commandsWhenLocked:sandbox},
+    pair:async()=>({machine:{hostname:'win',root:'B-root',user:'B',sessionId:2,sandboxIssue,computerUse:!!computerUse,workspaceExec:sandbox,commandsWhenLocked:sandbox},
       close:()=>stop.abort(),signal:stop.signal,request:transport('B')})
   })
   t.after(()=>vm.dispose())
@@ -214,4 +214,43 @@ test('Computer Use requires full mode, an updated helper and outside access, wit
   const old=await fixture(t)
   await old.change('execution',{mode:'full',code:'a'.repeat(32)})
   assert.equal((await old.tool('computer_use',{method:'getApps'})).reason,'helper_update_required')
+})
+
+test('full search pages probe ahead and distinguish an empty query from invalid file data',async t=>{
+  const {tool,change,files}=await fixture(t)
+  await change('access',{setting:'workspace'})
+  const path='list.txt'
+  for (const n of [0,49,50,51,100,101]) {
+    files.set('A/'+path,Buffer.from('hit---\n'.repeat(n)+'end'))
+    const offsets=[]
+    let next=0,pages=0
+    do {
+      const result=await tool('search',{path,query:'hit',offset:next})
+      assert.ok(++pages<=Math.max(1,Math.ceil(n/50)))
+      offsets.push(...result.matches.map(m=>m.offset))
+      next=result.nextOffset
+    } while (next!==null)
+    assert.deepEqual(offsets,Array.from({length:n},(_,i)=>i*7))
+  }
+  await assert.rejects(tool('search',{path,query:''}),/搜索内容不能为空/)
+  for(const bytes of [[0xff],[65,0,66]]) {
+    files.set('A/'+path,Buffer.from(bytes))
+    await assert.rejects(tool('read',{path}),/二进制.*vm_pull/)
+  }
+  const exact='\ufeff测试\r\n'
+  files.set('A/'+path,Buffer.from(exact))
+  assert.equal((await tool('read',{path})).content,exact)
+})
+
+test('sandbox startup failure reaches the sidebar and blocked command without invoking another executor',async t=>{
+  const sandboxIssue='Koffi 下载内容校验失败。'
+  const {tool,change,calls,ui}=await fixture(t,{sandbox:false,sandboxIssue})
+  await change('execution',{mode:'full',code:'a'.repeat(32)})
+  await change('access',{setting:'workspace'})
+  assert.equal((await ui('list')).active.desktop.sandboxIssue,sandboxIssue)
+  assert.match((await tool('status')).access.message,/Koffi/)
+  const blocked=await tool('exec',{command:'Get-Date'})
+  assert.equal(blocked.reason,'sandbox_unavailable')
+  assert.match(blocked.message,/Koffi/)
+  assert.deepEqual(calls,[['A','open']])
 })

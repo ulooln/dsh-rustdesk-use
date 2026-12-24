@@ -15,6 +15,51 @@ import { computerAction } from './desktop-channel.mjs'
 import { pairDesktop } from './desktop-host.mjs'
 import { desktopKit, kitVersion } from './desktop-kit.mjs'
 
+// Older SSH runners and desktop helpers return Node filesystem errors as
+// strings. Normalize them on the host as well as local filesystem failures.
+function toolMessage(op, message) {
+  const job = op === 'status' || op === 'process'
+  const code = /^(E[A-Z0-9]+)(?::|$)/.exec(message)?.[1]
+  if (code==='ENOENT') return job
+    ? '当前账户的工作区中找不到该任务记录，请核对任务 ID 和运行模式。'
+    : '文件或目录不存在，请核对相对路径。'
+  if (code==='EEXIST') {
+    if (op==='pull') return '本地目标文件已存在，请换一个新文件名。（EEXIST）'
+    if (op==='push') return '远程目标文件已存在。确认需要覆盖后再设置 replace=true。（EEXIST）'
+    return '文件已存在。请先用 vm_read 读取，再提供 expectedSha256 更新。（EEXIST）'
+  }
+  if (code==='EACCES' || code==='EPERM') return '没有访问文件或目录的权限。'
+  if (code==='EBUSY') return '文件正在使用，请稍后重试。'
+  if (code==='ENOSPC') return '目标磁盘空间不足。'
+  if (code==='EISDIR' || message==='Only regular files can be transferred') return '只能传输普通文件，请勿选择目录或链接。'
+  if (code==='ENOTDIR' || message==='Directory link or invalid directory' || message==='Invalid base directory')
+    return '路径中含有链接或无效目录，请核对工作区路径。'
+  if (message==='Linked file or file over 64 MiB') return '文件含有硬链接或超过 64 MiB，无法传输。'
+  if (message==='File over 64 MiB') return '文件超过传输上限 64 MiB。'
+  if (message==='File changed during transfer') return '文件在传输期间已变化，请重新检查。'
+  if (message==='Invalid file path' || message.startsWith('Use a relative file path'))
+    return '请使用以 / 分隔的相对文件路径，不得包含上级目录、设备名或非法字符。'
+  if (code && /, (?:lstat|stat|mkdir|open|read|write|unlink|rename|realpath|scandir)\b/.test(message))
+    return '文件操作失败，请检查路径和权限。（' + code + '）'
+  return message
+}
+
+// Windows PowerShell can print the entire -Command argument for Write-Error.
+// Match the runner's exact framing, including on reads of older job records.
+// Keep the original stream byte count, truncation flag and unrelated stderr.
+function compactStderr(stderr) {
+  const raw = stderr?.text
+  if (typeof raw !== 'string' || !raw.includes('WriteErrorException')) return stderr
+  const head = /\$ErrorActionPreference = 'Stop'\r?\n\[Console\]::OutputEncoding = \[Text\.UTF8Encoding\]::new\(\$false\)\r?\n\$OutputEncoding = \[Console\]::OutputEncoding\r?\n\$global:LASTEXITCODE = 0\r?\n/.exec(raw)
+  if (!head) return stderr
+  const tail = /(?:\r?\n)if \(-not \$\?\) \{ if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}; exit 1 \}\r?\nexit 0\s*:\s*/g
+  tail.lastIndex = head.index + head[0].length
+  if (!tail.exec(raw)) return stderr
+  const body = raw.slice(tail.lastIndex)
+  const detail = body.replace(/\r?\n[^\r\n]*\r?\n\+ [^\r\n]*\r?\n\+ [~ \t]+\r?\n\s*\+ CategoryInfo[^\n]*\n\s*\+ FullyQualifiedErrorId\s*:\s*Microsoft\.PowerShell\.Commands\.WriteErrorException\s*$/,'')
+  return {...stderr,text:raw.slice(0,head.index) + 'Write-Error: ' + detail.trimEnd() + '\n'}
+}
+
 function inside(root, path) {
   const child = relative(root, path)
   return !isAbsolute(child) && child !== '..' && !child.startsWith('..' + sep)
@@ -159,7 +204,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       access.canGrant = false
       if (!desktop) access.message = '连接已关闭，请重新连接。'
     } else if (desktop && access.effect === 'workspace' && !workspaceSandbox) {
-      access.message = '当前助手没有可用的写入沙箱。工作区文件工具可用，受限命令将停止。'
+      access.message = (desktop.machine.sandboxIssue || '当前助手没有可用的写入沙箱。') +
+        '工作区文件工具可用，受限命令将停止。'
     }
     return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname, runner: l.runner,
       mode, user:desktop?.machine.user ?? l.target.user, kitVersion,
@@ -579,13 +625,24 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   }
 
   async function tool(op, args, exec, approval) {
+    try { return await executeTool(op,args,exec,approval) }
+    catch (err) {
+      if (typeof err?.message === 'string') {
+        const message = toolMessage(op,err.message)
+        if (message !== err.message) throw new Error(message)
+      }
+      throw err
+    }
+  }
+
+  async function executeTool(op, args, exec, approval) {
     pruneRemovedWorkspaces()
     const session = exec.agent?.session
     const workspace = await workspaceOf(session?.id, session)
     const id = workspace?.id
     const l = links.get(id)
     if (!l) throw new Error('当前 dsh 工作区没有绑定远程主机。请从左侧栏的「RustDesk 连接」选择主机，禁止改为在本机执行。')
-    if (op === 'status' && !args.job) return status(id, session)
+    if (op === 'status' && args.job === undefined) return status(id, session)
     if (l.abort.signal.aborted) throw new Error('自动隧道已关闭，请断开后重新连接。')
     const { target: t, project, desktop } = l
     if (l.pairing) throw new Error('交互桌面正在配对，请等待切换完成。')
@@ -626,16 +683,17 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       } else if (desktop && !outside && !desktop.machine.workspaceExec &&
           l.access.describe(session).effect === 'workspace') {
         return {state:'blocked',reason:'sandbox_unavailable',executed:false,
-          message:'当前助手不能提供写入沙箱。未执行，未放宽授权。'}
+          message:(desktop.machine.sandboxIssue || '当前助手不能提供写入沙箱。') + '未执行，未放宽授权。'}
       }
       if (outside && args.justification) detail = '申请本次以 Windows 登录账户完整权限执行，不限制工作区。\n' + args.justification + '\n' + detail
     } else if (['read','search','write','apply_patch'].includes(op)) {
       file = textOperation(op,args)
       detail = file.detail
-    } else if (op === 'process' && !args.job) {
+    } else if (op === 'process' && args.job === undefined) {
       detail = '查询当前工作区本次连接的任务列表'
     } else if (op === 'status' || op === 'process') {
-      meta.job = identifier(args.job)
+      try { meta.job = identifier(args.job) }
+      catch { throw new Error('任务 ID 无效，请使用 vm_exec 返回的任务 ID。') }
       detail = '读取 Windows 任务结果 ' + meta.job
     } else if (op === 'push' || op === 'pull') {
       partsOf(args.local)
@@ -723,7 +781,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     } catch (err) {
       if (l.desktop === desktop && !l.managed?.signal.aborted) {
         if (op === 'exec' && err.beforeLaunch && l.lastJob === meta.job) l.lastJob = previousJob
-        l.lastError = err.message
+        l.lastError = toolMessage(op,err.message)
         l.lastDiagnostic = err.diagnostic
       }
       if (op === 'exec' && jobs.has(meta.job)) jobs.get(meta.job).state = err.beforeLaunch ? 'not_started' : 'unknown'
@@ -732,6 +790,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     }
     const { v, bytes, sha256: digest, ...res } = reply.meta
     if (jobs.has(meta.job)) Object.assign(jobs.get(meta.job),{state:res.state,exitCode:res.exitCode})
+    if (res.stderr) res.stderr = compactStderr(res.stderr)
     res.mode = desktop ? 'full' : 'lite'
     if (desktop) {
       res.execution = 'desktop'

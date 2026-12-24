@@ -69,13 +69,14 @@ test('single-use desktop pairing rejects wrong keys, cross-project input, protec
 
 test('locked paired desktop permits explicit ordinary commands but rejects UI and disconnected sessions',async t=>{
   let state={...active,connected:true}, calls=[]
-  const {enter}=await listen(t,{inspect:async()=>state,sandbox:async()=>undefined,run:async({meta})=>{
+  const {enter}=await listen(t,{inspect:async()=>state,sandbox:async()=>undefined,sandboxIssue:'Koffi 校验失败',run:async({meta})=>{
     calls.push(meta.op)
     return encode({state:meta.op==='open'?'ready':'finished'})
   }})
   const request=await enter()
   const info=await request('open')
   assert.ok(info.meta.commandsWhenLocked)
+  assert.equal(info.meta.sandboxIssue,'Koffi 校验失败')
   state={...state,active:false}
   assert.equal((await request('exec',{interactive:false})).meta.state,'finished')
   assert.equal((await request('exec',{interactive:true})).meta.state,'blocked')

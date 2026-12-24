@@ -516,7 +516,9 @@ test('real Windows PowerShell repairs a failed transfer in a custom directory, r
           corrupt = false
         }
         const child = execFile(process.env.ComSpec, ['/d','/c',cmd], {
-          cwd:dir, env, encoding:'buffer', windowsHide:true, timeout:60000, signal
+          // The runtime stream has its own idle watchdog. A slow but advancing
+          // 90 MiB transfer can exceed one minute on a shared Windows runner.
+          cwd:dir, env, encoding:'buffer', windowsHide:true, timeout:node ? 180000 : 60000, signal
         }, (err,stdout,stderr) => {
           if (cut) return reject(lost())
           if (err) return reject(sshFailure(t,err,stderr))

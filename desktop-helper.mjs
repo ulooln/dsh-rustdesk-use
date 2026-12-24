@@ -8,10 +8,11 @@ import { createInterface } from 'node:readline/promises'
 import { computerAction, pointerMethods, listenForPair, packets, pairingCode, writePacket } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
 import { handle } from './runner.mjs'
-import { desktopSandbox } from './sandbox.mjs'
+import { desktopSandbox, prepareDesktopSandbox } from './sandbox.mjs'
 import pkg from './package.json' with { type: 'json' }
 
-const localSandbox = () => desktopSandbox(fileURLToPath(new URL('.',import.meta.url)))
+const helperDir = fileURLToPath(new URL('.',import.meta.url))
+const localSandbox = () => desktopSandbox(helperDir)
 
 // Inspect only our own logon session and desktop. UOI_IO is false on a
 // locked desktop or while a different input desktop (e.g. UAC) is active.
@@ -128,7 +129,7 @@ function windowSession(computer,signal) {
 }
 
 export async function serveDesktop(socket, { inspect = desktopState, run = handle, sandbox = localSandbox,
-  computer = nativeWindow, log = () => {} } = {}) {
+  computer = nativeWindow, sandboxIssue, log = () => {} } = {}) {
   const stop = new AbortController()
   socket.once('close',()=>stop.abort())
   socket.once('end',()=>stop.abort())
@@ -170,7 +171,10 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           if (info.state !== 'ready') throw new Error('桌面工作区尚未准备好。')
           project = meta.project
           paired = {sessionId,user}
-          result = encode({...info,sessionId,user,interactive,helperVersion:pkg.version,commandsWhenLocked:true,computerUse:true,workspaceExec:!!(await sandbox())})
+          const workspaceExec = !!(await sandbox())
+          result = encode({...info,sessionId,user,interactive,helperVersion:pkg.version,commandsWhenLocked:true,
+            computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
+              '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
         }
       }
@@ -264,11 +268,32 @@ async function main() {
   console.log('  仅在专用测试机中使用。不要把配对码发到聊天里。')
   console.log('  配对后锁屏仍允许运行普通命令。停止新请求请按 D 并回车。')
   console.log('  断开会禁止新请求。已经启动的程序可能继续运行。')
+  // beta.9's updater launches the new helper with the old installer.
+  // Initialize here so both that update path and clean installs are covered.
+  const controller = new AbortController()
+  cli.once('close',()=>controller.abort())
+  const installed = process.env.LOCALAPPDATA &&
+    relative(join(process.env.LOCALAPPDATA,'DshDesktop'),helperDir)===''
+  let sandboxIssue, preparing = !!installed
+  const preparation = (async()=>{
+    if (!installed) return
+    log('正在检查写入沙箱。缺少 Koffi 时将从 registry.npmjs.org 下载并校验。')
+    try {
+      const state = await desktopState()
+      if (state.elevated!==false || !state.interactive || state.sessionId<=0) {
+        sandboxIssue = '请用普通权限在测试账户桌面启动助手。'
+      } else {
+        sandboxIssue = await prepareDesktopSandbox(helperDir,{signal:controller.signal})
+      }
+    } catch { sandboxIssue = '写入沙箱准备失败，请检查助手目录后重启。' }
+    finally { preparing = false }
+    if (!controller.signal.aborted) log(sandboxIssue || '写入沙箱组件校验通过。')
+  })()
   menu()
   let reviewing = false, checking = false, declined, closed = false
   const source = await readFile(new URL('./update-source.txt',import.meta.url),'utf8').catch(()=> '')
   let pairing = false
-  const idle = () => !closed && !pending && !current && !pairing
+  const idle = () => !preparing && !closed && !pending && !current && !pairing
   async function checkUpdate() {
     if (checking || !idle() || !/^[a-z]:\\/i.test(source)) return
     checking = true
@@ -302,6 +327,9 @@ async function main() {
       stop()
       pairing = true
       try {
+        if (preparing) log('正在准备写入沙箱，完成后显示配对码。')
+        await preparation
+        if (controller.signal.aborted) break
         const state = await desktopState()
         const message = desktopBlock(state)
         if (message) { log(message); continue }
@@ -312,7 +340,7 @@ async function main() {
           socket.setKeepAlive(true,15000)
           socket.setTimeout(15000, () => socket.destroy())
           socket.once('data', () => socket.setTimeout(0))
-          try { await serveDesktop(socket,{log}) }
+          try { await serveDesktop(socket,{log,sandboxIssue}) }
           finally {
             socket.destroy()
             if (current === socket) { current = null; log('连接已结束。'); menu() }

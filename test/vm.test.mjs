@@ -191,6 +191,26 @@ test('sidebar diagnostics stay out of tool status and clear after recovery', asy
   assert.equal((await ui('list')).active.lastDiagnostic, undefined)
 })
 
+test('file and job errors redact absolute paths on both sides of the channel',async t=>{
+  const {vm,tool,exchangeDir}=await fixture(async (_,host,m)=>{
+    if (m.op==='open') return packet({state:'ready',os:'Windows'})
+    const message = m.op==='push' ? "EEXIST: file already exists, open 'C:\\private\\secret'" :
+      "ENOENT: no such file or directory, lstat 'C:\\private\\_dsh_results\\test.json'"
+    return packet({state:'error',message})
+  })
+  t.after(()=>vm.dispose())
+  const safe = re=>e=>re.test(e.message) && !/private|_dsh_results|lstat|dsh-vm-/.test(e.message)
+  for(const op of ['read','pull']) await assert.rejects(tool(op,{path:'a',local:'a',remote:'a'}),safe(/不存在/))
+  await assert.rejects(tool('write',{path:'a',content:'hi'}),safe(/expectedSha256/))
+  await assert.rejects(tool('push',{local:'missing',remote:'a'}),safe(/不存在/))
+  await writeFile(join(exchangeDir,'exists'),'data')
+  await assert.rejects(tool('push',{local:'exists',remote:'a'}),safe(/replace=true/))
+  for (const op of ['status','process']) {
+    await assert.rejects(tool(op,{job:'abc'}),safe(/找不到该任务/))
+    for (const job of ['',null,'..','!','_dsh_results']) await assert.rejects(tool(op,{job}),safe(/任务 ID 无效/))
+  }
+})
+
 test('real Windows child process, binary roundtrip, exit code, job retrieval and timeout',
   { skip: process.platform !== 'win32' }, async () => {
     const runner = new URL('../runner.mjs', import.meta.url).href
@@ -219,6 +239,14 @@ test('real Windows child process, binary roundtrip, exit code, job retrieval and
     await tool('pull', { remote: 'output.bin', local: 'result.bin' })
     assert.deepEqual(await readFile(join(exchangeDir, 'result.bin')), payload)
     await assert.rejects(tool('pull', { remote: 'output.bin', local: 'result.bin' }), /EEXIST/)
+    const noisy = await tool('exec', { command: "Write-Output 'do-not-echo'; Write-Error 'sample error'" })
+    assert.equal(noisy.exitCode,1)
+    assert.match(noisy.stderr.text,/sample error/)
+    assert.doesNotMatch(noisy.stderr.text,/OutputEncoding|LASTEXITCODE|do-not-echo|ErrorActionPreference/)
+    assert.equal((await tool('process',{job:noisy.job})).stderr.text,noisy.stderr.text)
+    await assert.rejects(tool('process',{job:'missing'}),e=>/找不到该任务/.test(e.message) && !e.message.includes('_dsh_results'))
+    assert.doesNotMatch((await tool('status',{})).lastError,/_dsh_results/)
+    await assert.rejects(tool('read',{path:'missing.txt'}),e=>/不存在/.test(e.message) && !e.message.includes('DshVM'))
     const timed = await tool('exec', { command: 'Start-Sleep -Seconds 5', seconds: 1 })
     assert.equal(timed.state, 'timeout')
     vm.dispose()
