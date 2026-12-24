@@ -66,6 +66,7 @@ if ($Remove) {
 
 Write-Host 'DSH 桌面测试助手  ·  仅当前 Windows 用户'
 Write-Host '助手将在登录时显示终端。配对后，受信任的 dsh 工作区可在此账户下执行命令、读写文件和操作桌面。'
+Write-Host 'Computer Use 可截取指定窗口并使用键鼠，授权在 dsh 对话中完成。'
 Write-Host '请使用独立的普通测试账户。关闭助手或输入 D 可断开连接。'
 $action = '安装'
 if (Test-Path -LiteralPath $entry) {

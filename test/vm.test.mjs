@@ -239,7 +239,7 @@ test('real DSH defineTool, route header and no remote tools before attachment',
       effect: fn => fn(), tools: { register(t) { registered.set(t.name, t) } },
       connection: { fetch: { register(r) { route = r } } }, approval: allow }
     apply(ctx, { home: await mkdtemp(join(base, 'dsh-vm-plugin-')) })
-    assert.deepEqual([...registered.keys()].sort(), ['vm_apply_patch','vm_exec','vm_process','vm_pull','vm_push','vm_read','vm_search','vm_status','vm_write'])
+    assert.deepEqual([...registered.keys()].sort(), ['vm_apply_patch','vm_computer_use','vm_exec','vm_process','vm_pull','vm_push','vm_read','vm_search','vm_status','vm_write'])
     assert.equal(route.path, '/api/rustdesk-use')
     const call = headers => route.fetch(new Request('http://localhost/api/rustdesk-use', {
       method: 'POST', headers, body: JSON.stringify({ action: 'list' })
@@ -247,5 +247,7 @@ test('real DSH defineTool, route header and no remote tools before attachment',
     assert.equal((await call({})).status, 403)
     assert.equal((await route.fetch(new Request('http://localhost/api/rustdesk-use?desktopKit=bad'))).status,404)
     assert.equal((await (await call({ 'content-type': 'application/json', 'x-dsh-rustdesk-use': '1' })).json()).ok, true)
+    const computer = registered.get('vm_computer_use')
+    assert.match((await computer.execute({method:'getApps'},exec)).message,/没有绑定/)
     assert.match(await registered.get('vm_status').execute({}, exec), /没有绑定/)
   })

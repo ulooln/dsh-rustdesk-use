@@ -239,3 +239,27 @@ test('native desktop worker roundtrips a binary, PowerShell environment, exit co
     assert.equal((await request('status',{job})).meta.exitCode,7)
     assert.deepEqual((await request('pull',{remote:'output.bin'})).data,input)
   })
+test('paired Computer Use sends PNG bytes once, rejects replay and locked or switched desktops',async t=>{
+  const target={appId:'d'.repeat(24),windowId:'111:202:303'}
+  let state=active
+  const calls=[]
+  const {enter}=await listen(t,{inspect:async()=>state,sandbox:async()=>null,run:async()=>encode({state:'ready'}),
+    computer:async action=>{
+      calls.push(action)
+      return action.method==='screenshot' ? {state:'ok',width:400,height:200,png:'aGk='} : {state:'ok'}
+    }})
+  const request=await enter()
+  assert.ok((await request('open')).meta.computerUse)
+  const use=action=>request('computer_use',{action,interactive:false})
+  const shot=await use({...target,method:'screenshot'})
+  assert.equal(shot.data.toString(),'hi')
+  const click={...target,snapshotId:shot.meta.snapshotId,method:'click',x:10,y:20}
+  assert.equal((await use(click)).meta.state,'ok')
+  assert.equal(calls[1].width,400)
+  assert.equal((await use(click)).meta.state,'error')
+  state={...active,active:false,connected:true}
+  assert.equal((await use({method:'getApps'})).meta.state,'blocked')
+  state={...active,user:'different'}
+  assert.equal((await use({method:'getApps'})).meta.state,'blocked')
+  assert.equal(calls.length,2)
+})

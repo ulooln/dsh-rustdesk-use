@@ -146,7 +146,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.1-beta.8.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.1-beta.9.tgz"
 ```
 
 ### 检查侧栏入口
@@ -156,7 +156,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.1-beta.8`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.1-beta.9`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -188,7 +188,17 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 3. **每次连接配对一次。** 用 A 连接。从 HTTPS 或 localhost 打开的 dsh 主对话进入「RustDesk 连接 → 运行模式 → 完整模式」。在 B 的可见助手中输入 `P` 并回车，在两分钟内把一次性配对码填入面板，选择「配对并切换」。请勿把配对码发到聊天中。
 4. **核对账户。** 无参数 `vm_status` 返回 `mode`、`user`、`root`、`capabilities` 和 `access`。配对成功后应显示 `full`、B 的用户名和 B 的目录。同一工作区的主聊和侧聊共享目标。账户切换后文件不会迁移，完整授权和最近任务列表清空。配对断开时停止新操作，需重新配对或手动确认切回精简模式。
 
-窗口测试使用 `vm_exec` 加 `interactive=true`。它需要已解锁的输入桌面，按区外操作处理。锁屏后，支持 `commandsWhenLocked` 的助手在账户和会话仍相同且连接有效时可运行普通命令。锁屏、会话断开和注销是不同状态。旧助手可能要求每次执行前解锁。已启动的进程可能继续运行。屏幕查看及直接键鼠操作仍需独立工具。
+窗口测试使用 `vm_exec` 加 `interactive=true`。它需要已解锁的输入桌面，按区外操作处理。锁屏后，支持 `commandsWhenLocked` 的助手在账户和会话仍相同且连接有效时可运行普通命令。锁屏、会话断开和注销是不同状态。旧助手可能要求每次执行前解锁。已启动的进程可能继续运行。窗口截图和键鼠操作见下文。
+
+## Computer Use
+
+1. 更新插件和桌面助手至 `0.2.1-beta.9` 或更新版本，配对后确认 `vm_status` 返回 `mode=full` 且 `capabilities.computerUse=true`。请使用已解锁的普通测试账户。窗口组件依赖 Windows PowerShell 5.1、.NET Framework 和支持每显示器 DPI 的 Windows 10/11。
+2. 所有 `vm_computer_use` 操作都按区外操作检查权限。只读模式禁用。工作区模式下需要区外审批，`never` 无法逐次批准。完全权限加 `never` 时先在面板给本次连接授权。无论采用哪种模式，应用访问和系统键鼠仍需分别通过 dsh 对话授权。没有人工答复通道时会停止。
+3. `getApps` 列出当前桌面普通账户可用的应用名称和 `appId`。`getWindows` 带上选定的 `appId`，批准后返回标题和 `windowId`。之后的请求都带这两个 ID。窗口最小化时请先手动还原，窗口不在前台时可尝试 `activate`。Windows 可能拒绝切换前台。
+4. `screenshot` 只请求目标窗口的图像。图片作为 dsh 附件发送，模型需支持图片输入。硬件加速或受保护内容可能显示黑屏。窗口截图上限为 16777216 像素和 16 MiB。
+5. 使用返回图片的像素坐标，左上角为原点。`mouseMove`、`click`、`drag`、`scroll` 均需最近一次截图的 `snapshotId` 和 `x`、`y`。`drag` 还要指定 `toX`、`toY`。`scroll` 的 `lines` 正数向下。截图两分钟后失效，操作后重新截图。键盘使用 `pressKey`（如 `ctrl+a`）或 `typeText`（单次最多 1000 个字符）。焦点、窗口大小或遮挡变化时应重新观察，勿直接重放操作。
+
+应用和键鼠的允许或拒绝决定仅保留在当前调用方和本次配对内。需要重新选择时可断开后重新配对。插件通过现有桌面通道调用 Windows 窗口接口，操作范围为选定的窗口，暂未提供全屏截图或无障碍树。
 
 ### 两种模式共用的工具
 

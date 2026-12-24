@@ -11,6 +11,7 @@ import { startManaged } from './managed.mjs'
 import { createHostKeys, hostAlias } from './hostkey.mjs'
 import { errorWithDiagnostic } from './diagnostic.mjs'
 import { connectionAccess } from './access.mjs'
+import { computerAction } from './desktop-channel.mjs'
 import { pairDesktop } from './desktop-host.mjs'
 import { desktopKit, kitVersion } from './desktop-kit.mjs'
 
@@ -31,7 +32,7 @@ function profile(t) {
 }
 
 export function createWorkspace(home, { send = createTransport(home), tunnel = openTunnel, manage = startManaged,
-  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, prepareKit, workspaceRegistry, sessions, policyOf } = {}) {
+  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, prepareKit, computerUse, workspaceRegistry, sessions, policyOf } = {}) {
   const file = join(home, 'targets.json')
   const links = new Map()
   const pending = new Map()
@@ -163,7 +164,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname, runner: l.runner,
       mode, user:desktop?.machine.user ?? l.target.user, kitVersion,
       capabilities: { commands:!offline, files:!offline, jobs:!offline, workspaceSandbox,
-        interactive:!!desktop && !offline, computerUse:false,
+        interactive:!!desktop && !offline, computerUse:!!computerUse && desktop?.machine.computerUse===true && !offline,
         commandsWhenLocked:!offline && (!desktop || desktop.machine.commandsWhenLocked === true),
         commandsWithoutLogin:!offline && !desktop },
       access, execution: desktop ? 'desktop' : 'ssh',
@@ -590,10 +591,19 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (l.pairing) throw new Error('交互桌面正在配对，请等待切换完成。')
     if (desktop?.signal.aborted) return {state:'blocked',reason:'desktop_disconnected',executed:false,
       message:'交互桌面已断开，请重新配对。未回退到 SSH。'}
-    const signal = AbortSignal.any([exec.signal, l.abort.signal, shutdown.signal])
+    const signal = AbortSignal.any([exec.signal, l.abort.signal, shutdown.signal,
+      ...(op==='computer_use' && desktop ? [desktop.signal] : [])])
     const meta = { op:op === 'process' ? 'status' : op, project }
-    let detail, data, localDir, file, outside = false
-    if (op === 'exec') {
+    let detail, data, localDir, file, action, outside = false
+    if (op === 'computer_use') {
+      if (!desktop) return {state:'blocked',reason:'full_mode_required',executed:false,message:'Computer Use 需要配对完整模式。'}
+      if (!computerUse || desktop.machine.computerUse!==true)
+        return {state:'blocked',reason:'helper_update_required',executed:false,message:'请更新桌面助手并重新配对。'}
+      action = computerAction(args)
+      outside = true
+      detail = 'Computer Use 在工作区范围外访问 Windows 桌面 · ' + action.method +
+        (action.windowId ? ' · 窗口 ' + action.windowId : '')
+    } else if (op === 'exec') {
       if (args.interactive !== undefined && typeof args.interactive !== 'boolean') throw new Error('interactive 必须是布尔值。')
       if (args.interactive && !desktop) return {state:'blocked',reason:'full_mode_required',executed:false,
         message:'此测试需要完整模式。请在运行模式中配对，未执行命令。'}
@@ -655,7 +665,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     const destination = desktop ? '交互桌面 ' + desktop.machine.user + ' · Session ' +
       desktop.machine.sessionId + ' · ' + desktop.machine.root : l.machine.root
     const reason = 'Windows ' + t.name + ' · ' + l.machine.hostname + ' · ' + destination + '\n' + detail
-    const { recheck, confined, canAsk } = await l.access.authorize(session, approval, { agent: exec.agent, toolName: 'vm_' + op,
+    const { recheck, confined, canAsk, revision, callerVersion } = await l.access.authorize(session, approval, { agent: exec.agent, toolName: 'vm_' + op,
       callId: exec.callId, signal, reason }, outside)
     async function checkWorkspace() {
       signal.throwIfAborted()
@@ -682,6 +692,9 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       await checkWorkspace()
       return reply
     }
+    if (action) return computerUse({desktop,revision,callerVersion,exec,signal,check:checkWorkspace,action,
+      host:t.name + ' · ' + desktop.machine.user,
+      send:a=>request({...meta,action:a})})
     if (file) {
       const result = await file.perform((operation,payload) => request({...operation,project},payload))
       return {...result,mode:desktop?'full':'lite'}

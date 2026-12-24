@@ -1,6 +1,7 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createComputerUse, computerSpec, computerOutput } from './computer-use.mjs'
 import { createWorkspace } from './workspace.mjs'
 import { prepareDesktopKit } from './deploy.mjs'
 import { redactDiagnostic } from './diagnostic.mjs'
@@ -17,6 +18,7 @@ const path = {type:'string',required:true,description:'Windows 工作区相对�
 const offset = {type:'integer',description:'从上次 nextOffset 继续，默认 0'}
 const expectedSha256 = {type:'string',description:'vm_read 返回的 64 位小写 SHA-256 摘要'}
 const specs = [
+  computerSpec,
   ['read', '读取 Windows 工作区 UTF-8 文件，返回文本、摘要和分页偏移。', {path,offset}],
   ['search', '在一个 Windows 工作区文本文件中搜索字面文本，最多返回 50 处。', {
     path, offset, query:{type:'string',required:true,description:'搜索文本'}
@@ -50,7 +52,7 @@ const specs = [
 export function apply(ctx, config) {
   const home = config?.home ?? join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'rustdesk-use')
   const vm = createWorkspace(home, {
-    prepareKit:prepareDesktopKit,
+    prepareKit:prepareDesktopKit, computerUse:createComputerUse(ctx),
     workspaceRegistry: ctx.workspaceRegistry, sessions: ctx.sessions,
     policyOf(session) {
       const policy = ctx.approval.effectivePolicy(session)
@@ -94,12 +96,16 @@ export function apply(ctx, config) {
   for (const [op, description, parameters] of specs) {
     ctx.effect(() => ctx.tools.register(defineTool({
       name: 'vm_' + op, description, parameters, timeoutMs: op === 'exec' ? 1020000 : 180000,
-      output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+      output: op === 'computer_use' ? computerOutput : { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
       async execute(args, exec) {
-        try { return JSON.stringify(await vm.tool(op, args, exec, ctx.approval)) }
+        try {
+          const value = await vm.tool(op, args, exec, ctx.approval)
+          return op === 'computer_use' ? value : JSON.stringify(value)
+        }
         catch (err) {
           exec.signal.throwIfAborted()
-          return JSON.stringify({ state: 'error', message: err.message })
+          const value = { state: 'error', message: err.message }
+          return op === 'computer_use' ? value : JSON.stringify(value)
         }
       }
     })), 'rustdesk-use: ' + op)

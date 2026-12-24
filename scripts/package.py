@@ -85,6 +85,11 @@ def main():
         "desktop-setup.ps1", "Install-Desktop.cmd", "Remove-Desktop.cmd", "LICENSE")}
     for script in ("Install-Desktop.cmd", "Remove-Desktop.cmd"):
         windows[script] = windows[script].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    marker = b"/*window-source*/null"
+    if windows["desktop-helper.mjs"].count(marker) != 1:
+        raise ValueError("Missing window adapter entry")
+    source = json.dumps(plugin["desktop-window.cs"].decode(), ensure_ascii=False).encode()
+    windows["desktop-helper.mjs"] = windows["desktop-helper.mjs"].replace(marker, source)
     acl = plugin["vendor/windows-acl.mjs"]
     windows["windows-acl-" + hashlib.sha256(acl).hexdigest()[:16] + ".mjs"] = acl
     windows["README.md"] = read_source("docs/windows.md")

@@ -34,7 +34,7 @@ export async function pairDesktop(target, project, code, signal, launch = spawn)
     return {...channel, machine:{user:meta.user, root:meta.root, hostname:meta.hostname, sessionId:meta.sessionId,
       helperVersion:typeof meta.helperVersion === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?$/.test(meta.helperVersion)
         ? meta.helperVersion : undefined,
-      workspaceExec:meta.workspaceExec === true, commandsWhenLocked:meta.commandsWhenLocked === true}}
+      computerUse:meta.computerUse === true, workspaceExec:meta.workspaceExec === true, commandsWhenLocked:meta.commandsWhenLocked === true}}
   } catch (err) {
     channel?.close()
     stop()

@@ -8,7 +8,7 @@ import { createWorkspace } from '../workspace.mjs'
 import { registry } from './registry.mjs'
 
 const signal = new AbortController().signal
-async function fixture(t, {sandbox=true, beforeSend}={}) {
+async function fixture(t, {sandbox=true, beforeSend, computerUse}={}) {
   const dir=await mkdtemp(join(resolve(process.env.VM_TEST_DIR || tmpdir()),'mode-'))
   const sessions=new Map(['main','side'].map(id=>[id,{id,header:{}}]))
   const host={name:'test',user:'A',port:22012,rustdeskId:'123456789',identityFile:join(dir,'key'),exchangeDir:dir}
@@ -32,10 +32,10 @@ async function fixture(t, {sandbox=true, beforeSend}={}) {
   }
   const ssh=transport('A')
   const vm=createWorkspace(dir,{
-    sessions,workspaceRegistry:registry(['main','side']),
+    sessions,computerUse,workspaceRegistry:registry(['main','side']),
     policyOf:()=>({policy:'never',preset:'danger-full-access',sandbox:'danger-full-access'}),
     send:(_,m,data)=>ssh(m,data),
-    pair:async()=>({machine:{hostname:'win',root:'B-root',user:'B',sessionId:2,workspaceExec:sandbox,commandsWhenLocked:sandbox},
+    pair:async()=>({machine:{hostname:'win',root:'B-root',user:'B',sessionId:2,computerUse:!!computerUse,workspaceExec:sandbox,commandsWhenLocked:sandbox},
       close:()=>stop.abort(),signal:stop.signal,request:transport('B')})
   })
   t.after(()=>vm.dispose())
@@ -191,4 +191,27 @@ test('revocation between reading and writing a patch prevents the write',async t
   revoke=()=>change('access',{setting:'readonly'})
   await assert.rejects(tool('apply_patch',{path:'txt',before:'start',after:'end'}),/变化/)
   assert.equal(files.get('A/txt').toString(),'start')
+})
+test('Computer Use requires full mode, an updated helper and outside access, with no SSH fallback',async t=>{
+  const computerUse=async ({send,action})=>(await send(action)).meta
+  const {change,tool,calls,stop}=await fixture(t,{computerUse})
+  const use=()=>tool('computer_use',{method:'getApps'})
+  assert.equal((await use()).reason,'full_mode_required')
+  await change('execution',{mode:'full',code:'a'.repeat(32)})
+  assert.equal((await tool('status')).capabilities.computerUse,true)
+  await assert.rejects(use(),/never/)
+  await change('access',{setting:'workspace'})
+  await assert.rejects(use(),/超出工作区/)
+  await change('access',{setting:'readonly'})
+  await assert.rejects(use(),/只读/)
+  await change('access',{setting:'follow'})
+  await change('access',{setting:'grant'})
+  await use()
+  assert.deepEqual(calls,[['A','open'],['B','computer_use']])
+  stop.abort()
+  assert.equal((await use()).reason,'desktop_disconnected')
+  assert.equal((await tool('status')).capabilities.computerUse,false)
+  const old=await fixture(t)
+  await old.change('execution',{mode:'full',code:'a'.repeat(32)})
+  assert.equal((await old.tool('computer_use',{method:'getApps'})).reason,'helper_update_required')
 })

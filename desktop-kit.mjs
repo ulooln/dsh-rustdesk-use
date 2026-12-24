@@ -54,6 +54,10 @@ async function build() {
     const bytes = await read(name)
     entries.set(name, name.endsWith('.cmd') ? Buffer.from(bytes.toString().replace(/\r?\n/g,'\r\n')) : bytes)
   }
+  const source = (await read('desktop-window.cs')).toString()
+  const helper = entries.get('desktop-helper.mjs').toString()
+  if (!helper.includes('/*window-source*/null')) throw new Error('缺少窗口组件入口。')
+  entries.set('desktop-helper.mjs',Buffer.from(helper.replace('/*window-source*/null',()=>JSON.stringify(source))))
   const acl = await read('vendor/windows-acl.mjs')
   entries.set('windows-acl-' + sha256(acl).slice(0,16) + '.mjs',acl)
   entries.set('README.md',await read('docs/windows.md'))

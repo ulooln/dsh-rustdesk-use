@@ -115,7 +115,7 @@ export function connectionAccess(sessions, policyOf, signal) {
           current.policy !== info.policy || current.preset !== info.preset)
         throw new Error(stale)
     }
-    return { recheck, confined: workspace && !outside, canAsk: info.policy === 'ask' }
+    return { recheck, revision:selected.revision, callerVersion:version, confined: workspace && !outside, canAsk: info.policy === 'ask' }
   }
 
   function retarget() {

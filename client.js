@@ -681,6 +681,9 @@ window.__ModuleLoader__.load({
           active.capabilities?.workspaceSandbox ? '写入沙箱可用' : '写入沙箱不可用',
           active.capabilities?.commandsWhenLocked ? '锁屏可运行普通命令' : '运行命令需要解锁'
         ].join(' · ')),
+        !selecting && paired && hint(active.capabilities?.computerUse
+          ? 'Computer Use 可用。窗口截图和系统键鼠超出工作区范围，需在各自对话中授权。'
+          : '使用 Computer Use 需更新 Windows 桌面助手并重新配对。'),
         !selecting && hint(paired ? '命令、文件和窗口测试共用桌面账户。桌面交互需要解锁。' :
           full ? '已停止新操作。请重新配对或确认切换精简模式。' :
           '通过 SSH 运行命令、处理文件和查询任务，无需登录桌面。窗口测试请选择完整模式。'))

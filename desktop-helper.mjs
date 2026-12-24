@@ -1,10 +1,11 @@
+import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { readFile, readdir, lstat, realpath } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
-import { listenForPair, packets, pairingCode, writePacket } from './desktop-channel.mjs'
+import { computerAction, pointerMethods, listenForPair, packets, pairingCode, writePacket } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
 import { handle } from './runner.mjs'
 import { desktopSandbox } from './sandbox.mjs'
@@ -69,7 +70,69 @@ export function desktopBlock(state, needsInput = true) {
     return '环境阻塞。请解锁并切回测试账户的当前输入桌面，关闭安全提示后再运行。'
 }
 
-export async function serveDesktop(socket, { inspect = desktopState, run = handle, sandbox = localSandbox, log = () => {} } = {}) {
+
+// The kit embeds this fixed source so beta.8's existing updater can verify and
+// install the same list of files. No request data is compiled or interpolated.
+const embeddedSource = /*window-source*/null
+export const windowLoader = String.raw`
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$source = ConvertFrom-Json -InputObject ([Console]::ReadLine())
+Add-Type -TypeDefinition $source.code -ReferencedAssemblies System.Drawing,System.Windows.Forms,System.Web.Extensions
+`
+const windowCommand = windowLoader + '[Console]::WriteLine([DshWindow]::Run([Console]::ReadLine()))'
+
+export async function nativeWindow(action,signal) {
+  const shell = join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe')
+  const code = embeddedSource ?? await readFile(new URL('./desktop-window.cs',import.meta.url),'utf8')
+  signal.throwIfAborted()
+  const work = promisify(execFile)(shell,['-NoProfile','-NonInteractive','-STA','-Command',windowCommand],
+    {windowsHide:true,timeout:20000,maxBuffer:24*1024*1024})
+  work.child.stdin.on('error',()=>{})
+  const cancel = () => work.child.stdin.destroy()
+  signal.addEventListener('abort',cancel,{once:true})
+  work.child.stdin.write(JSON.stringify({code})+'\n'+JSON.stringify(action)+'\n')
+  try {
+    const {stdout} = await work
+    return JSON.parse(stdout.trim())
+  } catch {
+    throw new Error('Windows 窗口组件运行失败或超时，请检查 PowerShell、.NET 和桌面状态。请先核对操作结果。')
+  } finally {
+    signal.removeEventListener('abort',cancel)
+    cancel()
+  }
+}
+
+function windowSession(computer,signal) {
+  let frame
+  return async args=>{
+    const action = computerAction(args)
+    const {method,appId,windowId} = action
+    if (pointerMethods.includes(method)) {
+      if (!frame || frame.snapshotId!==action.snapshotId || appId!==frame.appId || windowId!==frame.windowId ||
+          Date.now()>frame.expires)
+        throw new Error('截图已失效，请重新截图。')
+      Object.assign(action,{width:frame.width,height:frame.height})
+    }
+    if (windowId) frame = undefined
+    const result = await computer(action,signal)
+    signal.throwIfAborted()
+    if (result.state!=='ok') return encode({state:'error',message:result.message || '无法完成窗口操作。'})
+    if (method!=='screenshot') return encode(result)
+    const {width,height,png} = result
+    const snapshotId = randomUUID()
+    frame = {width,height,appId,windowId,snapshotId,expires:Date.now()+120000}
+    return encode({state:'ok',snapshotId,width,height},Buffer.from(png,'base64'))
+  }
+}
+
+export async function serveDesktop(socket, { inspect = desktopState, run = handle, sandbox = localSandbox,
+  computer = nativeWindow, log = () => {} } = {}) {
+  const stop = new AbortController()
+  socket.once('close',()=>stop.abort())
+  socket.once('end',()=>stop.abort())
+  const windows = windowSession(computer,stop.signal)
   let project, paired
   for await (const {meta, data} of packets(socket)) {
     if (socket.destroyed) break
@@ -79,16 +142,16 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
       if (!project) {
         if (op !== 'open') throw new Error('请先配对。')
         identifier(meta.project)
-      } else if (project !== meta.project || !['exec','workspaceExec','status','push','pull'].includes(op)) {
+      } else if (project !== meta.project || !['exec','workspaceExec','status','push','pull','computer_use'].includes(op)) {
         throw new Error('桌面请求与已配对的工作区不匹配。')
       }
       if (op === 'push' || op === 'pull') {
         if (partsOf(meta.remote)[0].toLowerCase() === '_dsh_results') throw new Error('任务记录目录不可传输。')
       }
-      if (op === 'open' || op === 'exec' || op === 'workspaceExec') {
+      if (op === 'computer_use' || op === 'open' || op === 'exec' || op === 'workspaceExec') {
         const status = await inspect().catch(() => null)
         if (socket.destroyed) break
-        const message = desktopBlock(status, op === 'open' || meta.interactive !== false) ||
+        const message = desktopBlock(status, op === 'computer_use' || op === 'open' || meta.interactive !== false) ||
           (paired && (paired.sessionId !== status.sessionId || paired.user !== status.user)
             ? '环境阻塞。当前账户或会话已改变，请重新配对。' : null)
         if (message) {
@@ -107,9 +170,14 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           if (info.state !== 'ready') throw new Error('桌面工作区尚未准备好。')
           project = meta.project
           paired = {sessionId,user}
-          result = encode({...info,sessionId,user,interactive,helperVersion:pkg.version,commandsWhenLocked:true,workspaceExec:!!(await sandbox())})
+          result = encode({...info,sessionId,user,interactive,helperVersion:pkg.version,commandsWhenLocked:true,computerUse:true,workspaceExec:!!(await sandbox())})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
         }
+      }
+      if (op === 'computer_use') {
+        const action = computerAction(meta.action)
+        log('Computer Use · ' + action.method + ' · ' + project)
+        result = await windows(action)
       }
       if (op === 'workspaceExec') {
         acl = await sandbox()
@@ -192,6 +260,7 @@ async function main() {
   }
   console.log('\n  DSH · Windows 桌面测试助手 ' + pkg.version + '\n')
   console.log('  配对将允许 dsh 工作区在当前账户下运行 PowerShell、操作桌面和传输文件。')
+  console.log('  Computer Use 可截取指定窗口并使用系统键鼠，授权在 dsh 对话中完成。')
   console.log('  仅在专用测试机中使用。不要把配对码发到聊天里。')
   console.log('  配对后锁屏仍允许运行普通命令。停止新请求请按 D 并回车。')
   console.log('  断开会禁止新请求。已经启动的程序可能继续运行。')

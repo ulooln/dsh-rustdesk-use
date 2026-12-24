@@ -121,3 +121,51 @@ export async function pairChannel(stream, code, signal) {
   }
   return { request, close, signal:closed.signal }
 }
+
+// Shared validation. Only these fields can reach the fixed Windows adapter.
+export const computerMethods = ['getApps','getWindows','activate','screenshot','mouseMove','click','scroll','drag','pressKey','typeText']
+export const pointerMethods = ['mouseMove','click','scroll','drag']
+export const inputMethods = [...pointerMethods,'pressKey','typeText']
+
+export function computerAction(args) {
+  const method = args?.method
+  function need(ok, name) { if (!ok) throw new Error('Computer Use 参数无效或缺少 ' + name) }
+  need(computerMethods.includes(method),'method')
+  const action = {method}
+  if (method === 'getApps') return action
+  function token(key,pattern) {
+    need(typeof args[key] === 'string' && pattern.test(args[key]),key)
+    action[key] = args[key]
+  }
+  token('appId',/^[a-f0-9]{24}$/)
+  if (method === 'getWindows') return action
+  token('windowId',/^\d{1,10}:\d{1,20}:\d{1,20}$/)
+  if (pointerMethods.includes(method)) {
+    token('snapshotId',/^[a-f0-9-]{36}$/)
+    for (const k of method === 'drag' ? ['x','y','toX','toY'] : ['x','y']) {
+      need(Number.isInteger(args[k]) && args[k]>=0 && args[k]<32768,k)
+      action[k] = args[k]
+    }
+    if (method === 'click') {
+      action.button = args.button ?? 'left'
+      action.count = args.count ?? 1
+      need(['left','right','middle'].includes(action.button) && [1,2].includes(action.count),'button / count')
+    } else if (method === 'scroll') {
+      need(Number.isInteger(args.lines) && args.lines && Math.abs(args.lines)<=20,'lines')
+      action.lines = args.lines
+    }
+  }
+  if (method === 'typeText') {
+    need(typeof args.text === 'string' && args.text.length && args.text.length <= 1000 &&
+      args.text.isWellFormed() && !/[\x00-\x1f\x7f]/.test(args.text),'text')
+    action.text = args.text
+  }
+  if (method === 'pressKey') {
+    need(typeof args.key === 'string' && /^(?:(?:ctrl|shift|alt)\+){0,2}(?:[a-z0-9]|f(?:[1-9]|1[012])|enter|tab|space|escape|backspace|delete|home|end|left|right|up|down|pageup|pagedown)$/i.test(args.key),'key')
+    action.key = args.key.toLowerCase()
+    const keys = action.key.split('+')
+    need(new Set(keys).size === keys.length && !(keys.includes('alt') && ['tab','escape','delete','space'].includes(keys.at(-1))) &&
+      !(keys.includes('ctrl') && keys.at(-1)==='escape'),'key')
+  }
+  return action
+}
