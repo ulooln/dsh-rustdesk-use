@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { join } from 'node:path'
 import { windowLoader } from '../desktop-helper.mjs'
 import { computerAction } from '../desktop-channel.mjs'
-import { createComputerUse, computerOutput } from '../computer-use.mjs'
+import { createComputerUse, computerOutput, computerSpec } from '../computer-use.mjs'
 
 const appId='a'.repeat(24), windowId='123:456:789'
 const app={appId,name:'Test.exe',path:'C:\\Test.exe'}
@@ -80,6 +80,64 @@ test('dsh approvals separate app discovery, content and input by caller and link
   scope.desktop={}
   await discover()
   assert.equal(prompts.length,6)
+})
+
+test('scroll requires a snapshot, both pixel coordinates and a nonzero line count',async()=>{
+  const [,description,schema]=computerSpec
+  assert.match(description,/scroll 必填 appId、windowId、snapshotId、x、y、lines/)
+  for (const name of ['snapshotId','x','y','lines']) assert.match(schema[name].description,/scroll.*必填/)
+  const {call,discover,calls,prompts}=harness()
+  await discover()
+  const {snapshotId}=await call('screenshot')
+  const args={snapshotId,x:0,y:399,lines:-20}
+  for (const k of Object.keys(args)) {
+    assert.throws(()=>call('scroll',{...args,[k]:undefined}),new RegExp('缺少 '+k+'$'))
+  }
+  assert.throws(()=>call('scroll',{...args,lines:0}),/lines/)
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion])
+  const result=await call('scroll',args)
+  assert.deepEqual(calls.at(-1),{...target,method:'scroll',snapshotId,x:1,y:799,lines:-20})
+  assert.deepEqual(result.authorization,{application:'reused',systemInput:'approved_now'})
+  await assert.rejects(call('scroll',args),/重新/)
+})
+
+test('reports new and reused decisions independently without forwarding authorization to Windows',async()=>{
+  const {call,scope,prompts,calls}=harness()
+  const unused={application:'not_required',systemInput:'not_required'}
+  assert.deepEqual((await call('getApps')).authorization,unused)
+  assert.deepEqual((await call('getWindows')).authorization,{...unused,application:'approved_now'})
+  const shot=await call('screenshot')
+  assert.deepEqual(shot.authorization,{...unused,application:'reused'})
+  assert.deepEqual(JSON.parse(computerOutput.render({},shot)[0].text).authorization,shot.authorization)
+  assert.deepEqual((await call('pressKey',{key:'tab'})).authorization,{application:'reused',systemInput:'approved_now'})
+  assert.deepEqual((await call('typeText',{text:'hello'})).authorization,{application:'reused',systemInput:'reused'})
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion,inputQuestion])
+  assert.ok(calls.every(a=>!Object.hasOwn(a,'authorization')))
+  scope.desktop={}
+  await call('getApps')
+  assert.equal((await call('getWindows')).authorization.application,'approved_now')
+  assert.equal((await call('pressKey',{key:'tab'})).authorization.systemInput,'approved_now')
+})
+
+test('an explicit denial of either approval card blocks dispatch and is not silently retried',async()=>{
+  for(const deny of [appQuestion,inputQuestion]) {
+    const {services,call,calls}=harness()
+    const asked=[]
+    services.userQuestions.ask=async({questions:[q]})=>{
+      asked.push(q.id)
+      assert.equal(q.intent.kind,'approval')
+      assert.equal(q.intent.always,undefined)
+      assert.deepEqual(q.options.map(o=>o.label),[q.intent.approve,q.intent.reject])
+      return {answers:[{id:q.id,selected:[q.id===deny ? q.intent.reject : q.intent.approve]}]}
+    }
+    await call('getApps')
+    if (deny===inputQuestion) await call('getWindows')
+    for(let i=0;i<2;i++) await assert.rejects(deny===appQuestion ? call('getWindows') :
+      call('pressKey',{key:'enter'}),/未获准/)
+    assert.deepEqual(asked,deny===appQuestion?[appQuestion]:[appQuestion,inputQuestion])
+    assert.deepEqual(calls.map(a=>a.method),deny===appQuestion?['getApps']:['getApps','getWindows'])
+    if (deny===inputQuestion) assert.equal((await call('screenshot')).state,'ok')
+  }
 })
 
 test('denied, unavailable, custom and stale answers cannot cause input',async()=>{

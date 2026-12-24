@@ -199,6 +199,7 @@ test('Computer Use requires full mode, an updated helper and outside access, wit
   assert.equal((await use()).reason,'full_mode_required')
   await change('execution',{mode:'full',code:'a'.repeat(32)})
   assert.equal((await tool('status')).capabilities.computerUse,true)
+  await assert.rejects(tool('computer_use',{method:'scroll',lines:2}),/scroll 需要 appId、windowId、snapshotId、x、y、lines/)
   await assert.rejects(use(),/never/)
   await change('access',{setting:'workspace'})
   await assert.rejects(use(),/超出工作区/)

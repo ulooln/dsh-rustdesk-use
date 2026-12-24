@@ -656,6 +656,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       if (!desktop) return {state:'blocked',reason:'full_mode_required',executed:false,message:'Computer Use 需要配对完整模式。'}
       if (!computerUse || desktop.machine.computerUse!==true)
         return {state:'blocked',reason:'helper_update_required',executed:false,message:'请更新桌面助手并重新配对。'}
+      if (args.method==='scroll' && ['appId','windowId','snapshotId','x','y','lines'].some(k=>args[k]==null))
+        throw new Error('scroll 需要 appId、windowId、snapshotId、x、y、lines。请先截图，再提供滚动区域内的像素坐标。')
       action = computerAction(args)
       outside = true
       detail = 'Computer Use 在工作区范围外访问 Windows 桌面 · ' + action.method +

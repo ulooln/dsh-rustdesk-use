@@ -80,6 +80,20 @@ exit $LASTEXITCODE
 - 在安装版助手上检查 `workspaceSandbox`，选择「工作区操作」，分别测试工作区内写入成功、区外写入被拒绝。模拟断网、包摘要错误和已有冲突文件时，检查失败原因和原文件保留情况。
 - 搜索 50、100 个匹配项应分别在第一页、第二页结束。核对空查询、二进制文件和不存在的任务 ID 的中文错误。检查 `Write-Error` 的即时结果和任务记录查询均保留错误描述及原退出码。
 
+## 验证 Computer Use 授权卡
+
+在新的配对和对话中使用空白测试窗口。区外操作审批仍按现有策略单独处理。
+
+| 操作 | `authorization.application` | `authorization.systemInput` |
+| --- | --- | --- |
+| `getApps` | `not_required` | `not_required` |
+| 首次 `getWindows`，允许该应用 | `approved_now` | `not_required` |
+| `screenshot` | `reused` | `not_required` |
+| 首次 `scroll`，允许系统键鼠 | `reused` | `approved_now` |
+| 重新截图后再滚动 | `reused` | `reused` |
+
+两次滚动均要带上 `appId`、`windowId`、最新的 `snapshotId`、`x`、`y`、`lines`。另开对话分别验证拒绝应用和拒绝键鼠。前者不能读取窗口标题，后者仍可对已允许的应用截图。拒绝后重试不应再次弹卡或执行被拒操作。记录客户端实际显示的两种卡片，勿用操作成功代替对卡片的确认。
+
 ## 验证窗口操作
 
 1. 在专用虚拟机空白记事本中测试。确认精简模式和旧助手均拒绝 `vm_computer_use`。切换完整模式，核对助手版本、账户和 `capabilities.computerUse`。
