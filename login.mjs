@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { loginUser, sshBaseArgs } from './transport.mjs'
 import { identifier, sha256 } from './wire.mjs'
@@ -21,14 +21,18 @@ async function privatePath(path, directory) {
     throw new Error('SSH 专用密钥路径或权限异常，请核对插件目录。')
 }
 
+export function loginIdentity(home, target) {
+  const id = identifier(target.name)
+  const scope = JSON.stringify([id, target.rustdeskId, target.serverMode, target.server, loginUser(target.user).toLowerCase()])
+  return join(home, 'login-keys', sha256(Buffer.from(scope)), 'id_ed25519')
+}
+
 // Never write to an identity path supplied by a browser. Publish a complete pair
 // in a private per-host, per-account directory without replacing an old key.
 export async function loginKey(home, target, signal) {
   const root = join(home, 'login-keys')
-  const id = identifier(target.name)
-  const scope = JSON.stringify([id, target.rustdeskId, target.serverMode, target.server, loginUser(target.user).toLowerCase()])
-  const dir = join(root, sha256(Buffer.from(scope)))
-  const identityFile = join(dir, 'id_ed25519')
+  const identityFile = loginIdentity(home, target)
+  const dir = dirname(identityFile)
   await mkdir(root, { recursive: true, mode: 0o700 })
   await privatePath(root, true)
   try { await privatePath(dir, true) }
@@ -37,7 +41,7 @@ export async function loginKey(home, target, signal) {
     const fresh = await mkdtemp(join(root, '.new-'))
     const file = join(fresh, 'id_ed25519')
     try {
-      await run('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'dsh-rustdesk-' + id, '-f', file],
+      await run('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'dsh-rustdesk-' + target.name, '-f', file],
         { signal, timeout: 15000, windowsHide: true })
       await rename(fresh, dir)
     } catch (err) {

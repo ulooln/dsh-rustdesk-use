@@ -2,13 +2,13 @@
 
 [中文](README.md) · [Setup guide](docs/setup.md) · [Windows helper](docs/windows.md) · [Changes](CHANGELOG.md)
 
-Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.1-beta.10`** is experimental. Install this version from source. The older GitHub Release has a different interface.
+Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.1-beta.11`** is experimental. Install this version from source. The older GitHub Release has a different interface.
 
 ## Choose a runtime
 
 | | Lite · 精简模式 | Full · 完整模式 |
 | --- | --- | --- |
-| Windows account | SSH account A | A second, signed-in standard desktop account B |
+| Windows account | SSH account A | Signed-in standard desktop user B, which can be A |
 | Use cases | Unattended builds, CLI tests, file transfer | The same tools plus tests that need windows, text controls or input methods |
 | Requirements | RustDesk tunnel, SSH and the provisioned runner | Keep SSH connected and pair the visible helper on B |
 | Locked screen | Ordinary commands supported | Ordinary commands on a connected, previously paired session with a compatible helper |
@@ -17,7 +17,10 @@ Build on Linux and run software tests on a dedicated Windows PC or VM from DeepS
 
 ![Example showing full mode selected before pairing](docs/images/helper.png)
 
-The blue button follows your selection. The current account stays visible until pairing or confirmation succeeds. Switching changes the account for commands, files and jobs together. The access setting remains selected. Full access grants and recent job lists are cleared. Files stay with their original account. Loss of the desktop connection blocks new requests until you pair again or confirm a switch to lite.
+The blue button follows your selection. The current account stays visible until pairing or confirmation succeeds. Commands, files and jobs use the active account. Both modes use the same workspace when the same Windows profile is selected. Separate profiles keep separate files. Switching modes or desktops clears the full-access grant and recent jobs even for the same account. The access setting stays selected.
+
+- To change only the desktop, choose **桌面助手 → 更换桌面**. SSH stays connected. Operations pause until you pair with a new code from the target desktop or confirm **解除配对** to return to lite.
+- To change the SSH login, choose **主机连接 → SSH 登录账户 → 更换**, save and reconnect. Managed keys follow the account. A custom private key path stays as configured.
 
 ## Install and connect
 
@@ -60,7 +63,7 @@ Tool-enabled conversations in one DSH workspace share the connection, progress a
 - `never` disables approval prompts and blocks out-of-scope operations in workspace mode. In a full-access main chat you may explicitly authorize this connection under **跟随会话**. Full-access chats in the workspace may then run arbitrary PowerShell commands with the Windows account's permissions. Workspace-limited chats keep their write restrictions and request their own one-time approvals outside it. Closing the original chat leaves the grant intact. Revoking, changing the remote mode or disconnecting clears it for the whole workspace. Reconnecting starts without a grant.
 - `vm_status` reports the last verified workspace or reads a saved job result. `vm_push` and `vm_pull` transfer one file of up to 64 MiB. `vm_exec` starts a new Windows PowerShell 5.1 process for each call. The remote directory persists. `vm_process` lists the 50 most recent plugin jobs or checks a job ID. `vm_read`, `vm_search`, `vm_write` and `vm_apply_patch` handle a single UTF-8 file up to 1 MiB. A full overwrite requires the last read's SHA-256 digest. A patch must match exactly once.
 - Run `[Environment]::OSVersion.VersionString` through `vm_exec` as a first check. Review the target and command before approving. If a connection drops, check the job ID before retrying. A disconnect cannot guarantee that a remote process stopped.
-- The Linux-to-Windows path with separate accounts still requires live verification. The sidebar was tested with isolated DSH Web profiles on 0.2.2-rc.5 and 0.3.0-rc.3. Custom builds still require verification. VM provisioning and screen viewing require separate tools.
+- The Linux-to-Windows path with either account setup still requires live verification. The sidebar was tested with isolated DSH Web profiles on 0.2.2-rc.5 and 0.3.0-rc.3. Custom builds still require verification. VM provisioning and screen viewing require separate tools.
 - Automatic mode on Linux x64 or ARM64 downloads and verifies [rdcli v0.2.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.2.0). The device password goes to that process via `RDC_PASSWORD`. Other processes under the same OS account or administrators may read it. Public servers may require an existing RustDesk login. Use HTTPS or localhost on a trusted machine. Manual mode avoids supplying the device password to the plugin.
 - A Windows account's permissions apply to all remote commands. Use disposable test environments. Do not send credentials in chat or share raw logs. For a security report, use GitHub private reporting if enabled, or request a private contact without publishing details.
 

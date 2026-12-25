@@ -95,7 +95,9 @@ window.__ModuleLoader__.load({
 .rdvm .facts dd{margin:0;white-space:normal;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .rdvm .route{padding:13px 14px;border-radius:10px;background:var(--vm-soft);display:flex;flex-direction:column;gap:5px}
 .rdvm .route code{font:13px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}
-.rdvm .access{display:grid;gap:8px;border-top:1px solid var(--vm-line);padding-top:12px;font-size:13px}
+.rdvm .account{overflow-wrap:anywhere;font-size:13px}
+.rdvm .account button{min-height:28px;padding:4px 9px;font-size:12px}
+.rdvm .access{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;border-top:1px solid var(--vm-line);padding-top:12px;font-size:13px}
 .rdvm .access .segment{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
 @media(max-width:500px){.rdvm .access .segment{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .rdvm .setup{display:grid;gap:7px;padding:10px 12px;border-radius:10px;background:var(--vm-soft);min-width:0;grid-template-columns:minmax(0,1fr)}
@@ -312,7 +314,7 @@ window.__ModuleLoader__.load({
         '确认两端使用相同的公共或自建服务器。', '自建服务请核对 hbbs 地址和服务器公钥。跟随客户端时确认本机能读取网络设置。'],
       [/rdcli|自动隧道需要 Linux|自动配置登录密钥需要 Linux/i, '主控端组件不可用', '自动连接依赖 Linux 环境和对应架构的工具，下载或执行权限可能受限。',
         '确认 dsh Host 的系统、架构和执行权限。', '若下载或校验失败，请按部署指南核对固定版本和文件摘要。'],
-      [/桌面配对|桌面助手|交互桌面|配对码|输入桌面/, '检查交互桌面', '桌面测试需要另一个已登录的普通 Windows 账户及其可用的输入桌面。',
+      [/桌面配对|桌面助手|交互桌面|配对码|输入桌面/, '检查交互桌面', '桌面助手需要在这台主机已解锁的普通账户下运行。可使用 SSH 登录账户或其他账户。',
         '在桌面账户中运行测试助手，解锁并保持该桌面处于活动状态。', '在助手窗口按 P 并回车，再把新配对码粘贴到本面板。',
         '确认 SSH 服务允许该 SSH 账户转发到 127.0.0.1:49579。无需向局域网开放此端口。'],
       [/远程操作权限|审批策略|授权本次连接|连接已变化/, '检查工作区授权', '同一工作区的对话共享本次连接的授权。实际操作仍受各自的 dsh 权限限制，never 会阻止逐次审批。',
@@ -404,7 +406,7 @@ window.__ModuleLoader__.load({
           h('dt', null, '主机别名'), h('dd', null, challenge.name),
           h('dt', null, 'RustDesk ID'), h('dd', null, challenge.rustdeskId)),
         h('form', { className: 'sub', onSubmit: submit, autoComplete: 'off' },
-          secure ? h('label', { className: 'field' }, 'Windows 用户名', h('input', { ref: user, required: true,
+          secure ? h('label', { className: 'field' }, 'SSH 登录账户（Windows 用户名）', h('input', { ref: user, required: true,
             defaultValue: challenge.user, maxLength: 63, spellCheck: false, autoComplete: 'off', placeholder: '普通本地账户' }))
             : h(ErrorNotice, { message: '输入 Windows 密码需要通过 HTTPS 或 localhost 打开 dsh。' }),
           secure && h('label', { className: 'field' }, 'Windows 账户密码',
@@ -489,13 +491,33 @@ window.__ModuleLoader__.load({
           '，首次从 GitHub 下载并校验。设备密码只传给本次隧道进程。公共服务可能需要主控端已登录。'))
     }
 
-    function HostForm({ draft, setDraft, existing, cancel, save, busy, inputRef, canConnect }) {
+    function HostForm({ draft, setDraft, existing, cancel, save, busy, inputRef, canConnect, connected }) {
       const update = patch => setDraft(previous => ({ ...previous, ...patch }))
       function field(label, key, placeholder, props = {}) {
         return h('label', { className: 'field' }, label, h('input', {
           value: draft[key] ?? '', placeholder, required: true, autoComplete: 'off', spellCheck: false,
           onChange: e => update({ [key]: e.target.value }), ...props
         }))
+      }
+      const account = field('SSH 登录账户', 'user', 'dshtest', { maxLength:63, autoFocus:!!draft.originalUser })
+      const guidance = hint('SSH 负责连接主机和准备助手。桌面助手可使用同一普通账户或其他普通账户。')
+      const warning = connected && hint('保存会断开本工作区的连接，结束桌面配对并清除本次授权。远端文件保留。')
+      if (draft.originalUser) {
+        const {originalUser, ...host} = draft
+        const user = host.user.trim()
+        const unchanged = !user || user.toLowerCase() === originalUser.toLowerCase()
+        return h('form',{className:'sub',onSubmit:e=>{
+          e.preventDefault()
+          if (!busy && !unchanged) save({...host,user},false)
+        }},
+          h('strong',null,'更换 SSH 登录账户 · ' + draft.name),
+          account, guidance,
+          hint('只换桌面请在完整模式选择「更换桌面」。更换 SSH 账户后请重新连接，按提示配置登录密钥。'),
+          hint('自动配置的密钥按账户分别使用。自定义私钥路径会保留，可在「编辑 → 高级设置」修改。'),
+          warning,
+          box('bar',button('取消',cancel,{disabled:!!busy}),
+            button(connected ? '保存并断开' : '保存账户',undefined,
+              {className:'push primary',type:'submit',disabled:!!busy || unchanged})))
       }
       const mode = draft.serverMode
       return h('form', { className: 'sub', onSubmit: e => {
@@ -509,6 +531,7 @@ window.__ModuleLoader__.load({
       box('pair', field('RustDesk ID', 'rustdeskId', '123 456 789'),
         field('主机别名', 'name', '默认 win-设备ID', { required: false, disabled: existing, pattern: '[a-z0-9][a-z0-9_\\-]{0,47}', title: '小写英文、数字、下划线和短横线，首位为字母或数字' })),
       canConnect && h(Password, { inputRef, busy }),
+      account, guidance,
       box('field', 'RustDesk 服务器', box('segment', ...Object.entries(modes).map(([key, label]) =>
         button(label, () => update({ serverMode: key }), { key, 'aria-pressed': mode === key })))),
       mode === 'custom' ? box('sub',
@@ -517,8 +540,7 @@ window.__ModuleLoader__.load({
         hint('仅用于这台主机。不要填写私钥、密码或 API 令牌。'))
         : hint(mode === 'public' ? '本次通过 RustDesk 公共服务器查找设备。' : '使用 Linux 端 RustDesk 当前的网络配置。'),
       h('details', { open: existing || undefined }, h('summary', null, '高级设置 · SSH、运行器与文件交换'),
-        box('sub', box('pair', field('本地 TCP 端口', 'port', '22011', { type: 'number', min: 1024, max: 65535 }),
-        field('Windows 用户', 'user', 'dshtest')),
+        box('sub', field('本地 TCP 端口', 'port', '22011', { type: 'number', min: 1024, max: 65535 }),
       field('Windows 运行器目录', 'runnerDir', '自动选择，或填写 D:\\Tools\\DshVM', { required: false, maxLength: 180 }),
       hint('留空时复用已有安装，首次部署到 %USERPROFILE%\\DshVM\\runtime。更换目录会保留原文件和测试工作区。'),
       box('field', '运行时来源', box('segment',
@@ -533,7 +555,7 @@ window.__ModuleLoader__.load({
       field('Linux SSH 私钥路径', 'identityFile', '/home/dev/.ssh/dsh_win11'),
       field('Linux 文件交换目录', 'exchangeDir', '/home/dev/project/vm-exchange'),
       hint('请预先建立交换目录。首次连接可使用 Windows 账户密码自动配置登录密钥。已有密钥可在上方填写路径。'))),
-      hint(canConnect ? '连接后进入 Windows 的 default 目录，当前 dsh 工作区内的对话共用连接。' : '请在尚未连接主机的 dsh 工作区中打开对话。'),
+      warning || hint(canConnect ? '连接后进入 Windows 的 default 目录，当前 dsh 工作区内的对话共用连接。' : '请在尚未连接主机的 dsh 工作区中打开对话。'),
       box('bar', button('取消', cancel, { className: 'plain', disabled: busy }),
         button('保存主机', undefined, { type: 'submit', value: 'save', className: canConnect ? 'push' : 'primary push', disabled: busy }),
         canConnect && button(busy === 'auto' ? '正在连接…' : '连接', undefined, { type: 'submit', value: 'auto', className: 'primary', disabled: !!busy })))
@@ -642,7 +664,9 @@ window.__ModuleLoader__.load({
       const desktop = active.desktop
       const full = active.mode === 'full'
       const paired = full && desktop?.connected
-      const selectedMode = selecting || active.mode
+      const replacing = selecting === 'replace'
+      const selectedMode = replacing ? 'full' : selecting || active.mode
+      const pairing = selectedMode === 'full' && !paired
       const disabled = !!busy || !canWorkspace
       function submit(event) {
         event.preventDefault()
@@ -654,27 +678,44 @@ window.__ModuleLoader__.load({
       return box('access',
         box('line', h('strong', null, '运行模式'),
           h('small', { className:'push' }, busy === 'execution' ? '正在切换…' :
-            paired ? '当前 · ' + desktop.user + ' · Session ' + desktop.sessionId :
-            full ? '完整模式已断开' : '当前 · SSH · ' + host.user)),
+            paired ? '当前 · 桌面 · ' + desktop.user :
+            full ? '等待重新配对' : '当前 · SSH · ' + host.user)),
         box('segment execution',
           button('精简模式', () => setSelecting(full ? 'lite' : false),
             { 'aria-pressed':selectedMode === 'lite', disabled:!!busy }),
           button('完整模式', () => setSelecting(paired ? false : 'full'), {
             'aria-pressed':selectedMode === 'full', disabled:!!busy || (disabled && !paired),
             title: disabled ? '请在受支持的主对话中配对桌面助手' : undefined })),
-        selecting === 'lite' && box('setup',
-          h('strong', null, '切换到精简模式？'),
-          hint('将结束整个工作区的桌面配对，改用 SSH 账户 ' + host.user + '。文件不会迁移，本次完整授权会清除。'),
+        (selecting === 'lite' || replacing) && box('setup',
+          h('strong', null, replacing ? '更换本工作区的桌面？' : '解除配对并切换到精简模式？'),
+          hint(replacing
+            ? '将断开当前桌面，保留 SSH 连接。重新配对或明确切回精简模式前，工作区内的远程操作会暂停。'
+            : '本工作区内所有对话将改用 SSH 账户 ' + host.user + '。' +
+              (desktop.sharedWorkspace ? '两种模式共用文件目录。' : '文件将留在各自的目录中。')),
+          hint('本次完整授权和 Computer Use 授权将清除。'),
           box('line', button('取消', () => setSelecting(false),{disabled:!!busy}),
-            button('确认切换', () => run('execution', {mode:'lite',scope,revision}), {className:'primary',disabled:!!busy}))),
-        selectedMode === 'full' && active.kitVersion && h(DesktopKit,{key:'kit-'+revision,active,sessionId,workspaceId,busy,run}),
-        selecting === 'full' && (window.isSecureContext ? h('form', { key:'pair-'+revision, className:'sub', onSubmit:submit },
-          hint('在另一个 Windows 账户的助手中按 P 并回车，输入两分钟内有效的配对码。配对成功后才会切换账户。'),
+            button(replacing ? '断开并更换' : '确认切换',
+              () => run('execution', {mode:replacing ? 'replace' : 'lite',scope,revision}),
+              {className:'primary',disabled:!!busy || (replacing && disabled)}))),
+        selectedMode === 'full' && box('access',
+          box('line',h('strong',null,'桌面助手'),
+            h('small',{className:'push'},paired ? '已配对' : full ? '已断开 · 操作暂停' : '待配对')),
+          desktop && h('dl',{className:'facts'},
+            h('dt',null,paired ? '当前桌面账户' : '上次桌面账户'),h('dd',null,desktop.user),
+            h('dt',null,'会话编号'),h('dd',null,'Session ' + desktop.sessionId),
+            paired && h('dt',null,'工作目录'),paired && h('dd',null,desktop.sharedWorkspace
+              ? '与 SSH 共用文件目录' : '与 SSH 分开存放，文件不会自动复制')),
+          full && !replacing && box('line account',
+            paired && button('更换桌面',()=>setSelecting('replace'),{disabled}),
+            button('解除配对',()=>setSelecting('lite'),{disabled:!!busy})),
+          !replacing && active.kitVersion && h(DesktopKit,{key:'kit-'+revision,active,sessionId,workspaceId,busy,run})),
+        pairing && (window.isSecureContext ? h('form', { key:'pair-'+revision, className:'sub', onSubmit:submit },
+          hint('用普通账户登录并解锁 Windows 桌面，可与 SSH 账户 ' + host.user + ' 相同。在助手中按 P 并回车，输入两分钟内有效的配对码。'),
           h('label', { className:'field' }, '一次性配对码',
             h('input', { ref:code, type:'password', autoComplete:'off', maxLength:32, pattern:'[0-9a-fA-F]{32}',
               required:true, autoFocus:true, placeholder:'仅在此处粘贴，不要发到对话里' })),
-          hint('同一工作区的命令和文件都将使用桌面账户。权限模式保留，完整授权清除，原文件不会迁移。'),
-          box('line', button('取消', () => setSelecting(false), {disabled:!!busy}),
+          hint('配对后，本工作区的命令、文件和窗口操作使用桌面账户。相同目录共用文件，不同目录不自动复制。权限模式保留，本次完整授权清除。'),
+          box('line', !full && button('取消', () => setSelecting(false), {disabled:!!busy}),
             button('配对并切换', undefined, {type:'submit',className:'primary',disabled}))) :
           hint('请使用 HTTPS 或 localhost 打开 dsh 后再配对。')),
         !selecting && paired && hint([
@@ -686,7 +727,7 @@ window.__ModuleLoader__.load({
           ? 'Computer Use 可用。窗口截图和系统键鼠超出工作区范围，需在各自对话中授权。'
           : '使用 Computer Use 需更新 Windows 桌面助手并重新配对。'),
         !selecting && hint(paired ? '命令、文件和窗口测试共用桌面账户。桌面交互需要解锁。' :
-          full ? '已停止新操作。请重新配对或确认切换精简模式。' :
+          full ? '重新配对可继续使用完整模式。SSH 登录账户保持不变。' :
           '通过 SSH 运行命令、处理文件和查询任务，无需登录桌面。窗口测试请选择完整模式。'))
     }
 
@@ -704,7 +745,7 @@ window.__ModuleLoader__.load({
         h('dl', { className: 'facts' },
           h('dt', null, 'dsh 工作区'), h('dd', null, workspace.title),
           h('dt', null, '主机'), h('dd', null, host.name + ' · ' + active.hostname),
-          h('dt', null, active.desktop ? '桌面账户' : 'Windows 用户'), h('dd', null, active.desktop?.user ?? host.user),
+          h('dt', null, active.desktop ? '桌面账户' : 'SSH 登录账户'), h('dd', null, active.desktop?.user ?? host.user),
           h('dt', null, '远端目录'), h('dd', null, active.root),
           h('dt', null, '本地工作区'), h('dd', null, workspace.path),
           h('dt', null, '本地交换目录'), h('dd', null, host.exchangeDir)),
@@ -835,7 +876,13 @@ window.__ModuleLoader__.load({
           if (action === 'execution') delete payload.code
           const value = await response
           receive(value)
-          if (action === 'save') choose(payload.host.name)
+          if (action === 'save') {
+            choose(payload.host.name)
+            if (draft?.originalUser) {
+              setProject(here ? active.project : project)
+              setNote({text:'SSH 登录账户已保存。请重新连接主机。'})
+            }
+          }
           if (action === 'remove') choose('')
           if (action === 'tunnel') setNote({ text: value.tunnel.note })
           if (action === 'disconnect') setNote({ text: active.automatic ? '已断开当前工作区的连接并关闭自动隧道。Windows 文件已保留。' : '已断开当前工作区的连接。请在 RustDesk 中关闭不再使用的手动隧道。' })
@@ -880,9 +927,7 @@ window.__ModuleLoader__.load({
       function details(t) {
         const facts = [
           ['dsh 工作区', workspace ? h('span', null, workspace.title, hint(workspace.path)) : '尚未选择'],
-          ['RustDesk ID', t.rustdeskId],
-          ['服务器', t.serverMode === 'custom' ? t.server : modes[t.serverMode]],
-          [here && active.desktop ? 'SSH 账户' : 'Windows 用户', t.user], ['文件交换目录', t.exchangeDir],
+          ['文件交换目录', t.exchangeDir],
           ['运行时来源', t.runtimeSource === 'windows' ? 'Windows 直接下载' : 'SSH 上传'],
           ['Windows 运行器', here && active.runner ? active.runner.path + (active.runner.installed ? ' · 已部署' : ' · 已复用') : t.runnerDir || '自动选择']
         ]
@@ -891,6 +936,20 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'sub' },
           box('line', h('strong', null, t.name), button('复制连接 ID', copy, { className: 'push plain' }),
             button('编辑', () => { setDraft({ ...t }); setNote(null); setRemoving(false) }, { disabled: !!busy })),
+          box('access',
+            h('strong',null,'主机连接'),
+            h('dl',{className:'facts'},
+              h('dt',null,'RustDesk ID'),h('dd',null,t.rustdeskId),
+              h('dt',null,'服务器'),h('dd',null,t.serverMode === 'custom' ? t.server : modes[t.serverMode]),
+              h('dt',null,'SSH 登录账户'),h('dd',null,box('line account',h('strong',null,t.user),
+                button('更换', () => {
+                  clearPassword()
+                  setDraft({...t,originalUser:t.user})
+                  setNote(null)
+                  setRemoving(false)
+                }, {disabled:!!busy,'aria-label':'更换 SSH 登录账户'})))),
+            !active && workspace && h(Password, { inputRef: passwordRef, busy, key: t.name }),
+            !active && workspace && hint('连接后先使用 SSH 登录账户。需要桌面操作时，在完整模式配对同一账户或其他账户。')),
           here && visible && active.access && h(RuntimeMode, {
             key: JSON.stringify([expectedWorkspaceId,t.name,active.mode,active.desktop?.connected,active.desktop?.sessionId]),
             active, host: t, busy, run, sessionId, workspaceId:expectedWorkspaceId
@@ -901,8 +960,6 @@ window.__ModuleLoader__.load({
           h('dl', { className: 'facts' }, ...facts.flatMap(([k, v]) => [
             h('dt', { key: k }, k), h('dd', { key: k + 'Value' }, v)
           ])),
-          !active && workspace && h(Password, { inputRef: passwordRef, busy, key: t.name }),
-          !active && workspace && hint('连接后，本工作区内支持调用工具的对话都能使用这台主机。'),
           here && box('route', hint(active.automatic ? '自动隧道 · 断开时释放端口' : '手动隧道 · 由 RustDesk 客户端管理'),
             h('code', null, '127.0.0.1:' + t.port + '  →  127.0.0.1:22')),
           !here && h('label', { className: 'field' }, 'Windows 工作区名',
@@ -947,7 +1004,7 @@ window.__ModuleLoader__.load({
                   setSnapshot(s => ({ ...s, connecting: null }))
                   void run('list')
                 } : undefined })
-              : draft ? h(HostForm, { draft, setDraft, existing, cancel: () => setDraft(null), inputRef: passwordRef, canConnect: !!workspace && !active,
+              : draft ? h(HostForm, { draft, setDraft, existing, connected:here && active.name === draft.name, cancel: () => setDraft(null), inputRef: passwordRef, canConnect: !!workspace && !active,
                 save: (host, connect) => connect ? automatic(host, true) : run('save', { host, createOnly: !existing }), busy })
               : selected ? details(selected)
               : box('sub', h('strong', null, busy ? '正在读取…' : '添加远程主机'),

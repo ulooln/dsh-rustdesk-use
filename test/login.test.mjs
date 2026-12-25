@@ -53,6 +53,30 @@ test('IPC helper exposes no password in argv, file or environment and releases t
   await assert.rejects(withAskpass(home, 'first\nsecond', signal, () => {}), /密码/)
 })
 
+test('switching SSH users disconnects the workspace and selects the right managed key, preserving custom paths', async t => {
+  const home = await dir()
+  const original = await loginKey(home,base,signal)
+  const other = await loginKey(home,{...base,user:'other'},signal)
+  const vm = createWorkspace(home,{
+    workspaceRegistry:registry(['main']),
+    send:async target => {
+      assert.equal(target.identityFile,original.identityFile)
+      return {meta:{state:'ready',hostname:'test',os:'Windows',root:'old'}}
+    }
+  })
+  t.after(()=>vm.dispose())
+  const ui = (action,params)=>vm.ui({action,sessionId:'main',...params},signal)
+  const save = async (user,identityFile)=>ui('save',{host:{...base,user,identityFile}})
+  await save(base.user,original.identityFile)
+  assert.ok((await ui('connect',{name:base.name,project:'demo'})).active)
+  const changed = await save('other',original.identityFile)
+  assert.equal(changed.active,null)
+  assert.equal(changed.hosts[0].identityFile,other.identityFile)
+  assert.equal((await save('OLD',other.identityFile)).hosts[0].identityFile,original.identityFile)
+  assert.equal((await save('third',base.identityFile)).hosts[0].identityFile,base.identityFile)
+  assert.equal((await save('fourth',base.identityFile)).hosts[0].identityFile,base.identityFile)
+})
+
 test('isolated user keys are stable, separate from manual paths and derived from the private key', async () => {
   const home = await dir()
   const target = { ...base, identityFile: join(home, 'existing') }

@@ -67,7 +67,7 @@ test('runtime buttons follow the pending choice immediately and return on cancel
   const access={scope:'workspace',revision:'r1',canWorkspace:true}
   const active={...host,mode:'lite',access,verifiedAt:1,kitVersion:'test'}
   let selection=false, panelMode
-  const buttons=new Map()
+  const buttons=new Map(), calls=[]
   const ui=register(null,false,{
     useEffect(){},
     useRef:current=>({current}),
@@ -84,6 +84,8 @@ test('runtime buttons follow the pending choice immediately and return on cancel
   })
   const panel=ui.get('main').render({useSessions:()=> 's'})
   panel.type(panel.props)
+  assert.equal(buttons.get('更换')['aria-label'],'更换 SSH 登录账户')
+  panelMode.props.run=(action,params)=>calls.push([action,params.mode,params.revision])
   function check(label) {
     buttons.clear()
     const row=panelMode.type(panelMode.props)
@@ -105,4 +107,17 @@ test('runtime buttons follow the pending choice immediately and return on cancel
   assert.equal(active.mode,'full')
   buttons.get('取消').onClick()
   check('完整模式')
+  buttons.get('更换桌面').onClick()
+  check('完整模式')
+  buttons.get('断开并更换').onClick()
+  assert.deepEqual(calls,[['execution','replace','r1']])
+  selection=false
+  active.desktop.connected=false
+  active.access.revision='r2'
+  check('完整模式')
+  assert.ok(buttons.has('配对并切换'))
+  buttons.get('解除配对').onClick()
+  check('精简模式')
+  buttons.get('确认切换').onClick()
+  assert.deepEqual(calls.at(-1),['execution','lite','r2'])
 })

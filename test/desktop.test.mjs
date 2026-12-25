@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path'
 import { desktopBlock, desktopState, serveDesktop } from '../desktop-helper.mjs'
 import { pairingCode, listenForPair, pairChannel } from '../desktop-channel.mjs'
 import { pairDesktop } from '../desktop-host.mjs'
-import { encode } from '../wire.mjs'
+import { encode, receive } from '../wire.mjs'
 import { handle } from '../runner.mjs'
 import { createWorkspace } from '../workspace.mjs'
 import { registry } from './registry.mjs'
@@ -143,21 +143,46 @@ test('pairing expiry closes the loopback listener and invalid codes never launch
   assert.equal(launched,false)
 })
 
-test('execution target and desktop pairing belong to the workspace, with distinct directories and grants',async t=>{
+test('one Windows profile shares files in both directions through the runner and paired helper',
+  {skip:process.platform!=='win32'}, async t=>{
+    const profile=await home(), other=await home()
+    const run=packet=>handle(packet,profile)
+    const ssh=async (op,remote,data)=>receive([await run({meta:{op,project:'demo',remote},data})])
+    const path='demo.txt'
+    const opened=await ssh('open')
+    await ssh('push',path,Buffer.from('from SSH'))
+    const {enter}=await listen(t,{inspect:async()=>active,run})
+    const request=await enter()
+    assert.equal((await request('open')).meta.root,opened.meta.root)
+    assert.equal((await request('pull',{remote:path})).data.toString(),'from SSH')
+    assert.equal((await request('push',{remote:path,replace:true},Buffer.from('from desktop'))).meta.state,'uploaded')
+    assert.equal((await ssh('pull',path)).data.toString(),'from desktop')
+
+    const second=await listen(t,{inspect:async()=>({...active,user:'other'}),run:packet=>handle(packet,other)})
+    const separate=await second.enter()
+    assert.notEqual((await separate('open')).meta.root,opened.meta.root)
+    assert.equal((await separate('pull',{remote:path})).meta.state,'error')
+    await separate('push',{remote:path},Buffer.from('independent'))
+    assert.equal((await ssh('pull',path)).data.toString(),'from desktop')
+  })
+
+test('same and separate desktop accounts share the SSH link but never reuse a grant or stale pairing',async t=>{
   const dir=await home()
   const host={name:'test',rustdeskId:'123456789',user:'sshuser',identityFile:join(dir,'key'),port:22011,exchangeDir:dir}
   const sessions=new Map(['a','b'].map(id=>[id,{id,header:{}}]))
   const ssh=[], desktop=[], approvals=[]
-  let stop, root='A-root'
+  let stop, root='a-ROOT', hostname='wrong-host', user='TEST\\sshuser'
   const vm=createWorkspace(dir,{
     sessions,workspaceRegistry:registry(['a','b']),
     policyOf:s=>s.id==='a'?{policy:'never',preset:'danger-full-access',sandbox:'danger-full-access'}:
       {policy:'ask',preset:'workspace-write',sandbox:'workspace-write'},
     async pair(target,project,code){
       assert.equal(code,secret)
+      assert.equal(target.user,'sshuser')
+      assert.equal(project,'demo')
       stop=new AbortController()
       const link=stop
-      return {machine:{hostname:'test',root,user:active.user,sessionId:1},signal:link.signal,close:()=>link.abort(),
+      return {machine:{hostname,root,user,sessionId:1},signal:link.signal,close:()=>link.abort(),
         async request(m){desktop.push(m);return {meta:{state:'finished',job:m.job,exitCode:0}}}}
     },
     async send(_,m){ssh.push(m);return {meta:{state:'ready',hostname:'test',os:'Windows',root:'A-root'}}}
@@ -175,9 +200,33 @@ test('execution target and desktop pairing belong to the workspace, with distinc
   await ui('connect',{name:'test',project:'demo'})
   assert.equal((await tool('a')).execution,'ssh')
   await grant()
-  await assert.rejects(pair(),/同一用户目录/)
+  await assert.rejects(pair(),/主机名/)
   assert.ok(stop.signal.aborted)
   assert.equal((await tool('a')).execution,'ssh')
+  hostname='test'
+  await pair()
+  const same=await tool('b')
+  assert.equal(same.sshUser,host.user)
+  assert.equal(same.user,user)
+  assert.equal(same.sshRoot,'A-root')
+  assert.equal(same.desktop.sharedWorkspace,true)
+  assert.equal(same.access.granted,false)
+  await assert.rejects(tool('a','Get-Date'),/never/)
+  await grant()
+  assert.equal((await tool('a','Get-Date')).sessionId,1)
+  assert.deepEqual(desktop.splice(0).map(m=>m.op),['exec'])
+  const current=(await ui('list')).active.access
+  await assert.rejects(pair(),/请先断开/)
+  await switchTo('execution',{mode:'replace'})
+  assert.ok(stop.signal.aborted)
+  assert.equal((await tool('b')).access.granted,false)
+  await assert.rejects(ui('execution',{mode:'lite',scope:'workspace',revision:current.revision}),/变化/)
+  assert.equal((await tool('a','Get-Date')).reason,'desktop_disconnected')
+  hostname='wrong-host'
+  await assert.rejects(pair(),/主机名/)
+  assert.equal((await tool('a','Get-Date')).reason,'desktop_disconnected')
+  hostname='test'
+  user=active.user
   root='B-root'
   const old=(await ui('list')).active.access
   await pair()
@@ -185,6 +234,9 @@ test('execution target and desktop pairing belong to the workspace, with distinc
   assert.equal(status.execution,'desktop')
   assert.equal(status.desktop.user,active.user)
   assert.equal(status.root,'B-root')
+  assert.equal(status.sshUser,host.user)
+  assert.equal(status.sshRoot,'A-root')
+  assert.equal(status.desktop.sharedWorkspace,false)
   assert.equal(status.access.granted,false)
   assert.ok(!JSON.stringify(status).includes(secret))
   assert.ok(!(await readFile(join(dir,'targets.json'),'utf8')).includes(secret))

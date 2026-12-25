@@ -6,7 +6,7 @@ import { textOperation } from './text-tools.mjs'
 import { identifier, loadFile, partsOf, saveFile, sha256 } from './wire.mjs'
 import { targetFor, openTunnel, rustdeskPeer, loginUser } from './transport.mjs'
 import { createTransport, runnerDirectory } from './deploy.mjs'
-import { setupLogin } from './login.mjs'
+import { loginIdentity, setupLogin } from './login.mjs'
 import { startManaged } from './managed.mjs'
 import { createHostKeys, hostAlias } from './hostkey.mjs'
 import { errorWithDiagnostic } from './diagnostic.mjs'
@@ -179,6 +179,13 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       const { name, ...details } = profile(value)
       if (Object.entries(targets).some(([k, t]) => k !== name && t.port === details.port))
         throw new Error('本地端口已分配给其它主机')
+      // A profile edit round-trips the old path. Only follow a managed key
+      // to the new SSH identity. Explicitly supplied private keys stay put.
+      const previous = Object.hasOwn(targets, name) && targets[name]
+      if (previous && details.identityFile === previous.identityFile &&
+          previous.identityFile === loginIdentity(home, { ...previous, name })) {
+        details.identityFile = loginIdentity(home, { ...details, name })
+      }
       targets[name] = details
     } else delete targets[key]
     await mkdir(home, { recursive: true, mode: 0o700 })
@@ -209,12 +216,14 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     }
     return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname, runner: l.runner,
       mode, user:desktop?.machine.user ?? l.target.user, kitVersion,
+      sshUser:l.target.user, sshRoot:l.machine.root,
       capabilities: { commands:!offline, files:!offline, jobs:!offline, workspaceSandbox,
         interactive:!!desktop && !offline, computerUse:!!computerUse && desktop?.machine.computerUse===true && !offline,
         commandsWhenLocked:!offline && (!desktop || desktop.machine.commandsWhenLocked === true),
         commandsWithoutLogin:!offline && !desktop },
       access, execution: desktop ? 'desktop' : 'ssh',
-      ...(desktop ? { desktop: { ...desktop.machine, connected: !offline } } : {}),
+      ...(desktop ? { desktop: { ...desktop.machine, connected: !offline,
+        sharedWorkspace: !!l.machine.root && win32.relative(l.machine.root, desktop.machine.root) === '' } } : {}),
       windows: l.machine.release, arch: l.machine.arch, root: desktop?.machine.root ?? l.machine.root,
       automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError,
       ...(sidebar && l.helperSetup && {helperSetup:l.helperSetup}),
@@ -439,11 +448,18 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       if (link !== links.get(id) || link.abort.signal.aborted || scope !== 'workspace' ||
           !caller || sessions.get(sessionId) !== caller || caller.header?.origin === 'subagent' ||
           access.revision !== revision) throw new Error('连接已变化，请刷新状态后重新选择执行环境。')
-      if (mode === 'full' && !access.canWorkspace)
+      if ((mode === 'full' || mode === 'replace') && !access.canWorkspace)
         throw new Error('请从使用「完全权限」或「工作区内修改」的主对话配对交互桌面。')
     }
     check()
     if (link.pairing) throw new Error('正在配对交互桌面，请稍候。')
+    if (mode === 'replace') {
+      if (!link.desktop || link.desktop.signal.aborted) throw new Error('桌面配对已变化，请刷新状态。')
+      // Keep the disconnected desktop as a blocking target while the user
+      // changes Windows sessions. Only an explicit lite selection enables SSH.
+      link.desktop.close()
+      return
+    }
     let desktop
     if (mode === 'full') {
       if (link.desktop && !link.desktop.signal.aborted) throw new Error('请先断开已配对的交互桌面。')
@@ -456,8 +472,6 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         check()
         if (desktop.signal.aborted || desktop.machine.hostname !== link.machine.hostname)
           throw new Error('交互桌面已断开或主机名与 SSH 主机不一致。')
-        if (!win32.relative(link.machine.root, desktop.machine.root))
-          throw new Error('交互桌面与 SSH 使用了同一用户目录，请在另一个 Windows 测试账户下启动助手。')
       } catch (err) {
         desktop?.close()
         throw err
@@ -466,12 +480,14 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     const old = link.desktop
     link.desktop = desktop
     old?.close()
-    desktop?.signal.addEventListener('abort', () => {
-      if (link.desktop === desktop) link.access.retarget()
-    }, {once:true})
-    link.access.retarget()
-    link.jobs = new Map()
-    link.lastJob = link.lastError = link.lastDiagnostic = undefined
+    function resetTarget() {
+      if (link.desktop !== desktop) return
+      link.access.retarget()
+      link.jobs = new Map()
+      link.lastJob = link.lastError = link.lastDiagnostic = undefined
+    }
+    desktop?.signal.addEventListener('abort', resetTarget, {once:true})
+    resetTarget()
     if (desktop?.machine.helperVersion && link.helperSetup) {
       const version = desktop.machine.helperVersion
       link.helperSetup.lastPaired = version
@@ -596,10 +612,13 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         await switchExecution(id, link, body, signal)
       } else {
         if (link.desktop?.signal.aborted) throw new Error('交互桌面已断开，请重新配对或切回精简模式。')
-        if (['workspace', 'grant'].includes(body.setting) && link.target.runnerDir && link.machine.root) {
-          const rel = win32.relative(link.machine.root, link.target.runnerDir)
-          if (!win32.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..\\'))
-            throw new Error('请先将 Windows 运行器目录移到 Windows 工作区之外，再设置工作区授权。')
+        if (['workspace', 'grant'].includes(body.setting) && link.target.runnerDir) {
+          for (const root of [link.machine.root, link.desktop?.machine.root]) {
+            if (!root) continue
+            const rel = win32.relative(root, link.target.runnerDir)
+            if (!win32.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..\\'))
+              throw new Error('请先将 Windows 运行器目录移到 Windows 工作区之外，再设置工作区授权。')
+          }
         }
         link.access.change(sessionId, body)
       }
