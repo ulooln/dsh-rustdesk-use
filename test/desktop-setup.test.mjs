@@ -15,7 +15,7 @@ const signal = new AbortController().signal
 const home = () => mkdtemp(join(resolve(process.env.VM_TEST_DIR || tmpdir()),'lab-setup-'))
 const profile = { name:'lab', port:22011, user:'tester', rustdeskId:'123456789',
   identityFile:resolve('key'),exchangeDir:resolve('.') }
-const machine = {state:'ready',os:'Windows',hostname:'WIN',arch:'x64',root:'C:\\Users\\tester\\DshVM\\work\\demo'}
+const machine = {integrity:'medium',elevated:false,sessionId:0,state:'ready',os:'Windows',hostname:'WIN',arch:'x64',root:'C:\\Users\\tester\\DshVM\\work\\demo'}
 const runner = {path:'%USERPROFILE%\\DshVM\\runtime'}
 
 test('manual helper kit includes its dependencies, with no cross-account staging entry',async()=>{

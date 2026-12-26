@@ -2,24 +2,21 @@
 
 [中文](README.md) · [Setup guide](docs/setup.md) · [Windows helper](docs/windows.md) · [Changes](CHANGELOG.md)
 
-Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.1-beta.11`** is experimental. Install this version from source. The older GitHub Release has a different interface.
+Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.2-beta.1`** is experimental. Install this version from source. The older GitHub Release has a different interface.
 
 ## Choose a runtime
 
-| | Lite · 精简模式 | Full · 完整模式 |
+| Mode | Default command and file route | Computer Use |
 | --- | --- | --- |
-| Windows account | SSH account A | Signed-in standard desktop user B, which can be A |
-| Use cases | Unattended builds, CLI tests, file transfer | The same tools plus tests that need windows, text controls or input methods |
-| Requirements | RustDesk tunnel, SSH and the provisioned runner | Keep SSH connected and pair the visible helper on B |
-| Locked screen | Ordinary commands supported | Ordinary commands on a connected, previously paired session with a compatible helper |
-| Computer Use | Unavailable | Pair the updated helper on an unlocked desktop |
-| Workspace write sandbox | Provisioned on first confined command | The installed helper prepares and verifies Koffi on startup |
+| SSH 通道 (`lite`) | SSH runner, no desktop login required | Unavailable |
+| 交互桌面通道 (`full`) | Paired desktop helper | Unlocked desktop |
+| 双通道 (`dual`) | Desktop, with explicit SSH operations | Unlocked desktop |
 
-![Example showing full mode selected before pairing](docs/images/helper.png)
+![Dual mode with different token levels for one Windows account](docs/images/accounts.png)
 
-The blue button follows your selection. The current account stays visible until pairing or confirmation succeeds. Commands, files and jobs use the active account. Both modes use the same workspace when the same Windows profile is selected. Separate profiles keep separate files. Switching modes or desktops clears the full-access grant and recent jobs even for the same account. The access setting stays selected.
+Connect as SSH user A, then pair the desktop of user B. A and B can be the same account. Both routes share files if they use the same Windows directory. In dual mode use `vm_exec` for desktop commands and `vm_ssh_exec` for noninteractive SSH commands. File tools default to the desktop and accept `channel: "ssh"`. Job IDs determine the route for result queries. Losing the desktop never silently redirects a command to SSH. Switching between desktop and dual reuses the pairing and clears grants.
 
-- To change only the desktop, choose **桌面助手 → 更换桌面**. SSH stays connected. Operations pause until you pair with a new code from the target desktop or confirm **解除配对** to return to lite.
+- To change only the desktop, choose **桌面助手 → 更换桌面**. SSH stays connected. Operations pause until you pair with a new code from the target desktop or confirm **解除配对** to return to SSH.
 - To change the SSH login, choose **主机连接 → SSH 登录账户 → 更换**, save and reconnect. Managed keys follow the account. A custom private key path stays as configured.
 
 ## Install and connect
@@ -43,9 +40,9 @@ For a linked checkout on `main`, use `git pull --ff-only`, verify the version, r
 
 ## Install or update the helper
 
-After SSH authentication, DSH checks for the matching kit in the Windows runner directory. It transfers, verifies and extracts missing kits, then verifies and reuses them on reconnect. For a lite-only setup, turn off **连接时自动准备桌面助手** under **编辑 → 高级设置**.
+After SSH authentication, DSH checks for the matching kit in the Windows runner directory. It transfers, verifies and extracts missing kits, then verifies and reuses them on reconnect. For an SSH-only setup, turn off **连接时自动准备桌面助手** under **编辑 → 高级设置**.
 
-1. For the first install or an upgrade from beta.2 or earlier, quit any old helper with `Q`. Open **RustDesk 连接 → 运行模式 → 完整模式** and select **复制安装入口**. As desktop user B, press **Win + R**, paste the path, press Enter and check the source, version and visible logon startup setting before clicking **OK**.
+1. For the first install or an upgrade from beta.2 or earlier, quit any old helper with `Q`. Open **RustDesk 连接 → 运行模式 → 交互桌面通道 / 双通道** and select **复制安装入口**. As desktop user B, press **Win + R**, paste the path, press Enter and check the source, version and visible logon startup setting before clicking **OK**.
 2. Helpers installed this way check for updates while unlocked, idle and unpaired. Confirm to update and reopen, or cancel to keep the current version. Before pairing, DSH can show the prepared files and last paired version. Pair to verify the running version.
 
 Use a dedicated local runner directory writable only by trusted accounts and already readable by B. DSH leaves permissions unchanged. If B cannot open the entry, choose an appropriate **Windows 运行器目录** in advanced settings or use **手动获取 ZIP**. Use `Remove-Desktop.cmd` to disable logon startup.
@@ -58,7 +55,8 @@ DSH asks in the conversation for access to each application, then separately for
 
 Tool-enabled conversations in one DSH workspace share the connection, progress and latest job. Other workspaces connect independently. Disconnecting affects the entire current workspace. Authentication prompts stay with the initiating chat. Remote access settings and explicit grants belong to this live workspace connection. Existing and new tool-enabled chats, including side chats, share them. Read-only side chats retain their existing restrictions.
 
-- In lite mode, choose **工作区操作** in the connection panel with the DSH workspace-write preset to use the Windows ACL write sandbox. It permits writes to the remote project and a private temporary directory. Reads and network access remain unrestricted by this sandbox. The first confined command automatically provisions the components over SSH. With `ask`, an explicit `sandbox_permissions: "require_escalated"` request and justification require one-time approval for a command outside the workspace. Failed commands are never replayed automatically.
+- Check `vm_status.channels` for each account, session, integrity level and effective access. A high-privilege SSH token requires separate consent, even for the same account. With full access and `never`, authorize the connection under **跟随会话**, then open **高权限通道** and review the five-second warning. Revoke this grant separately at any time. Chats with `ask` require one-time approval for each high-privilege SSH operation. The plugin does not elevate the desktop helper.
+- In SSH mode, choose **工作区操作** in the connection panel with the DSH workspace-write preset to use the Windows ACL write sandbox. It permits writes to the remote project and a private temporary directory. Reads and network access remain unrestricted by this sandbox. The first confined command automatically provisions the components over SSH. With `ask`, an explicit `sandbox_permissions: "require_escalated"` request and justification require one-time approval for a command outside the workspace. Failed commands are never replayed automatically.
 - Use `localBase: "workspace"` to transfer files relative to the local DSH project. The default is the configured exchange directory. If it lies outside the local workspace it requires approval in workspace mode.
 - `never` disables approval prompts and blocks out-of-scope operations in workspace mode. In a full-access main chat you may explicitly authorize this connection under **跟随会话**. Full-access chats in the workspace may then run arbitrary PowerShell commands with the Windows account's permissions. Workspace-limited chats keep their write restrictions and request their own one-time approvals outside it. Closing the original chat leaves the grant intact. Revoking, changing the remote mode or disconnecting clears it for the whole workspace. Reconnecting starts without a grant.
 - `vm_status` reports the last verified workspace or reads a saved job result. `vm_push` and `vm_pull` transfer one file of up to 64 MiB. `vm_exec` starts a new Windows PowerShell 5.1 process for each call. The remote directory persists. `vm_process` lists the 50 most recent plugin jobs or checks a job ID. `vm_read`, `vm_search`, `vm_write` and `vm_apply_patch` handle a single UTF-8 file up to 1 MiB. A full overwrite requires the last read's SHA-256 digest. A patch must match exactly once.

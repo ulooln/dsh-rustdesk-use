@@ -185,7 +185,7 @@ test('same and separate desktop accounts share the SSH link but never reuse a gr
       return {machine:{hostname,root,user,sessionId:1},signal:link.signal,close:()=>link.abort(),
         async request(m){desktop.push(m);return {meta:{state:'finished',job:m.job,exitCode:0}}}}
     },
-    async send(_,m){ssh.push(m);return {meta:{state:'ready',hostname:'test',os:'Windows',root:'A-root'}}}
+    async send(_,m){ssh.push(m);return {meta:{integrity:'medium',elevated:false,sessionId:0,state:'ready',hostname:'test',os:'Windows',root:'A-root'}}}
   })
   t.after(()=>vm.dispose())
   const secret=pairingCode()

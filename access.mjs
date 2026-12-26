@@ -6,10 +6,11 @@ const never = '此对话的审批策略为 never，dsh 不会弹出逐次确认�
 const askHint = '需要逐次确认时，请在 dsh 中选择支持审批的模式，例如「工作区内修改」。'
 const readonly = '只读模式仅允许无参数 vm_status 查看本地连接状态。'
 
-// The verified workspace link owns one setting and one grant. Neither follows
-// a host profile, a session ID nor the chat that originally opened the panel.
+// Both grants belong to one verified workspace connection. Changing the base
+// permission also clears the narrower consent for a high-privilege SSH token.
 export function connectionAccess(sessions, policyOf, signal) {
-  const setting = (mode = 'follow', granted = false) => ({ mode, granted, revision: randomUUID() })
+  const setting = (mode = 'follow', granted = false, highGranted = false) => ({ mode, granted, highGranted, revision: randomUUID() })
+  let review
   let state = setting()
   signal.addEventListener('abort', () => { state = setting() }, { once: true })
 
@@ -65,7 +66,8 @@ export function connectionAccess(sessions, policyOf, signal) {
     } else if (policy !== 'ask') {
       message = '无法确认会话权限。每次操作仍须由 dsh 批准。'
     }
-    return { scope: 'workspace', mode, granted, policy, preset, effect, message, canGrant, canWorkspace }
+    return { scope: 'workspace', mode, granted, policy, preset, effect, message, canGrant, canWorkspace,
+      highGranted:state.highGranted, canGrantHigh:main && effect === 'authorized' && !state.highGranted }
   }
 
   function describe(session, sidebar = false) {
@@ -73,14 +75,28 @@ export function connectionAccess(sessions, policyOf, signal) {
     return sidebar ? { ...info, revision: state.revision } : info
   }
 
-  function change(id, { revision, setting: action, scope }) {
+  function change(id, { revision, setting: action, scope, confirmation }) {
     // An old browser may still display beta.16's single-chat consent text.
     if (scope !== 'workspace') throw new Error('远程操作权限现由整个工作区共享，请刷新网页后重新确认。')
     if (signal.aborted || revision !== state.revision) throw new Error(stale)
     const session = sessions?.get(id)
     if (!session || session.id !== id) throw new Error('无法确认发起设置的对话，请在工作区主对话中刷新后重试。')
     const info = evaluate(session)
-    if (action === 'grant') {
+    if (action === 'reviewHigh') {
+      if (!info.canGrantHigh) throw new Error('请先从完全权限主对话授权本次连接。')
+      review = {session,revision,at:performance.now(),confirmation:randomUUID()}
+      return {confirmation:review.confirmation,seconds:5}
+    }
+    if (action === 'grantHigh') {
+      if (!info.canGrantHigh || !review || review.session !== session || review.revision !== revision ||
+          review.confirmation !== confirmation || performance.now() - review.at > 120000) throw new Error(stale)
+      if (performance.now() - review.at < 5000) throw new Error('请完整阅读高权限警告并等待五秒。')
+      review = undefined
+      state = setting('follow',true,true)
+    } else if (action === 'revokeHigh') {
+      if (!info.highGranted) throw new Error(stale)
+      state = setting('follow',true)
+    } else if (action === 'grant') {
       if (!info.canGrant) throw new Error('仅当前使用「完全权限」且审批策略为 never 的主对话可授权本次连接。')
       state = setting('follow', true)
     } else if (action === 'revoke') {
@@ -94,15 +110,18 @@ export function connectionAccess(sessions, policyOf, signal) {
     }
   }
 
-  async function authorize(session, approval, request, outside) {
+  async function authorize(session, approval, request, outside, high = false) {
     request.signal.throwIfAborted()
     const selected = state
     const version = changes.get(session)
     const info = evaluate(session)
     if (info.effect === 'blocked') throw new Error(info.message)
+    const highApproval = high && !(info.highGranted && info.effect === 'authorized')
+    if (highApproval && info.policy !== 'ask')
+      throw new Error('高权限 SSH 通道未授权。请在主对话的「高权限通道」单独授权。未执行，禁止自动改用其他通道。')
     const workspace = info.effect === 'workspace'
     if (workspace && outside && info.policy !== 'ask') throw new Error(never + '本次操作超出工作区。' + askHint)
-    if (info.effect === 'prompt' || (workspace && outside)) {
+    if (highApproval || info.effect === 'prompt' || (workspace && outside)) {
       const decision = await approval.request(request)
       if (decision === 'cancelled') throw new Error('审批已取消，本次操作未执行。')
       if (decision === 'unavailable') throw new Error('dsh 暂时无法提供审批，本次操作未执行。')

@@ -17,7 +17,7 @@ $files = 'package.json','desktop-setup.ps1','desktop-helper.mjs','desktop-channe
 if (!$Remove) {
   $manifestPath = Join-Path $source 'desktop-manifest.json'
   if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
-    throw '请先从 dsh 的「完整模式」下载配套 Windows ZIP 并完整解压。'
+    throw '请先从 dsh 的「交互桌面通道」或「双通道」下载配套 Windows ZIP 并完整解压。'
   }
   if ($managed) {
     if ($source -notmatch '^[a-z]:\\') { throw '自动更新只支持本机目录。' }

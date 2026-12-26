@@ -20,7 +20,7 @@ async function fixture(t, {sandbox=true, beforeSend, computerUse, sandboxIssue}=
       calls.push([user,meta.op])
       await beforeSend?.(meta)
       const key=user+'/'+meta.remote
-      if (meta.op==='open') return {meta:{state:'ready',hostname:'win',os:'Windows',root:'A-root',arch:'x64'}}
+      if (meta.op==='open') return {meta:{integrity:'medium',elevated:false,sessionId:0,state:'ready',hostname:'win',os:'Windows',root:'A-root',arch:'x64'}}
       if (meta.op==='push') {
         if (files.has(key) && !meta.replace) throw new Error('EEXIST')
         files.set(key,data)

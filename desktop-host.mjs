@@ -28,10 +28,11 @@ export async function pairDesktop(target, project, code, signal, launch = spawn)
     const {meta} = await channel.request({op:'open',project},undefined,signal)
     signal.throwIfAborted()
     if (meta.state === 'blocked') throw Object.assign(new Error(meta.message),{blocked:true})
-    if (meta.state !== 'ready' || meta.os !== 'Windows' || !meta.root || !meta.user ||
+    if (meta.state !== 'ready' || meta.elevated === true || ['high','system'].includes(meta.integrity) || meta.os !== 'Windows' || !meta.root || !meta.user ||
         !Number.isInteger(meta.sessionId) || meta.sessionId <= 0 || meta.interactive !== true)
       throw new Error('Invalid desktop')
     return {...channel, machine:{user:meta.user, root:meta.root, hostname:meta.hostname, sessionId:meta.sessionId,
+      elevated:false, integrity:['low','medium'].includes(meta.integrity) ? meta.integrity : 'unknown',
       helperVersion:typeof meta.helperVersion === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?$/.test(meta.helperVersion)
         ? meta.helperVersion : undefined,
       ...(!meta.workspaceExec && typeof meta.sandboxIssue==='string' && {sandboxIssue:meta.sandboxIssue.slice(0,180)}),

@@ -30,7 +30,7 @@ test('an unsupported architecture, wrong digest or missing component cannot star
     }
   })
   await assert.rejects(send({}, {op:'workspaceExec',project:'demo',arch:'x64'},undefined,signal,
-    {path:'C:\\Tools'}), err => err.beforeLaunch && /校验失败/.test(err.message))
+    {path:'C:\\Tools',tokenStamp:'S-1-5-21-1001 0 8192 0'}), err => err.beforeLaunch && /校验失败/.test(err.message))
   assert.equal(calls,1)
 })
 
@@ -73,7 +73,14 @@ test('real Windows ACL confines the existing runner and child PowerShell, detect
         child.stdin.end(data)
       })
     })
-    const runner = { path }
+    const {runner,meta}=await send({runnerDir:path},{op:'open',project},undefined,signal)
+    assert.ok(['high','medium','system','low'].includes(meta.integrity))
+    assert.equal(typeof meta.elevated,'boolean')
+    assert.ok(Number.isInteger(meta.sessionId))
+    assert.ok(!JSON.stringify(runner).includes('S-1-'))
+    await assert.rejects(send({},{op:'exec',project,job:'stale',seconds:10,command:'Set-Content changed.txt bad'},
+      undefined,signal,{path,tokenStamp:'S-1-5-21-999 0 12288 1'}),e=>e.tokenChanged && e.beforeLaunch)
+    await assert.rejects(readFile(join(root,'changed.txt')),{code:'ENOENT'})
     const run = async (job, command) => {
       try {
         const res = await send({}, {op:'workspaceExec',project,job,arch:process.arch,seconds:10,command},undefined,signal,runner)
@@ -97,7 +104,7 @@ test('real Windows ACL confines the existing runner and child PowerShell, detect
     const old = await readFile(join(path,'runner.mjs'))
     await writeFile(join(path,'runner.mjs'),'// Simulate an older installed runner')
     const legacy = await send({}, {op:'workspaceExec',project,job:'upgrade',arch:process.arch,seconds:10,command:'Get-Date'},
-      undefined,signal,{path,legacyRunner:true})
+      undefined,signal,{path,legacyRunner:true,tokenStamp:runner.tokenStamp})
     assert.equal(legacy.meta.exitCode,0,JSON.stringify(legacy.meta))
     assert.equal(await readFile(join(path,'runner.mjs'),'utf8'),'// Simulate an older installed runner')
     await writeFile(join(path,'runner.mjs'),old)

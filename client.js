@@ -103,7 +103,15 @@ window.__ModuleLoader__.load({
 .rdvm .setup{display:grid;gap:7px;padding:10px 12px;border-radius:10px;background:var(--vm-soft);min-width:0;grid-template-columns:minmax(0,1fr)}
 @media(max-width:450px){.rdvm .top{gap:6px;padding:10px}.rdvm .top .signal{max-width:32%;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}}
 .rdvm .setup button{font-size:12px;padding:5px 8px}
-.rdvm .access .segment.execution{grid-template-columns:1fr 1fr}
+.rdvm .access .segment.execution{grid-template-columns:1fr 1.4fr 1fr}
+.rdvm .routes{display:grid;gap:8px;font-size:13px}
+.rdvm .routes .line{gap:5px 10px;overflow-wrap:anywhere}
+.rdvm .routes .line+.line{padding-top:8px;border-top:1px solid var(--vm-line)}
+.rdvm .routes small{font-variant-numeric:tabular-nums}
+.rdvm .routes .warn,.rdvm .access .warn{color:var(--vm-bad)}
+.rdvm .danger{color:white;background:#bb3434;border-color:#bb3434}
+.rdvm .danger:hover:not(:disabled){background:#a32727}
+@media(max-width:390px){.rdvm .segment.execution button{white-space:normal;font-size:12px;padding:6px 1px}}
 .rdvm .segment.execution button[aria-pressed=true]{background:var(--vm-accent);color:#fff;box-shadow:none}
 .rdvm .kit{display:block}
 .rdvm .kit code{overflow-wrap:anywhere;user-select:all;font:12px/1.55 ui-monospace,monospace}
@@ -512,7 +520,7 @@ window.__ModuleLoader__.load({
         }},
           h('strong',null,'更换 SSH 登录账户 · ' + draft.name),
           account, guidance,
-          hint('只换桌面请在完整模式选择「更换桌面」。更换 SSH 账户后请重新连接，按提示配置登录密钥。'),
+          hint('只换桌面请在「桌面助手」中选择「更换桌面」。更换 SSH 账户后请重新连接，按提示配置登录密钥。'),
           hint('自动配置的密钥按账户分别使用。自定义私钥路径会保留，可在「编辑 → 高级设置」修改。'),
           warning,
           box('bar',button('取消',cancel,{disabled:!!busy}),
@@ -551,7 +559,7 @@ window.__ModuleLoader__.load({
         : 'Linux 准备 node.exe，通过 SSH 分块上传并支持续传。测试机无需联网下载。'),
       h('label',{className:'line'},h('input',{type:'checkbox',checked:draft.desktopSetup!==false,
         onChange:e=>update({desktopSetup:e.target.checked}),style:{minHeight:0,width:'auto'}}),'连接时自动准备桌面助手'),
-      hint('将配套版本备到 Windows 运行器目录。桌面账户需已有读取权限。只使用精简模式可以关闭。'),
+      hint('将配套版本备到 Windows 运行器目录。桌面账户需已有读取权限。只使用 SSH 通道可以关闭。'),
       field('Linux SSH 私钥路径', 'identityFile', '/home/dev/.ssh/dsh_win11'),
       field('Linux 文件交换目录', 'exchangeDir', '/home/dev/project/vm-exchange'),
       hint('请预先建立交换目录。首次连接可使用 Windows 账户密码自动配置登录密钥。已有密钥可在上方填写路径。'))),
@@ -657,49 +665,75 @@ window.__ModuleLoader__.load({
           fallback))
     }
 
+    const executionModes = {lite:'SSH 通道',full:'交互桌面通道',dual:'双通道'}
+    function tokenLabel(channel) {
+      const label = {system:'系统完整性',high:'高完整性',medium:'中等完整性',low:'低完整性'}[channel.integrity]
+      if (!label) return '完整性未知'
+      return label + (channel.elevated ? ' · 管理员权限' : ' · 普通权限')
+    }
+
+    function ChannelInfo({channels}) {
+      return box('setup routes', ...Object.entries(channels).map(([id,item]) =>
+        h('div',{className:'line',key:id},
+          h('span',{className:'dot ' + (item.connected ? 'ok' : 'warn')}),
+          h('strong',null,id === 'ssh' ? 'SSH' : '交互桌面'),
+          h('span',null,item.user),
+          h('small',null,item.sessionId != null && 'Session ' + item.sessionId),
+          h('small',{className:'push'},!item.connected ? '已断开' : item.enabled ? '已连接' : '仅传输'),
+          h('small',{className:item.highPrivilege ? 'warn' : '',style:{width:'100%'}},tokenLabel(item),
+            item.highPrivilege && item.enabled ? (item.access==='authorized' ? ' · 已独立授权' :
+              item.access==='prompt' ? ' · 逐次确认' : ' · 未授权') : ''))))
+    }
+
     function RuntimeMode({ active, host, busy, run, sessionId, workspaceId }) {
       const [selecting, setSelecting] = useState(false)
       const code = useRef(null)
       const { revision, scope, canWorkspace } = active.access
       const desktop = active.desktop
-      const full = active.mode === 'full'
+      const full = !!desktop
       const paired = full && desktop?.connected
       const replacing = selecting === 'replace'
-      const selectedMode = replacing ? 'full' : selecting || active.mode
-      const pairing = selectedMode === 'full' && !paired
+      const selectedMode = replacing ? active.mode : selecting || active.mode
+      const pairing = selectedMode !== 'lite' && !paired
+      const reuse = paired && selectedMode !== 'lite' && selectedMode !== active.mode
       const disabled = !!busy || !canWorkspace
       function submit(event) {
         event.preventDefault()
         const value = code.current.value.trim()
         code.current.value = ''
         if (!window.isSecureContext || disabled || !value) return
-        run('execution', { mode:'full', scope, revision, code:value })
+        run('execution', { mode:selectedMode, scope, revision, code:value })
       }
       return box('access',
         box('line', h('strong', null, '运行模式'),
           h('small', { className:'push' }, busy === 'execution' ? '正在切换…' :
-            paired ? '当前 · 桌面 · ' + desktop.user :
+            paired ? (active.mode === 'dual' ? '当前 · 双通道' : '当前 · 桌面 · ' + desktop.user) :
             full ? '等待重新配对' : '当前 · SSH · ' + host.user)),
-        box('segment execution',
-          button('精简模式', () => setSelecting(full ? 'lite' : false),
-            { 'aria-pressed':selectedMode === 'lite', disabled:!!busy }),
-          button('完整模式', () => setSelecting(paired ? false : 'full'), {
-            'aria-pressed':selectedMode === 'full', disabled:!!busy || (disabled && !paired),
-            title: disabled ? '请在受支持的主对话中配对桌面助手' : undefined })),
+        box('segment execution', ...Object.entries(executionModes).map(([mode,label]) =>
+          button(label, () => setSelecting(mode === active.mode ? false : mode),
+            {key:mode,'aria-pressed':selectedMode === mode,
+              disabled:!!busy || (mode !== 'lite' && mode !== active.mode && disabled)}))),
+        active.channels && h(ChannelInfo,{channels:active.channels}),
+        selectedMode === 'dual' && hint('命令和文件操作默认走桌面。需要 SSH 时用 vm_ssh_exec 或指定文件通道。桌面断开后不会自动改走 SSH。'),
+        reuse && box('setup',
+          h('strong',null,'切换到' + executionModes[selectedMode] + '？'),
+          hint('复用当前桌面配对。本工作区的完整授权、高权限授权和 Computer Use 授权会清除。'),
+          box('line',button('取消',()=>setSelecting(false),{disabled:!!busy}),
+            button('确认切换',()=>run('execution',{mode:selectedMode,reuse:true,scope,revision}),{className:'primary',disabled}))),
         (selecting === 'lite' || replacing) && box('setup',
-          h('strong', null, replacing ? '更换本工作区的桌面？' : '解除配对并切换到精简模式？'),
+          h('strong', null, replacing ? '更换本工作区的桌面？' : '解除配对并切换到 SSH 通道？'),
           hint(replacing
-            ? '将断开当前桌面，保留 SSH 连接。重新配对或明确切回精简模式前，工作区内的远程操作会暂停。'
+            ? '将断开当前桌面，保留 SSH 连接。重新配对或明确切回 SSH 通道前，工作区内的远程操作会暂停。'
             : '本工作区内所有对话将改用 SSH 账户 ' + host.user + '。' +
               (desktop.sharedWorkspace ? '两种模式共用文件目录。' : '文件将留在各自的目录中。')),
-          hint('本次完整授权和 Computer Use 授权将清除。'),
+          hint('本次完整授权、高权限授权和 Computer Use 授权将清除。'),
           box('line', button('取消', () => setSelecting(false),{disabled:!!busy}),
             button(replacing ? '断开并更换' : '确认切换',
               () => run('execution', {mode:replacing ? 'replace' : 'lite',scope,revision}),
               {className:'primary',disabled:!!busy || (replacing && disabled)}))),
-        selectedMode === 'full' && box('access',
+        selectedMode !== 'lite' && !reuse && box('access',
           box('line',h('strong',null,'桌面助手'),
-            h('small',{className:'push'},paired ? '已配对' : full ? '已断开 · 操作暂停' : '待配对')),
+            h('small',{className:'push'},paired ? '已配对' : full ? '已断开 · 桌面暂停' : '待配对')),
           desktop && h('dl',{className:'facts'},
             h('dt',null,paired ? '当前桌面账户' : '上次桌面账户'),h('dd',null,desktop.user),
             h('dt',null,'会话编号'),h('dd',null,'Session ' + desktop.sessionId),
@@ -710,11 +744,11 @@ window.__ModuleLoader__.load({
             button('解除配对',()=>setSelecting('lite'),{disabled:!!busy})),
           !replacing && active.kitVersion && h(DesktopKit,{key:'kit-'+revision,active,sessionId,workspaceId,busy,run})),
         pairing && (window.isSecureContext ? h('form', { key:'pair-'+revision, className:'sub', onSubmit:submit },
-          hint('用普通账户登录并解锁 Windows 桌面，可与 SSH 账户 ' + host.user + ' 相同。在助手中按 P 并回车，输入两分钟内有效的配对码。'),
+          hint('登录并解锁 Windows 桌面，账户可与 SSH 账户 ' + host.user + ' 相同。以普通权限打开助手，按 P 并回车，输入两分钟内有效的配对码。'),
           h('label', { className:'field' }, '一次性配对码',
             h('input', { ref:code, type:'password', autoComplete:'off', maxLength:32, pattern:'[0-9a-fA-F]{32}',
               required:true, autoFocus:true, placeholder:'仅在此处粘贴，不要发到对话里' })),
-          hint('配对后，本工作区的命令、文件和窗口操作使用桌面账户。相同目录共用文件，不同目录不自动复制。权限模式保留，本次完整授权清除。'),
+          hint('配对后默认使用桌面账户。相同目录共用文件，不同目录不自动复制。保留权限设置，清除本次授权。'),
           box('line', !full && button('取消', () => setSelecting(false), {disabled:!!busy}),
             button('配对并切换', undefined, {type:'submit',className:'primary',disabled}))) :
           hint('请使用 HTTPS 或 localhost 打开 dsh 后再配对。')),
@@ -726,9 +760,9 @@ window.__ModuleLoader__.load({
         !selecting && paired && hint(active.capabilities?.computerUse
           ? 'Computer Use 可用。窗口截图和系统键鼠超出工作区范围，需在各自对话中授权。'
           : '使用 Computer Use 需更新 Windows 桌面助手并重新配对。'),
-        !selecting && hint(paired ? '命令、文件和窗口测试共用桌面账户。桌面交互需要解锁。' :
-          full ? '重新配对可继续使用完整模式。SSH 登录账户保持不变。' :
-          '通过 SSH 运行命令、处理文件和查询任务，无需登录桌面。窗口测试请选择完整模式。'))
+        !selecting && active.mode !== 'dual' && hint(paired ? '命令、文件和窗口测试共用桌面账户。桌面交互需要解锁。' :
+          full ? '重新配对可继续使用交互桌面。SSH 登录账户保持不变。' :
+          '通过 SSH 运行命令、处理文件和查询任务，无需登录桌面。窗口测试请选择交互桌面通道或双通道。'))
     }
 
     function GrantDialog({ host, active, workspace, cancel, confirm }) {
@@ -741,16 +775,71 @@ window.__ModuleLoader__.load({
       return h('dialog', { ref, className: 'panel trust', 'aria-label': '授权本次连接',
         onCancel: e => { e.preventDefault(); cancel() } },
         box('admin-warning', h('strong', null, '为整个工作区授权本次连接？'),
-          '此工作区现有和新建的对话（包括侧聊）共享授权。完全权限对话可用下方账户执行任意 PowerShell 命令、传输文件及读取任务结果，无需逐次确认。'),
+          '此工作区现有和新建的对话（包括侧聊）共享授权。完全权限对话可在已启用的普通权限通道执行 PowerShell 命令、传输文件及读取任务结果。高权限 SSH 还需单独授权。'),
         h('dl', { className: 'facts' },
           h('dt', null, 'dsh 工作区'), h('dd', null, workspace.title),
           h('dt', null, '主机'), h('dd', null, host.name + ' · ' + active.hostname),
           h('dt', null, active.desktop ? '桌面账户' : 'SSH 登录账户'), h('dd', null, active.desktop?.user ?? host.user),
+          active.mode==='dual' && h('dt',null,'SSH 登录账户'),active.mode==='dual' && h('dd',null,host.user),
+          active.mode==='dual' && h('dt',null,'SSH 工作目录'),active.mode==='dual' && h('dd',null,active.sshRoot),
           h('dt', null, '远端目录'), h('dd', null, active.root),
           h('dt', null, '本地工作区'), h('dd', null, workspace.path),
           h('dt', null, '本地交换目录'), h('dd', null, host.exchangeDir)),
         hint('切换或关闭对话不会撤销授权。撤销、更换远程操作模式或断开连接后，整个工作区的授权失效。请确认此工作区中的对话和插件都可信。'),
         box('bar', button('取消', cancel, { autoFocus: true }), button('确认授权', confirm, { className: 'primary' })))
+    }
+
+    function HighAccess({active,workspace,busy,run}) {
+      const ssh = active.channels.ssh
+      const {revision,scope,highGranted,canGrantHigh,policy} = active.access
+      const [review,setReview] = useState(null)
+      const [remaining,setRemaining] = useState(5)
+      const ref = useRef(null)
+      const change = (setting,confirmation) => run('access',{revision,scope,setting,confirmation})
+      useEffect(()=>{
+        if (!review) return
+        const dialog = ref.current
+        dialog.showModal()
+        const deadline = performance.now() + review.seconds * 1000
+        const timer = setInterval(()=>{
+          const seconds = Math.max(0,Math.ceil((deadline - performance.now())/1000))
+          setRemaining(seconds)
+          if (!seconds) clearInterval(timer)
+        },100)
+        return ()=>{clearInterval(timer);dialog.close()}
+      },[review])
+      async function begin() {
+        const value = await change('reviewHigh')
+        if (value) {setRemaining(value.seconds);setReview(value)}
+      }
+      function confirm() {
+        if (!review || busy || remaining) return
+        setReview(null)
+        change('grantHigh',review.confirmation)
+      }
+      return box('access',
+        box('line',h('strong',null,'高权限通道'),h('small',{className:'push warn'},'SSH · ' + tokenLabel(ssh))),
+        hint(highGranted ? '已单独授权本工作区的完全权限对话。撤销后保留普通授权。' :
+          policy === 'ask' ? '高权限 SSH 操作需要在对话中逐次批准，工作区内的操作也需要确认。' :
+          canGrantHigh ? '普通授权不包含高权限 SSH 操作。请核对账户和测试范围后单独授权。' :
+          '请在完全权限主对话中选择「跟随会话」，先授权本次连接，再单独确认高权限。'),
+        highGranted ? button('撤销高权限授权',()=>change('revokeHigh'),{disabled:!!busy,className:'warn'}) :
+          policy !== 'ask' && button('授权本次连接使用高权限 SSH',begin,{disabled:!!busy || !canGrantHigh || !window.isSecureContext,className:'warn'}),
+        !window.isSecureContext && hint('请使用 HTTPS 或 localhost 打开面板。'),
+        review && h('dialog',{ref,className:'panel trust','aria-label':'高权限 SSH 授权警告',
+          onCancel:e=>{e.preventDefault();setReview(null)}},
+          box('admin-warning',h('strong',null,'允许工作区使用高权限 SSH？'),
+            '该账户可能修改系统文件、服务和其他用户的数据。本工作区内所有完全权限对话，包括侧聊，都可使用当前 SSH 权限执行命令和操作文件。'),
+          h('dl',{className:'facts'},
+            h('dt',null,'dsh 工作区'),h('dd',null,workspace.title),
+            h('dt',null,'Windows 主机'),h('dd',null,active.name + ' · ' + active.hostname),
+            h('dt',null,'SSH 登录账户'),h('dd',null,ssh.user + ' · Session ' + ssh.sessionId),
+            h('dt',null,'令牌'),h('dd',null,tokenLabel(ssh)),
+            h('dt',null,'SSH 工作目录'),h('dd',null,ssh.root)),
+          hint('仅限本次连接。切换通道、桌面断开、撤销普通授权或断开主机后失效。已运行的任务可能继续。'),
+          box('bar',button('取消',()=>setReview(null),{autoFocus:true}),
+            button(remaining ? '请等待 ' + remaining + ' 秒' : '确认授权高权限 SSH',confirm,
+              {disabled:remaining>0 || !!busy,className:'danger push'}))))
     }
 
     function RemoteAccess({ active, workspace, host, busy, run }) {
@@ -769,11 +858,13 @@ window.__ModuleLoader__.load({
             title: id === 'ask' && policy === 'never' ? '当前对话禁止审批弹窗'
               : id === 'workspace' && !canWorkspace ? '需使用工作区内修改或完全权限的主对话' : undefined }))),
         h('small', { className: effect === 'authorized' ? 'ok' : undefined }, message),
-        effect === 'workspace' && hint(active.mode === 'full'
+        effect === 'workspace' && hint(active.desktop
           ? '桌面交互按区外操作处理。切换运行模式不会自动提升权限。'
           : '首次运行命令会部署写入沙箱。文件传输可用本地 dsh 工作区，区外交换目录需审批。'),
         granted ? button('撤销授权', () => change('revoke'), { disabled: !!busy, className: 'warn' })
           : canGrant && button('授权本次连接', () => setReview(true), { disabled: !!busy, className: 'primary' }),
+        active.channels?.ssh.enabled && active.channels.ssh.highPrivilege &&
+          h(HighAccess,{active,workspace,busy,run}),
         review && h(GrantDialog, { host, active, workspace, cancel: () => setReview(false),
           confirm: () => { setReview(false); change('grant') } }))
     }
@@ -875,7 +966,9 @@ window.__ModuleLoader__.load({
           if (action === 'login' || action === 'adminLogin') delete payload.windowsPassword
           if (action === 'execution') delete payload.code
           const value = await response
-          receive(value)
+          const {highReview,...next} = value
+          receive(next)
+          if (highReview) return highReview
           if (action === 'save') {
             choose(payload.host.name)
             if (draft?.originalUser) {
@@ -949,12 +1042,12 @@ window.__ModuleLoader__.load({
                   setRemoving(false)
                 }, {disabled:!!busy,'aria-label':'更换 SSH 登录账户'})))),
             !active && workspace && h(Password, { inputRef: passwordRef, busy, key: t.name }),
-            !active && workspace && hint('连接后先使用 SSH 登录账户。需要桌面操作时，在完整模式配对同一账户或其他账户。')),
+            !active && workspace && hint('连接后先使用 SSH 登录账户。需要桌面操作时，在交互桌面通道或双通道下配对同一账户或其他账户。')),
           here && visible && active.access && h(RuntimeMode, {
             key: JSON.stringify([expectedWorkspaceId,t.name,active.mode,active.desktop?.connected,active.desktop?.sessionId]),
             active, host: t, busy, run, sessionId, workspaceId:expectedWorkspaceId
           }),
-          here && active.access && h(RemoteAccess, {
+          here && visible && active.access && h(RemoteAccess, {
             key: active.access.revision, active, workspace, host: t, busy, run
           }),
           h('dl', { className: 'facts' }, ...facts.flatMap(([k, v]) => [

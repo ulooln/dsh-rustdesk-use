@@ -150,7 +150,24 @@ export async function runSSH(t, command, input, signal, timeout, maxBuffer = 655
 export async function request(t, meta, data, signal, command, run = runSSH) {
   const { stdout, stderr } = await run(t, command, encode(meta, data), signal,
     ((meta.seconds ?? 90) + 35) * 1000, MAX_FILE + 512 * 1024)
-  try { return await receive(Readable.from([stdout])) }
+  // The launcher reports a short ASCII token stamp before the binary open
+  // frame. A mismatch on later requests stops before Node reads any input.
+  const prefix = stdout.subarray(0,256).toString('ascii')
+  if (/^DSH_TOKEN_CHANGED\r?\n/.test(prefix)) {
+    throw Object.assign(new Error('SSH 登录令牌变化或无法核验。未运行本次操作，已断开连接，请重新连接并授权。'),
+      {tokenChanged:true,beforeLaunch:true})
+  }
+  const stamp = meta.op === 'open' && /^DSH_TOKEN (S-1-[0-9-]{1,160} (\d{1,10}) (\d{1,5}) ([01]))\r?\n/.exec(prefix)
+  try {
+    const packet = await receive(Readable.from([stamp ? stdout.subarray(stamp[0].length) : stdout]))
+    if (stamp) {
+      const rid = Number(stamp[3])
+      packet.tokenStamp = stamp[1]
+      Object.assign(packet.meta,{sessionId:Number(stamp[2]),elevated:stamp[4] === '1',
+        integrity:rid >= 16384 ? 'system' : rid >= 12288 ? 'high' : rid >= 8192 ? 'medium' : 'low'})
+    }
+    return packet
+  }
   catch {
     throw errorWithDiagnostic('Windows 运行器未返回有效响应，请检查运行器目录中的脚本和 SSH 默认 shell。',
       '[SSH] exit code=0\n' + sshSummary(stderr).detail +

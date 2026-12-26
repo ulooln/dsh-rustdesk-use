@@ -196,20 +196,42 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     for (const [id, link] of pending) if (link.target.name === key && link !== keep) detach(id)
   }
 
+  const modeOf = link => link.dual ? 'dual' : link.desktop ? 'full' : 'lite'
+  const sshEnabled = link => !link.abort.signal.aborted && !link.replacing && (!link.desktop || link.dual)
+  const highSSH = link => link.machine.elevated === true || ['high','system'].includes(link.machine.integrity)
+  const tokenKnown = link => typeof link.machine.elevated === 'boolean' &&
+    ['low','medium','high','system'].includes(link.machine.integrity)
+
+  // All tool traffic for SSH, including the fixed ZIP transfer, uses the
+  // verified connection. A token mismatch invalidates both grants and routes.
+  async function sendSSH(id, link, meta, data, signal, check) {
+    if (!tokenKnown(link)) throw new Error('无法核对 SSH 令牌，请重新连接。')
+    try { return await send(link.target,meta,data,signal,link.runner,undefined,check) }
+    catch (err) {
+      if (err.tokenChanged && links.get(id) === link) detach(id)
+      throw err
+    }
+  }
+
   function status(id, session, sidebar = false) {
     const l = links.get(id)
     if (!l) return null
     const { name, port, exchangeDir } = l.target
     const desktop = l.desktop
     const offline = l.abort.signal.aborted || !!desktop?.signal.aborted
-    const mode = desktop ? 'full' : 'lite'
+    const mode = modeOf(l)
+    const ssh = sshEnabled(l) && tokenKnown(l)
+    const high = highSSH(l)
     const workspaceSandbox = !offline && (!desktop || desktop.machine.workspaceExec === true)
     const access = l.access.describe(session, sidebar)
-    if (offline) {
+    access.canGrantHigh = access.canGrantHigh && ssh && high
+    if (offline && !ssh) {
       access.effect = 'blocked'
-      access.message = '交互桌面已断开，请重新配对或明确切回精简模式。'
+      access.message = '交互桌面已断开，请重新配对或明确切回 SSH 通道。'
       access.canGrant = false
       if (!desktop) access.message = '连接已关闭，请重新连接。'
+    } else if (offline) {
+      access.message = '交互桌面已断开，仅显式 SSH 操作可用。' + access.message
     } else if (desktop && access.effect === 'workspace' && !workspaceSandbox) {
       access.message = (desktop.machine.sandboxIssue || '当前助手没有可用的写入沙箱。') +
         '工作区文件工具可用，受限命令将停止。'
@@ -217,10 +239,21 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname, runner: l.runner,
       mode, user:desktop?.machine.user ?? l.target.user, kitVersion,
       sshUser:l.target.user, sshRoot:l.machine.root,
-      capabilities: { commands:!offline, files:!offline, jobs:!offline, workspaceSandbox,
+      channels: {
+        ssh:{user:l.target.user,root:l.machine.root,sessionId:l.machine.sessionId,interactive:false,
+          connected:!l.abort.signal.aborted,enabled:ssh,integrity:l.machine.integrity || 'unknown',
+          elevated:l.machine.elevated ?? null,highPrivilege:high,
+          access:!ssh || access.effect === 'blocked' ? 'blocked' :
+            high && !(access.highGranted && access.effect === 'authorized') ?
+              (access.policy === 'ask' ? 'prompt' : 'high_grant_required') : access.effect},
+        ...(desktop && {desktop:{user:desktop.machine.user,root:desktop.machine.root,sessionId:desktop.machine.sessionId,
+          connected:!offline,enabled:!offline,interactive:true,integrity:desktop.machine.integrity || 'unknown',
+          elevated:false,access:offline ? 'blocked' : access.effect}})
+      },
+      capabilities: { commands:!offline || ssh, files:!offline || ssh, jobs:!offline || ssh, workspaceSandbox,
         interactive:!!desktop && !offline, computerUse:!!computerUse && desktop?.machine.computerUse===true && !offline,
         commandsWhenLocked:!offline && (!desktop || desktop.machine.commandsWhenLocked === true),
-        commandsWithoutLogin:!offline && !desktop },
+        commandsWithoutLogin:ssh },
       access, execution: desktop ? 'desktop' : 'ssh',
       ...(desktop ? { desktop: { ...desktop.machine, connected: !offline,
         sharedWorkspace: !!l.machine.root && win32.relative(l.machine.root, desktop.machine.root) === '' } } : {}),
@@ -275,8 +308,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     } catch (err) {
       signal.throwIfAborted()
       link.abort.signal.throwIfAborted()
-      return {state:'error',message:timeout.aborted ? '桌面助手准备超时，精简模式可用。'
-        : err.userMessage || '桌面助手准备失败，请检查 SSH 连接和运行器目录的读写权限。精简模式可用。'}
+      return {state:'error',message:timeout.aborted ? '桌面助手准备超时，SSH 通道可用。'
+        : err.userMessage || '桌面助手准备失败，请检查 SSH 连接和运行器目录的读写权限。SSH 通道可用。'}
     }
   }
 
@@ -448,7 +481,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       if (link !== links.get(id) || link.abort.signal.aborted || scope !== 'workspace' ||
           !caller || sessions.get(sessionId) !== caller || caller.header?.origin === 'subagent' ||
           access.revision !== revision) throw new Error('连接已变化，请刷新状态后重新选择执行环境。')
-      if ((mode === 'full' || mode === 'replace') && !access.canWorkspace)
+      if ((mode === 'full' || mode === 'dual' || mode === 'replace') && !access.canWorkspace)
         throw new Error('请从使用「完全权限」或「工作区内修改」的主对话配对交互桌面。')
     }
     check()
@@ -457,12 +490,23 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       if (!link.desktop || link.desktop.signal.aborted) throw new Error('桌面配对已变化，请刷新状态。')
       // Keep the disconnected desktop as a blocking target while the user
       // changes Windows sessions. Only an explicit lite selection enables SSH.
+      link.replacing = true
       link.desktop.close()
       return
     }
     let desktop
-    if (mode === 'full') {
-      if (link.desktop && !link.desktop.signal.aborted) throw new Error('请先断开已配对的交互桌面。')
+    const needsDesktop = mode === 'full' || mode === 'dual'
+    if (mode === 'dual' && !tokenKnown(link)) throw new Error('无法核验 SSH 令牌，请先重新连接。')
+    if (needsDesktop && link.desktop && !link.desktop.signal.aborted) {
+      if (body.reuse !== true || code !== undefined || modeOf(link) === mode)
+        throw new Error('请先断开已配对的交互桌面。')
+      // The paired desktop remains the default. Changing whether the second
+      // route is available still invalidates all previous consent.
+      link.dual = mode === 'dual'
+      link.access.retarget()
+      return
+    }
+    if (needsDesktop) {
       const combined = AbortSignal.any([signal, link.abort.signal, AbortSignal.timeout(45000)])
       link.pairing = true
       try {
@@ -470,6 +514,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         if ((await workspaceOf(sessionId))?.id !== id) throw new Error('dsh 工作区已变化。')
         combined.throwIfAborted()
         check()
+        if (desktop.machine.elevated === true || ['high','system'].includes(desktop.machine.integrity))
+          throw new Error('请用普通权限打开交互桌面助手。')
         if (desktop.signal.aborted || desktop.machine.hostname !== link.machine.hostname)
           throw new Error('交互桌面已断开或主机名与 SSH 主机不一致。')
       } catch (err) {
@@ -479,6 +525,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     } else if (mode !== 'lite' || !link.desktop) throw new Error('无效的执行环境选择。')
     const old = link.desktop
     link.desktop = desktop
+    link.dual = mode === 'dual'
+    link.replacing = false
     old?.close()
     function resetTarget() {
       if (link.desktop !== desktop) return
@@ -524,6 +572,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
           body.scope !== 'workspace' || body.revision !== access.revision ||
           links.get(id) !== link || link.abort.signal.aborted || link.pairing || desktop !== link.desktop)
         throw new Error('连接或权限已变化，请刷新后从主对话重新操作。')
+      if (transfer && !desktop && highSSH(link) && !(access.highGranted && access.effect === 'authorized'))
+        throw new Error('高权限 SSH 通道未授权，请下载助手包或单独授权。')
       if (transfer && (desktop?.signal.aborted || !['workspace','authorized'].includes(access.effect)))
         throw new Error('当前不能向 Windows 工作区写入。请检查连接和工作区权限，或下载助手包。')
     }
@@ -551,7 +601,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       await guard()
       const meta = {op,project:link.project,remote,replace:false}
       const reply = desktop ? await desktop.request(meta,bytes,combined)
-        : await send(link.target,meta,bytes,combined,link.runner,undefined,guard)
+        : await sendSSH(id,link,meta,bytes,combined,guard)
       await guard()
       if (reply.meta.state === 'error') throw new Error(reply.meta.message)
       return reply
@@ -611,7 +661,10 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       if (action === 'execution') {
         await switchExecution(id, link, body, signal)
       } else {
-        if (link.desktop?.signal.aborted) throw new Error('交互桌面已断开，请重新配对或切回精简模式。')
+        if (link.desktop?.signal.aborted && !sshEnabled(link)) throw new Error('交互桌面已断开，请重新配对或切回 SSH 通道。')
+        if (['reviewHigh','grantHigh'].includes(body.setting) &&
+            (!sshEnabled(link) || !highSSH(link) || !tokenKnown(link) || link.pairing))
+          throw new Error('当前没有可授权的高权限 SSH 通道。')
         if (['workspace', 'grant'].includes(body.setting) && link.target.runnerDir) {
           for (const root of [link.machine.root, link.desktop?.machine.root]) {
             if (!root) continue
@@ -620,7 +673,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
               throw new Error('请先将 Windows 运行器目录移到 Windows 工作区之外，再设置工作区授权。')
           }
         }
-        link.access.change(sessionId, body)
+        const review = link.access.change(sessionId, body)
+        if (review) result.highReview = review
       }
     } else if (action === 'disconnect') {
       detach(id)
@@ -663,16 +717,46 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (!l) throw new Error('当前 dsh 工作区没有绑定远程主机。请从左侧栏的「RustDesk 连接」选择主机，禁止改为在本机执行。')
     if (op === 'status' && args.job === undefined) return status(id, session)
     if (l.abort.signal.aborted) throw new Error('自动隧道已关闭，请断开后重新连接。')
-    const { target: t, project, desktop } = l
+    const { target:t, project, desktop:paired } = l
     if (l.pairing) throw new Error('交互桌面正在配对，请等待切换完成。')
-    if (desktop?.signal.aborted) return {state:'blocked',reason:'desktop_disconnected',executed:false,
-      message:'交互桌面已断开，请重新配对。未回退到 SSH。'}
+    const mode = modeOf(l)
+    const toolName = 'vm_' + op
+    const fileTool = ['push','pull','read','write','search','apply_patch'].includes(op)
+    const jobQuery = (op === 'process' || op === 'status') && args.job !== undefined
+    const blocked = (reason,message) => ({state:'blocked',reason,executed:false,message})
+    if (args.channel !== undefined && (!fileTool || !['ssh','desktop'].includes(args.channel)))
+      throw new Error('只有文件工具可以指定 channel，取值为 ssh 或 desktop。')
+    if (op === 'ssh_exec') {
+      if (!l.dual) return blocked('dual_required','vm_ssh_exec 仅在双通道可用，请先核对 vm_status。')
+      if (args.interactive) return blocked('ssh_noninteractive','SSH 不提供交互桌面，未执行。')
+    }
+    // Dual job IDs keep their origin even after reconnect or eviction from
+    // the recent-jobs list. Never probe both accounts for the same job.
+    let route = paired ? 'desktop' : 'ssh'
+    if (fileTool && args.channel) route = args.channel
+    if (op === 'ssh_exec') { route = 'ssh'; op = 'exec' }
+    if (jobQuery && typeof args.job === 'string') {
+      const recorded = l.jobs?.get(args.job)?.channel
+      if (recorded) route = recorded
+      else if (/^(ssh|desktop)-[0-9a-f-]{36}$/.test(args.job)) route = args.job.split('-')[0]
+      else if (l.dual) return blocked('unknown_job_channel','无法确定任务所属通道，请使用本次双通道命令返回的任务 ID。')
+    }
+    const desktop = route === 'desktop' ? paired : undefined
+    const listing = op === 'process' && !jobQuery
+    if (route === 'desktop' && !desktop) return blocked('desktop_required','该操作需要配对桌面。')
+    if (route === 'ssh' && !sshEnabled(l)) return blocked('ssh_disabled','当前未启用 SSH 操作，请在面板中核对运行模式。')
+    if (desktop?.signal.aborted && !(listing && sshEnabled(l)))
+      return blocked('desktop_disconnected','交互桌面已断开，请重新配对。未回退到 SSH。')
+    const machine = desktop?.machine ?? l.machine
+    const high = !desktop && highSSH(l) && !listing
+    const context = {mode,channel:route,execution:route,user:desktop ? machine.user : t.user,
+      sessionId:machine.sessionId,integrity:machine.integrity || 'unknown',elevated:desktop ? false : machine.elevated}
     const signal = AbortSignal.any([exec.signal, l.abort.signal, shutdown.signal,
       ...(op==='computer_use' && desktop ? [desktop.signal] : [])])
     const meta = { op:op === 'process' ? 'status' : op, project }
     let detail, data, localDir, file, action, outside = false
     if (op === 'computer_use') {
-      if (!desktop) return {state:'blocked',reason:'full_mode_required',executed:false,message:'Computer Use 需要配对完整模式。'}
+      if (!desktop) return {state:'blocked',reason:'full_mode_required',executed:false,message:'Computer Use 需要配对交互桌面通道或双通道。'}
       if (!computerUse || desktop.machine.computerUse!==true)
         return {state:'blocked',reason:'helper_update_required',executed:false,message:'请更新桌面助手并重新配对。'}
       if (args.method==='scroll' && ['appId','windowId','snapshotId','x','y','lines'].some(k=>args[k]==null))
@@ -684,7 +768,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     } else if (op === 'exec') {
       if (args.interactive !== undefined && typeof args.interactive !== 'boolean') throw new Error('interactive 必须是布尔值。')
       if (args.interactive && !desktop) return {state:'blocked',reason:'full_mode_required',executed:false,
-        message:'此测试需要完整模式。请在运行模式中配对，未执行命令。'}
+        message:'此测试需要交互桌面通道或双通道。请在运行模式中配对，未执行命令。'}
       if (typeof args.command !== 'string' || !args.command.trim() || args.command.length > 6000)
         throw new Error('请提供 1–6000 字符的 PowerShell 命令')
       const seconds = args.seconds ?? 120
@@ -695,7 +779,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
           throw new Error('区外操作请设置 sandbox_permissions 为 require_escalated，并填写 1–500 字的 justification。')
         outside = true
       }
-      Object.assign(meta, { command: args.command, seconds, job: randomUUID() })
+      Object.assign(meta, { command: args.command, seconds, job: (l.dual ? route + '-' : '') + randomUUID() })
       detail = '执行 PowerShell，最长 ' + seconds + ' 秒。任务 ' + meta.job + '\n' + args.command
       if (desktop) meta.interactive = args.interactive === true
       if (args.interactive) {
@@ -714,7 +798,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       detail = '查询当前工作区本次连接的任务列表'
     } else if (op === 'status' || op === 'process') {
       try { meta.job = identifier(args.job) }
-      catch { throw new Error('任务 ID 无效，请使用 vm_exec 返回的任务 ID。') }
+      catch { throw new Error('任务 ID 无效，请使用 vm_exec 或 vm_ssh_exec 返回的任务 ID。') }
       detail = '读取 Windows 任务结果 ' + meta.job
     } else if (op === 'push' || op === 'pull') {
       partsOf(args.local)
@@ -743,12 +827,14 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     } else throw new Error('未知工具')
     const destination = desktop ? '交互桌面 ' + desktop.machine.user + ' · Session ' +
       desktop.machine.sessionId + ' · ' + desktop.machine.root : l.machine.root
-    const reason = 'Windows ' + t.name + ' · ' + l.machine.hostname + ' · ' + destination + '\n' + detail
-    const { recheck, confined, canAsk, revision, callerVersion } = await l.access.authorize(session, approval, { agent: exec.agent, toolName: 'vm_' + op,
-      callId: exec.callId, signal, reason }, outside)
+    const reason = 'Windows ' + t.name + ' · ' + l.machine.hostname + ' · ' +
+      (desktop ? '' : 'SSH · ' + t.user + ' · ') + destination + '\n' +
+      (high ? '警告：本次操作使用高权限 SSH 令牌（' + context.integrity + '），请核对命令、文件和影响范围。\n' : '') + detail
+    const { recheck, confined, canAsk, revision, callerVersion } = await l.access.authorize(session, approval, { agent: exec.agent, toolName,
+      callId: exec.callId, signal, reason }, outside, high)
     async function checkWorkspace() {
       signal.throwIfAborted()
-      if (l.desktop !== desktop || l.pairing) throw new Error('执行环境已变化，请重新确认。')
+      if (l.desktop !== paired || modeOf(l) !== mode || l.pairing || l.replacing) throw new Error('执行环境已变化，请重新确认。')
       if (exec.agent.session !== session || (await workspaceOf(session.id, session))?.id !== id)
         throw new Error('dsh 工作区已变化，请重新确认主机。')
       recheck()
@@ -767,7 +853,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       }
       const reply = desktop
         ? await desktop.request(message, payload, signal)
-        : await send(t, message, payload, signal, l.runner, undefined, checkWorkspace)
+        : await sendSSH(id, l, message, payload, signal, checkWorkspace)
       await checkWorkspace()
       return reply
     }
@@ -776,7 +862,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       send:a=>request({...meta,action:a})})
     if (file) {
       const result = await file.perform((operation,payload) => request({...operation,project},payload))
-      return {...result,mode:desktop?'full':'lite'}
+      return {...result,...context}
     }
     const previousJob = l.lastJob
     const jobs = l.jobs ??= new Map()
@@ -789,7 +875,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       }
       l.lastJob = meta.job
       if (jobs.size >= 50) jobs.delete(jobs.keys().next().value)
-      jobs.set(meta.job,{job:meta.job,state:'submitted',startedAt:new Date().toISOString()})
+      jobs.set(meta.job,{job:meta.job,...context,state:'submitted',startedAt:new Date().toISOString()})
     }
     let reply
     try {
@@ -800,7 +886,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       l.lastError = undefined
       l.lastDiagnostic = undefined
     } catch (err) {
-      if (l.desktop === desktop && !l.managed?.signal.aborted) {
+      if (l.desktop === paired && !l.managed?.signal.aborted && !err.tokenChanged) {
         if (op === 'exec' && err.beforeLaunch && l.lastJob === meta.job) l.lastJob = previousJob
         l.lastError = toolMessage(op,err.message)
         l.lastDiagnostic = err.diagnostic
@@ -812,12 +898,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     const { v, bytes, sha256: digest, ...res } = reply.meta
     if (jobs.has(meta.job)) Object.assign(jobs.get(meta.job),{state:res.state,exitCode:res.exitCode})
     if (res.stderr) res.stderr = compactStderr(res.stderr)
-    res.mode = desktop ? 'full' : 'lite'
-    if (desktop) {
-      res.execution = 'desktop'
-      res.sessionId = desktop.machine.sessionId
-      if (res.state === 'blocked' && op === 'exec' && l.lastJob === meta.job) l.lastJob = previousJob
-    }
+    Object.assign(res,context)
+    if (res.state === 'blocked' && op === 'exec' && l.lastJob === meta.job) l.lastJob = previousJob
     if (res.state === 'error') throw new Error(res.message)
     if (op === 'pull') {
       if (res.state !== 'downloaded' || res.file !== args.remote) throw new Error('文件响应不匹配')

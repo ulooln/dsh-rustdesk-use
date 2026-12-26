@@ -20,7 +20,8 @@ const host = { name: 'win11', port: 22011, user: 'tester', rustdeskId: '12345678
   identityFile: join(base, 'test-key'), exchangeDir: base, serverMode: 'public' }
 const open = { op: 'open', project: 'demo' }
 const output = text => ({ stdout: Buffer.from(text), stderr: Buffer.alloc(0) })
-const ready = () => output(encode({ state: 'ready', os: 'Windows', hostname: 'lab' }))
+const ready = () => output(Buffer.concat([Buffer.from('DSH_TOKEN S-1-5-21-1001 0 8192 0\r\n'),
+  encode({ state: 'ready', os: 'Windows', hostname: 'lab' })]))
 const script = cmd => Buffer.from(cmd.split(' ').at(-1), 'base64').toString('utf16le')
 
 function frameData(frame) {
@@ -369,7 +370,7 @@ test('a lost launch or job response is never replayed', async () => {
       launches++
       throw lost()
     } })
-    await assert.rejects(send(host, {op,project:'demo'}, undefined, signal, {path:'D:\\DshVM'}),
+    await assert.rejects(send(host, {op,project:'demo'}, undefined, signal, {path:'D:\\DshVM',tokenStamp:'S-1-5-21-1001 0 8192 0'}),
       err => err.diagnostic.includes(op === 'open' ? '启动 Windows 运行器' : '执行 vm_' + op))
     assert.equal(launches, 1)
   }

@@ -49,7 +49,11 @@ async function fixture(send) {
   const root = await mkdtemp(join(base, 'dsh-vm-'))
   const exchangeDir = join(root, 'exchange')
   await mkdir(exchangeDir)
-  const vm = createWorkspace(join(root, 'plugin'), { workspaceRegistry: registry(['one','side','diagnostic'], ['two']), send: (...args) => send(root, ...args) })
+  const vm = createWorkspace(join(root, 'plugin'), { workspaceRegistry: registry(['one','side','diagnostic'], ['two']), send: async (...args) => {
+    const packet = await send(root,...args)
+    if (args[1].op === 'open') Object.assign(packet.meta,{integrity:'medium',elevated:false,sessionId:0})
+    return packet
+  } })
   const ui = (action, args) => vm.ui({ sessionId: 'one', action, ...args }, signal)
   const tool = (op, args, auth = allow) => vm.tool(op, args, exec, auth)
   const target = { ...host, exchangeDir }
@@ -92,7 +96,7 @@ test('main, sibling and detached side chats share a workspace, one-off approvals
     workspaceRegistry, sessions: detached,
     send: async (target, meta) => {
       calls.push([target.name,meta.project,meta.op])
-      return packet(meta.op === 'open' ? { state:'ready', os:'Windows', hostname:'lab' }
+      return packet(meta.op === 'open' ? { state:'ready',os:'Windows',hostname:'lab',integrity:'medium',elevated:false,sessionId:0 }
         : { state:'finished', job:meta.job })
     }
   })
@@ -267,7 +271,7 @@ test('real DSH defineTool, route header and no remote tools before attachment',
       effect: fn => fn(), tools: { register(t) { registered.set(t.name, t) } },
       connection: { fetch: { register(r) { route = r } } }, approval: allow }
     apply(ctx, { home: await mkdtemp(join(base, 'dsh-vm-plugin-')) })
-    assert.deepEqual([...registered.keys()].sort(), ['vm_apply_patch','vm_computer_use','vm_exec','vm_process','vm_pull','vm_push','vm_read','vm_search','vm_status','vm_write'])
+    assert.deepEqual([...registered.keys()].sort(), ['vm_apply_patch','vm_computer_use','vm_exec','vm_process','vm_pull','vm_push','vm_read','vm_search','vm_ssh_exec','vm_status','vm_write'])
     assert.equal(route.path, '/api/rustdesk-use')
     const call = headers => route.fetch(new Request('http://localhost/api/rustdesk-use', {
       method: 'POST', headers, body: JSON.stringify({ action: 'list' })

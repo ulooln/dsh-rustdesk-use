@@ -521,7 +521,7 @@ try {
   } catch (err) {
     signal.throwIfAborted()
     if (/KIT_CONFLICT|DSH_LINK/i.test(err.diagnostic || err.message))
-      err.userMessage = '助手目录或文件校验异常，已停止准备并保留现有文件。精简模式可用。'
+      err.userMessage = '助手目录或文件校验异常，已停止准备并保留现有文件。SSH 通道可用。'
     throw err
   }
 }
@@ -529,18 +529,44 @@ try {
 // Only the fixed program and the validated project identifier appear in
 // this script. PowerShell source for the task stays in the binary SSH frame.
 function aclChecks(files, probe) {
-  return files.map(({file, digest}) => `
-$f = Join-Path $dir '${file}'
-CheckPath $f
-if (!(Test-Path -LiteralPath $f -PathType Leaf)) { ${probe ? "Write-Output '1'" : "throw 'DSH_MISSING'"} }
-elseif ((FileHash $f) -ne '${digest}') { throw 'DSH_CONFLICT' }
-${probe ? "else { Write-Output '0' }" : ''}`).join('\n')
+  return `
+function CheckComponent($name,$digest) {
+  $f = Join-Path $dir $name
+  CheckPath $f
+  if (!(Test-Path -LiteralPath $f -PathType Leaf)) { ${probe ? "Write-Output '1'" : "throw 'DSH_MISSING'"} }
+  elseif ((FileHash $f) -ne $digest) { throw 'DSH_CONFLICT' }
+  ${probe ? "else { Write-Output '0' }" : ''}
+}
+${files.map(({file,digest}) => "CheckComponent '" + file + "' '" + digest + "'").join('\n')}
+`
 }
 
-function sandboxLaunch(path, files, project) {
+// SSH invocations may have different tokens. Compare the user SID, session, mandatory
+// label and effective Administrators membership in the very process launching
+// Node. Nothing here changes the token or requests elevation.
+function tokenGuard(stamp) {
+  if (stamp && !/^S-1-[0-9-]{1,160} \d{1,10} \d{1,5} [01]$/.test(stamp)) throw new Error('SSH 令牌记录无效。')
+  return String.raw`
+try {
+$i=[Security.Principal.WindowsIdentity]::GetCurrent()
+$a=[int][Security.Principal.WindowsPrincipal]::new($i).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$g=& "$env:SystemRoot\System32\whoami.exe" /groups /fo csv /nh
+if($LASTEXITCODE -or !(($g -join ' ') -match '"S-1-16-(\d{1,5})"')){throw}
+$t="$($i.User.Value) $([Diagnostics.Process]::GetCurrentProcess().SessionId) $($Matches[1]) $a"
+${stamp ? "if($t -cne '"+stamp+"'){throw}" : '[Console]::WriteLine("DSH_TOKEN $t")'}
+} catch {[Console]::WriteLine('DSH_TOKEN_CHANGED');exit 0}
+`
+}
+
+function sandboxLaunch(path, files, project, stamp) {
+  // This launcher already travels as UTF-16. A literal here-string keeps
+  // long non-ASCII directories inside cmd's limit. Reject every line break.
+  if (/[\r\n\u0085\u2028\u2029]/.test(path)) throw new Error('Windows 运行器目录无效。')
+  const dir = path === userPath ? directoryExpr(path) : "@'\n" + runnerDirectory(path) + "\n'@"
   return command(`
 ${guard}
-$dir = ${directoryExpr(path)}
+$dir = ${dir}
+${tokenGuard(stamp)}
 ${aclChecks(files, false)}
 $root = Join-Path $env:USERPROFILE 'DshVM\\work\\${identifier(project)}'
 CheckPath $root
@@ -579,9 +605,10 @@ ${aclChecks(files, true)}
 }
 
 // Inherit raw SSH handles. A PowerShell pipeline would transcode binary files.
-function launch(path) {
+function launch(path, stamp) {
   return command(`
 $ErrorActionPreference = 'Stop'
+${tokenGuard(stamp)}
 $dir = ${directoryExpr(path)}
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.UseShellExecute = $false
@@ -783,6 +810,7 @@ export function createTransport(home, { run = runSSH, getRuntime = runtime, idle
     }
     if (!runner) throw new Error('未验证 Windows 运行器，请重新连接。')
     if (meta.op === 'open') report?.('launch')
+    else if (!runner.tokenStamp) throw new Error('SSH 登录令牌未核验，请重新连接。')
     const confined = meta.op === 'workspaceExec'
     let cmd
     if (confined) {
@@ -793,7 +821,7 @@ export function createTransport(home, { run = runSSH, getRuntime = runtime, idle
           await installSandbox(run, target, runner.path, files, signal, check)
           sandboxReady.add(runner)
         }
-        cmd = sandboxLaunch(runner.path, files, task.project)
+        cmd = sandboxLaunch(runner.path, files, task.project, runner.tokenStamp)
         await check()
         meta = task
       } catch (err) {
@@ -802,10 +830,15 @@ export function createTransport(home, { run = runSSH, getRuntime = runtime, idle
         err.message = '准备 Windows 工作区沙箱失败，命令未执行。' + err.message
         throw err
       }
-    } else cmd = launch(runner.path)
+    } else cmd = launch(runner.path, runner.tokenStamp)
     try {
       const result = await request(target, meta, data, signal, cmd, run)
-      return { ...result, runner }
+      if (meta.op === 'open') {
+        if (!result.tokenStamp) throw new Error('无法核验 SSH 登录令牌，请检查 Windows whoami 和 PowerShell。')
+        // Do not expose the SID in sidebar state or vm_status.
+        Object.defineProperty(runner,'tokenStamp',{value:result.tokenStamp})
+      }
+      return { meta:result.meta, data:result.data, runner }
     } catch (err) {
       signal.throwIfAborted()
       if (confined) {

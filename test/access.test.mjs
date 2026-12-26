@@ -27,7 +27,7 @@ async function setup(t, policy = full, runnerDir = '') {
     manage:async()=>({signal:tunnel.signal,close(){},error:()=> 'offline'}),
     workspaceRegistry, sessions, policyOf:s => s.policy,
     async send(_, m, data) {
-      if (m.op === 'open') return {meta:{state:'ready',os:'Windows',hostname:'lab',root:'C:\\VM\\test'}}
+      if (m.op === 'open') return {meta:{integrity:'medium',elevated:false,sessionId:0,state:'ready',os:'Windows',hostname:'lab',root:'C:\\VM\\test'}}
       calls.push(m.op)
       await hooks.onSend?.(m)
       if (m.op === 'push') return {meta:{state:'uploaded',fileSha256:sha256(data)}}

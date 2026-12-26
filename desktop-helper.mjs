@@ -22,6 +22,10 @@ $ErrorActionPreference = 'Stop'
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($id)
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+$groups = & "$env:SystemRoot\System32\whoami.exe" /groups /fo csv /nh
+if ($LASTEXITCODE -or !(($groups -join ' ') -match '"S-1-16-(\d{1,5})"')) { throw 'Cannot verify integrity' }
+$rid = [int]$Matches[1]
+$integrity = if ($rid -ge 12288) {'high'} elseif ($rid -ge 8192) {'medium'} else {'low'}
 $interactive = [Environment]::UserInteractive
 $active = $false
 $connected = $false
@@ -51,7 +55,7 @@ public static class DesktopProbe {
   $connected = [DesktopProbe]::Connected($session)
   $active = $connected -and [DesktopProbe]::InputActive()
 }
-@{sessionId=$session; user=$id.Name; interactive=$interactive; active=$active; connected=$connected
+@{sessionId=$session; user=$id.Name; integrity=$integrity; interactive=$interactive; active=$active; connected=$connected
   elevated=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)} | ConvertTo-Json -Compress
 `
 
@@ -65,7 +69,7 @@ export async function desktopState() {
 export function desktopBlock(state, needsInput = true) {
   if (!state || !Number.isInteger(state.sessionId) || state.sessionId < 1 || state.interactive !== true || !state.user)
     return '环境阻塞。桌面助手没有交互式会话，请在测试账户的 Windows 桌面上打开。'
-  if (state.elevated !== false)
+  if (state.elevated !== false || (state.integrity && !['low','medium'].includes(state.integrity)))
     return '环境阻塞。请用普通权限启动桌面助手，不要以管理员身份运行。'
   if (state.connected === false || (state.active !== true && (needsInput || state.connected !== true)))
     return '环境阻塞。请解锁并切回测试账户的当前输入桌面，关闭安全提示后再运行。'
@@ -152,13 +156,14 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
       if (op === 'computer_use' || op === 'open' || op === 'exec' || op === 'workspaceExec') {
         const status = await inspect().catch(() => null)
         if (socket.destroyed) break
-        const message = desktopBlock(status, op === 'computer_use' || op === 'open' || meta.interactive !== false) ||
-          (paired && (paired.sessionId !== status.sessionId || paired.user !== status.user)
-            ? '环境阻塞。当前账户或会话已改变，请重新配对。' : null)
+        const changed = paired && status && (paired.sessionId !== status.sessionId ||
+          paired.user !== status.user || paired.integrity !== status.integrity || status.elevated !== false)
+        const message = changed ? '环境阻塞。当前账户、令牌或会话已改变，请重新配对。' :
+          desktopBlock(status, op === 'computer_use' || op === 'open' || meta.interactive !== false)
         if (message) {
           log(message)
           writePacket(socket, encode({state:'blocked',reason:'desktop_unavailable',message,executed:false}))
-          if (op === 'open') {
+          if (op === 'open' || changed) {
             await new Promise(resolve => socket.end(resolve))
             return
           }
@@ -170,9 +175,9 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           const {meta:info} = await receive([opened])
           if (info.state !== 'ready') throw new Error('桌面工作区尚未准备好。')
           project = meta.project
-          paired = {sessionId,user}
+          paired = {sessionId,user,integrity:status.integrity}
           const workspaceExec = !!(await sandbox())
-          result = encode({...info,sessionId,user,interactive,helperVersion:pkg.version,commandsWhenLocked:true,
+          result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
             computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
@@ -347,7 +352,7 @@ async function main() {
           }
         }, () => { pending = null; log('配对码已过期。'); menu() })
         log(state.user + ' · Session ' + state.sessionId)
-        console.log('\n  在 dsh 的「运行模式 → 完整模式」中输入下方配对码，2 分钟内有效。\n\n  ' + code + '\n')
+        console.log('\n  在 dsh 的「交互桌面通道或双通道」中输入下方配对码，2 分钟内有效。\n\n  ' + code + '\n')
       } catch (err) { log(err.code === 'EADDRINUSE' ? '已有助手正在等待配对，请先关闭它。' : '无法启动配对，请检查交互桌面及 PowerShell。') }
       finally { pairing = false }
     }

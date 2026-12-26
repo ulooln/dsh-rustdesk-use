@@ -39,7 +39,8 @@ test('read progress concurrently, shared within a workspace and cleared on attac
           await finish.promise
           return output('DSH_READY\r\nDSH_BYTES 32770\r\nDSH_BYTES 65538\r\nDSH_BYTES 98306\r\nDSH_INSTALLED\r\n')
         }
-        return output(encode({ state: 'ready', os: 'Windows', hostname: 'test' }))
+        return output(Buffer.concat([Buffer.from('DSH_TOKEN S-1-5-21-1001 0 8192 0\r\n'),
+          encode({ state: 'ready', os: 'Windows', hostname: 'test' })]))
       }
     })
   })
