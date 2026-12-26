@@ -218,15 +218,11 @@ try {
   $foreign=[Security.Principal.SecurityIdentifier]::new('S-1-0-0')
   if ([DshWindow]::StandardOwner($p.Handle,$foreign)) {throw 'Accepted another account'}
 } finally {$me.Dispose();$p.Dispose()}
-$bitmap=[Drawing.Bitmap]::new(240,150)
-$g=[Drawing.Graphics]::FromImage($bitmap)
-try {
-  [DshWindow]::PaintCue($g,$bitmap.Size,[Drawing.Point]::new(80,60))
-  if (!$bitmap.GetPixel(1,1).A -or !$bitmap.GetPixel(105,84).A -or $bitmap.GetPixel(50,50).A) {throw 'Missing cue'}
-  Write-Output 'drawn'
-} finally {$g.Dispose();$bitmap.Dispose()}`
+[CueTest]::Run()
+Write-Output 'drawn'`
   const {readFile}=await import('node:fs/promises')
-  const code=await readFile(new URL('../desktop-window.cs',import.meta.url),'utf8')
+  const code=await readFile(new URL('../desktop-window.cs',import.meta.url),'utf8')+'\n'+
+    await readFile(new URL('./desktop-cue.cs',import.meta.url),'utf8')
   const work=promisify(execFile)(ps,['-NoProfile','-NonInteractive','-STA','-Command',script],{env,windowsHide:true,timeout:20000})
   work.child.stdin.write(JSON.stringify({code})+'\n'+JSON.stringify({text:'测试文字'})+'\n')
   try { assert.equal((await work).stdout.trim(),'drawn') }

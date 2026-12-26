@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -209,61 +210,355 @@ public static class DshWindow {
             "目标窗口不在前台或位置已变化，请激活后重新截图。");
     }
 
-    // The glow and blue pointer are transient, click-through, non-activating
-    // overlays. Their lifetime is bounded by this one operation and process.
-    sealed class Indicator : Form {
-        protected override bool ShowWithoutActivation { get { return true; } }
-        protected override CreateParams CreateParams {
-            get {
-                var p = base.CreateParams;
-                p.ExStyle |= 0x08000000 | 0x80000 | 0x80 | 0x20; // NOACTIVATE, LAYERED, TOOLWINDOW, TRANSPARENT
-                return p;
+    // Pure drawing in device pixels. The same painters are used by the
+    // non-activating windows and the off-screen Windows regression tests.
+    internal static class Cue {
+        static readonly Color blue = Color.FromArgb(51,156,255);
+        public static float Ease(float t) {
+            t=Math.Max(0,Math.Min(1,t));
+            return t*t*(3-2*t);
+        }
+        public const int TravelMs=110, FadeMs=410;
+        public static float Press(Action a, float ms) {
+            if (a.method=="drag") return 1-Ease(ms/140);
+            if (a.method!="click") return 0;
+            if (a.count==2 && ms>=165) ms-=165;
+            return Ease(ms/48)*(1-Ease((ms-48)/115));
+        }
+        public static byte Fade(float ms) {
+            return (byte)(255*(1-Ease(2*ms/FadeMs-1)));
+        }
+        public static float Breath(long ms) {
+            return (float)(0.5-0.5*Math.Cos(ms*Math.PI*2/900));
+        }
+        public static int Pixels(float scale, int value) { return (int)Math.Round(value*scale); }
+        public static Rectangle[] Edges(Rectangle screen, float scale) {
+            int n=Math.Min(Math.Min(screen.Width,screen.Height)/2,Pixels(scale,24));
+            return new [] {
+                new Rectangle(screen.Left,screen.Top,screen.Width,n),
+                new Rectangle(screen.Left,screen.Bottom-n,screen.Width,n),
+                new Rectangle(screen.Left,screen.Top,n,screen.Height),
+                new Rectangle(screen.Right-n,screen.Top,n,screen.Height)
+            };
+        }
+        public static void Edge(Graphics g, Size size, int side, float breath) {
+            // Each strip fades inwards. Overlap at corners combines the two
+            // soft edges without allocating a desktop-sized back buffer.
+            bool vertical=side<2;
+            int length=vertical ? size.Height : size.Width;
+            float d=0.67f+0.33f*breath;
+            float start=side%2==0 ? 0 : length;
+            float end=start+(side%2==0 ? length : -length);
+            var from=vertical ? new PointF(0,start) : new PointF(start,0);
+            var to=vertical ? new PointF(0,end) : new PointF(end,0);
+            using (var brush=new LinearGradientBrush(from,to,blue,Color.Transparent)) {
+                brush.InterpolationColors=new ColorBlend {
+                    Positions=new [] { 0f,0.18f*d,0.58f*d,d*0.999f,1f },
+                    Colors=new [] { Color.FromArgb(148,blue),Color.FromArgb(92,blue),
+                        Color.FromArgb(31,blue),Color.FromArgb(0,blue),Color.FromArgb(0,blue) }
+                };
+                g.FillRectangle(brush,0,0,size.Width,size.Height);
             }
         }
-        public Indicator(Rectangle bounds) {
-            FormBorderStyle = FormBorderStyle.None;
-            StartPosition = FormStartPosition.Manual;
-            ShowInTaskbar = false;
-            TopMost = true;
-            BackColor = TransparencyKey = Color.Magenta;
-            Bounds = bounds;
-            Show();
-            Refresh();
-        }
-        protected override void OnPaint(PaintEventArgs e) {
-            PaintCue(e.Graphics,ClientSize,PointToClient(Cursor.Position));
-        }
-        public void Fade(IntPtr h) {
-            for (int i=0;i<12 && Connected() && h==GetForegroundWindow();i++) {
-                if (i>=6) Opacity = (12-i)/6.0;
-                Thread.Sleep(35);
+
+        public static string Label(Action a) {
+            switch (a.method) {
+                case "screenshot": return "窗口截图";
+                case "activate": return "激活窗口";
+                case "pressKey": return "按键";
+                case "typeText": return "输入文字";
+                case "mouseMove": return "移动指针";
+                case "click": return a.count==2 ? "双击" : a.button=="right" ? "右键单击" :
+                    a.button=="middle" ? "中键单击" : "单击";
+                case "scroll": return a.lines>0 ? "向下滚动" : "向上滚动";
+                case "drag": return "拖动";
+                default: return "";
             }
         }
-        public void Pulse() {
-            Refresh();
-            Application.DoEvents();
+        public static bool HasPointer(Action a) {
+            return a.method=="mouseMove" || a.method=="click" || a.method=="drag" || a.method=="scroll";
+        }
+        public static Rectangle Banner(Rectangle screen, Rectangle window, Action a, float scale) {
+            int w=Pixels(scale,272), h=Pixels(scale,76);
+            int inset=Math.Min(Pixels(scale,32),Math.Max(0,(screen.Height-h)/4));
+            var box=new Rectangle(screen.Left+(screen.Width-w)/2,screen.Top+inset,w,h);
+            if (HasPointer(a)) {
+                // Leave the input site (including a drag across the label) clear.
+                var path=new Rectangle(window.Left+a.x,window.Top+a.y,1,1);
+                if (a.method=="drag") path=Rectangle.Union(path,new Rectangle(window.Left+a.toX,window.Top+a.toY,1,1));
+                path.Inflate(Pixels(scale,18),Pixels(scale,18));
+                if (path.IntersectsWith(box)) {
+                    box.Y=screen.Bottom-h-inset;
+                    if (path.IntersectsWith(box)) {
+                        // A long vertical drag can pass through both centres.
+                        box.X=window.Left+a.toX<screen.Left+screen.Width/2
+                            ? screen.Right-w : screen.Left;
+                    }
+                }
+            }
+            return box;
+        }
+        static GraphicsPath Rounded(float x, float y, float w, float h, float radius) {
+            var path=new GraphicsPath();
+            float d=radius*2;
+            path.AddArc(x,y,d,d,180,90);
+            path.AddArc(x+w-d,y,d,d,270,90);
+            path.AddArc(x+w-d,y+h-d,d,d,0,90);
+            path.AddArc(x,y+h-d,d,d,90,90);
+            path.CloseFigure();
+            return path;
+        }
+        public static void Status(Graphics g, float scale, string label, float phase) {
+            g.ScaleTransform(scale,scale);
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            using (var box=Rounded(16,16,240,44,9))
+            using (var tint=new LinearGradientBrush(new Point(0,15),new Point(0,61),
+                Color.FromArgb(0,128,215),Color.FromArgb(0,100,180)))
+            using (var rim=new Pen(Color.FromArgb(168,187,232,255),1.3f))
+            using (var font=new Font("Microsoft YaHei UI",14f,FontStyle.Regular,GraphicsUnit.Pixel))
+            using (var family=font.FontFamily) {
+                for (int i=14;i>=2;i-=2) {
+                    using (var pen=new Pen(Color.FromArgb(4+(14-i)*2,125,208,255),i*2))
+                        g.DrawPath(pen,box);
+                }
+                g.FillPath(tint,box);
+                g.DrawPath(rim,box);
+                var center=new PointF(-20+phase*255,38);
+                var ink=Color.FromArgb(199,233,255);
+                using (var shine=new LinearGradientBrush(new PointF(center.X-65,38),new PointF(center.X+65,38),ink,ink))
+                using (var fmt=new StringFormat { Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center,
+                    FormatFlags=StringFormatFlags.NoWrap }) {
+                    shine.WrapMode=WrapMode.TileFlipX;
+                    shine.InterpolationColors=new ColorBlend {
+                        Positions=new [] { 0f,0.22f,0.5f,0.78f,1f },
+                        Colors=new [] { ink,ink,Color.White,ink,ink }
+                    };
+                    using (var text=new GraphicsPath()) {
+                        text.AddString("dsh 正在使用电脑",family,0,14,new PointF(92,37),fmt);
+                        g.FillPath(shine,text);
+                        text.Reset();
+                        text.AddString(label,family,(int)FontStyle.Bold,14,new PointF(208,37),fmt);
+                        g.FillPath(Brushes.White,text);
+                    }
+                    g.FillEllipse(Brushes.White,163,36.5f,3,3);
+                }
+            }
+        }
+        public const int Radius=48;
+        public static void Pointer(Graphics g, float scale, float press, float tilt) {
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            g.TranslateTransform(Pixels(scale,Radius),Pixels(scale,Radius));
+            g.ScaleTransform(scale,scale);
+            g.RotateTransform(tilt);
+            // The tip is the hot spot, including during the press animation.
+            using (var cloud=new GraphicsPath()) {
+                cloud.AddEllipse(-33,-32,82,82);
+                using (var fog=new PathGradientBrush(cloud)) {
+                    fog.CenterColor=Color.FromArgb(174+(int)(press*65),blue);
+                    fog.SurroundColors=new [] { Color.FromArgb(0,blue) };
+                    fog.SetSigmaBellShape(1);
+                    g.FillPath(fog,cloud);
+                }
+            }
+            float zoom=1-0.15f*press;
+            g.ScaleTransform(zoom,zoom);
+            using (var arrow=new GraphicsPath())
+            using (var body=new SolidBrush(Color.FromArgb(19,24,32)))
+            using (var outline=new Pen(Color.White,2.2f) { LineJoin=LineJoin.Round })
+            using (var shade=new Pen(Color.FromArgb(85,0,67,147),4.2f) { LineJoin=LineJoin.Round }) {
+                arrow.AddBezier(0,4,-1,0,1,-1,4,0);
+                arrow.AddLine(4,0,25,7.4f);
+                arrow.AddBezier(25,7.4f,28,8.6f,28,11,25,12.5f);
+                arrow.AddLine(25,12.5f,15,17);
+                arrow.AddLine(15,17,10.7f,26.5f);
+                arrow.AddBezier(10.7f,26.5f,9.5f,29.5f,6.8f,29.5f,5.9f,26);
+                arrow.CloseFigure();
+                g.DrawPath(shade,arrow);
+                g.FillPath(body,arrow);
+                g.DrawPath(outline,arrow);
+            }
         }
     }
 
-    // Separately paintable for off-screen regression tests.
-    public static void PaintCue(Graphics g, Size size, Point cursor) {
-        var colors = new [] {0xAAEDFF,0x4ABFFF,0x2186FF,0x2D6DEF,0x384FDA};
-        for (int i=0;i<colors.Length && Math.Min(size.Width,size.Height)>i*2+1;i++) {
-            using (var pen = new Pen(Color.FromArgb(255,Color.FromArgb(colors[i]))))
-                g.DrawRectangle(pen,i,i,size.Width-i*2-1,size.Height-i*2-1);
+    // UpdateLayeredWindow consumes a premultiplied, top-down BGRA surface.
+    // Own the device context, its selected bitmap and the window together.
+    [StructLayout(LayoutKind.Sequential)] struct Dib {
+        public int size,width,height;
+        public short planes,bits;
+        public int compression,bytes,xppm,yppm,colors,important;
+    }
+    [StructLayout(LayoutKind.Sequential,Pack=1)] struct Blend {
+        public byte op,flags,opacity,alpha;
+    }
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point p, int flags);
+    [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor,int kind,out uint x,out uint y);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref Point at,
+        ref Size size, IntPtr src, ref Point from, int key, ref Blend blend, int flags);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, int flags);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc,ref Dib info,int colors,out IntPtr pixels,IntPtr section,int offset);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc,IntPtr obj);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+
+    internal sealed class Layer : NativeWindow, IDisposable {
+        IntPtr dc,bitmap,previous;
+        bool shown;
+        public readonly Bitmap Surface;
+        public Point At;
+        public Layer(Rectangle bounds, string caption) {
+            At=bounds.Location;
+            try {
+                dc=CreateCompatibleDC(IntPtr.Zero);
+                Check(dc!=IntPtr.Zero,"无法创建设备上下文。");
+                var info=new Dib { size=Marshal.SizeOf(typeof(Dib)),width=bounds.Width,height=-bounds.Height,planes=1,bits=32 };
+                IntPtr pixels;
+                bitmap=CreateDIBSection(dc,ref info,0,out pixels,IntPtr.Zero,0);
+                Check(bitmap!=IntPtr.Zero && pixels!=IntPtr.Zero,"无法创建操作提示图层。");
+                previous=SelectObject(dc,bitmap);
+                Check(previous!=IntPtr.Zero,"无法选择操作提示图层。");
+                Surface=new Bitmap(bounds.Width,bounds.Height,bounds.Width*4,PixelFormat.Format32bppPArgb,pixels);
+                CreateHandle(new CreateParams {
+                    Caption=caption,Style=unchecked((int)0x80000000), // WS_POPUP, initially hidden
+                    ExStyle=0x08000000 | 0x80000 | 0x80 | 0x20 // NOACTIVATE, LAYERED, TOOLWINDOW, TRANSPARENT
+                });
+            } catch { Dispose(); throw; }
         }
-        if (!new Rectangle(Point.Empty,size).Contains(cursor)) return;
-        int x=cursor.X, y=cursor.Y;
-        using (var rim = new Pen(Color.White,3))
-        using (var blue = new Pen(Color.FromArgb(34,121,255),2)) {
-            g.DrawEllipse(rim,x-16,y-16,32,32);
-            g.DrawEllipse(blue,x-16,y-16,32,32);
-            int dx = x+44<size.Width ? 1 : -1;
-            int dy = y+48<size.Height ? 1 : -1;
-            var arrow = new [] { new Point(x+dx*14,y+dy*14),new Point(x+dx*22,y+dy*39),
-                new Point(x+dx*27,y+dy*29),new Point(x+dx*39,y+dy*24) };
-            g.DrawPolygon(rim,arrow);
-            g.FillPolygon(blue.Brush,arrow);
+        protected override void WndProc(ref Message m) {
+            if (m.Msg==0x84) { m.Result=new IntPtr(-1); return; } // HTTRANSPARENT
+            if (m.Msg==0x21) { m.Result=new IntPtr(3); return; } // MA_NOACTIVATE
+            base.WndProc(ref m);
+        }
+        public Graphics Begin() {
+            var g=Graphics.FromImage(Surface);
+            try { g.Clear(Color.Transparent); return g; }
+            catch { g.Dispose(); throw; }
+        }
+        public bool Submit(byte alpha) {
+            var blend=new Blend { opacity=alpha,alpha=1 };
+            Size size=Surface.Size;
+            Point origin=Point.Empty;
+            return UpdateLayeredWindow(Handle,IntPtr.Zero,ref At,ref size,dc,ref origin,0,ref blend,2);
+        }
+        public void Present(byte alpha) {
+            Check(Submit(alpha),"无法绘制操作提示。");
+            if (shown) return;
+            // Show the already painted layer without activation or a blank flash.
+            Check(SetWindowPos(Handle,new IntPtr(-1),0,0,0,0,0x53),"无法显示操作提示。");
+            shown=true;
+        }
+        public void Dispose() {
+            if (Handle!=IntPtr.Zero) DestroyHandle();
+            if (Surface!=null) Surface.Dispose();
+            if (previous!=IntPtr.Zero) SelectObject(dc,previous);
+            if (bitmap!=IntPtr.Zero) DeleteObject(bitmap);
+            if (dc!=IntPtr.Zero) DeleteDC(dc);
+            dc=bitmap=previous=IntPtr.Zero;
+        }
+    }
+
+    // One operation owns every layer. The animated preview never moves the
+    // real mouse; only Move can do that after the usual target checks.
+    sealed class Indicator : IDisposable {
+        readonly List<Layer> edges=new List<Layer>();
+        readonly Layer banner, pointer;
+        readonly float scale;
+        readonly string label;
+        readonly Stopwatch clock=new Stopwatch();
+        readonly Action action;
+        readonly Rectangle bounds;
+        long lastFrame=-50;
+        Point? site;
+        public Indicator(Action a, IntPtr h, Rectangle window) {
+            action=a;
+            bounds=window;
+            label=Cue.Label(a);
+            var target=new Point(bounds.Left+a.x,bounds.Top+a.y);
+            var screen=Cue.HasPointer(a) && bounds.Contains(target)
+                ? Screen.FromPoint(target).Bounds : Screen.FromHandle(h).Bounds;
+            uint dpi, vertical;
+            IntPtr monitor=MonitorFromPoint(new Point(screen.Left,screen.Top),2);
+            if (GetDpiForMonitor(monitor,0,out dpi,out vertical)!=0 || dpi==0) dpi=GetDpiForWindow(h);
+            scale=Math.Max(1,Math.Min(5,dpi/96f));
+            try {
+                foreach (var strip in Cue.Edges(screen,scale)) edges.Add(new Layer(strip,""));
+                banner=new Layer(Cue.Banner(screen,window,a,scale),"dsh 正在使用电脑 · "+label);
+                if (Cue.HasPointer(a)) {
+                    int size=Cue.Pixels(scale,Cue.Radius)*2;
+                    pointer=new Layer(new Rectangle(0,0,size,size),"");
+                }
+                clock.Start();
+                Frame(255);
+            } catch { Dispose(); throw; }
+        }
+        void Frame(byte opacity) {
+            long ms=clock.ElapsedMilliseconds;
+            if (ms-lastFrame<25 && opacity==255) return;
+            lastFrame=ms;
+            opacity=(byte)(opacity*(0.56f+0.44f*Cue.Ease(ms/90f)));
+            float beat=Cue.Breath(ms);
+            for (int i=0;i<edges.Count;i++) {
+                var edge=edges[i];
+                using (var g=edge.Begin()) Cue.Edge(g,edge.Surface.Size,i,beat);
+                edge.Present((byte)(opacity*(0.76f+0.24f*beat)));
+            }
+            using (var g=banner.Begin()) Cue.Status(g,scale,label,(ms%530)/530f);
+            banner.Present(opacity);
+        }
+        void PaintAt(Point p, float press, float tilt, byte opacity) {
+            int r=pointer.Surface.Width/2;
+            pointer.At=new Point(p.X-r,p.Y-r);
+            using (var g=pointer.Begin()) Cue.Pointer(g,scale,press,tilt);
+            pointer.Present(opacity);
+        }
+        public void Approach(IntPtr h) {
+            if (pointer==null) return;
+            Point from=Cursor.Position, to=new Point(bounds.Left+action.x,bounds.Top+action.y);
+            if (!bounds.Contains(from) || !bounds.Contains(to) || GetAncestor(WindowFromPoint(from),2)!=h ||
+                GetAncestor(WindowFromPoint(to),2)!=h) return;
+            int dx=to.X-from.X, dy=to.Y-from.Y;
+            if (Math.Abs(dx)+Math.Abs(dy)<Cue.Pixels(scale,16)) return;
+            var travel=Stopwatch.StartNew();
+            while (travel.ElapsedMilliseconds<Cue.TravelMs) {
+                Focus(h,bounds);
+                Check(Cursor.Position==from,"鼠标位置已改变，已停止操作。");
+                float t=Cue.Ease((float)travel.ElapsedMilliseconds/Cue.TravelMs);
+                var p=new Point(from.X+(int)Math.Round(dx*t),from.Y+(int)Math.Round(dy*t));
+                float arc=4*t*(1-t);
+                Frame(255);
+                PaintAt(p,0,Math.Sign(dx)*arc*9,(byte)(130+125*t));
+                Thread.Sleep(12);
+            }
+        }
+        public void Pulse(Point p) {
+            Frame(255);
+            PaintAt(p,action.method=="drag" ? 1 : 0,0,255);
+            site=p;
+            Application.DoEvents();
+        }
+        public void Fade(IntPtr h) {
+            // Avoid reporting a failed input if its target closed or the
+            // display changed during the purely decorative tail.
+            try {
+                var tail=Stopwatch.StartNew();
+                while (tail.ElapsedMilliseconds<Cue.FadeMs) {
+                    Focus(h,bounds);
+                    if (site.HasValue && Cursor.Position!=site.Value) break;
+                    float ms=tail.ElapsedMilliseconds;
+                    byte opacity=Cue.Fade(ms);
+                    Frame(opacity);
+                    if (site.HasValue) PaintAt(site.Value,Cue.Press(action,ms),0,opacity);
+                    Application.DoEvents();
+                    Thread.Sleep(15);
+                }
+            } catch (InvalidOperationException) { }
+              catch (ExternalException) { }
+        }
+        public void Dispose() {
+            if (pointer!=null) pointer.Dispose();
+            if (banner!=null) banner.Dispose();
+            foreach (var edge in edges) edge.Dispose();
         }
     }
 
@@ -281,7 +576,7 @@ public static class DshWindow {
             Check(Bounds(hwnd)==bounds, "窗口已移动或调整大小，请重新截图。");
             bitmap.Save(stream,ImageFormat.Png);
             Check(stream.Length<=16*1024*1024, "截图超过 16 MiB，请缩小窗口。");
-            if (hwnd==GetForegroundWindow()) using (var cue = new Indicator(bounds)) cue.Fade(hwnd);
+            if (hwnd==GetForegroundWindow()) using (var cue = new Indicator(a,hwnd,bounds)) cue.Fade(hwnd);
             return new { state="ok",width,height,png=Convert.ToBase64String(stream.ToArray()) };
         }
     }
@@ -303,7 +598,7 @@ public static class DshWindow {
             "鼠标位置被遮挡或超出目标窗口。");
         Check(SetCursorPos(p.X,p.Y) && Cursor.Position==p && GetAncestor(WindowFromPoint(p),2)==h,
             "无法定位目标窗口中的鼠标。");
-        cue.Pulse();
+        cue.Pulse(p);
         Focus(h,r);
         Check(Cursor.Position==p && GetAncestor(WindowFromPoint(p),2)==h, "鼠标位置已改变，已停止操作。");
     }
@@ -370,9 +665,12 @@ public static class DshWindow {
         }
         var bounds = Bounds(h);
         Focus(h,bounds);
-        using (var cue = new Indicator(bounds)) {
+        using (var cue = new Indicator(a,h,bounds)) {
             Verify(a,h);
-            if (a.method!="activate") Operate(a,h,bounds,cue);
+            if (a.method!="activate") {
+                cue.Approach(h);
+                Operate(a,h,bounds,cue);
+            }
             cue.Fade(h);
         }
         return new { state="ok" };
