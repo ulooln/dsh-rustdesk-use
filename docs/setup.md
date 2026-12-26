@@ -146,7 +146,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.2-beta.2.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.2-beta.3.tgz"
 ```
 
 ### 检查侧栏入口
@@ -156,7 +156,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.2-beta.2`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
+第一条命令应列出 `dsh-rustdesk-use`，第二条应输出本次版本 `0.2.2-beta.3`。旧 GitHub 标签 `v0.2.0-beta.1` 仍是底部的「Windows 主机」。如果缺少包或版本不符，请核对 Web 服务实际使用的账户和 profile，再安装指定的源码或 TGZ。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -200,7 +200,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## Computer Use
 
-要更新 Computer Use 特效，请使用 `0.2.2-beta.2` 或更新的桌面助手。断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
+要更新 Computer Use 特效，请使用 `0.2.2-beta.3` 或更新的桌面助手。断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
 
 1. 更新插件和桌面助手至 `0.2.1-beta.10` 或更新版本，配对后确认 `vm_status` 返回 `mode=full` 或 `mode=dual`，且 `capabilities.computerUse=true`。请使用已解锁的普通测试账户。窗口组件依赖 Windows PowerShell 5.1、.NET Framework 和支持每显示器 DPI 的 Windows 10/11。
 2. 所有 `vm_computer_use` 操作都按区外操作检查权限。只读模式禁用。工作区模式下需要区外审批，`never` 无法逐次批准。完全权限加 `never` 时先在面板给本次连接授权。无论采用哪种模式，应用访问和系统键鼠仍需分别通过 dsh 对话授权。没有人工答复通道时会停止。
@@ -213,6 +213,8 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ```json
 {"method":"scroll","appId":"<应用 ID>","windowId":"<窗口 ID>","snapshotId":"<最新截图 ID>","x":230,"y":160,"lines":3}
 ```
+
+助手只在移动、点击、滚动和拖动时接管标准光标，作用范围是当前 Windows 桌面。助手会先验证系统光标透明，再显示自绘箭头。遇到应用自定义光标或验证失败时，保留系统光标并只显示光晕。输入文字和截图不隐藏系统光标。远程查看器额外绘制的本地鼠标不受助手控制。
 
 工具结果中的 `authorization.application` 和 `authorization.systemInput` 分别说明本次调用如何获得应用访问和系统键鼠权限。
 

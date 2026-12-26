@@ -86,26 +86,44 @@ $ErrorActionPreference = 'Stop'
 $source = ConvertFrom-Json -InputObject ([Console]::ReadLine())
 Add-Type -TypeDefinition $source.code -ReferencedAssemblies System.Drawing,System.Windows.Forms,System.Web.Extensions
 `
-const windowCommand = windowLoader + '[Console]::WriteLine([DshWindow]::Run([Console]::ReadLine()))'
+const windowCommand = windowLoader + '[Console]::WriteLine([DshWindow]::Run([Console]::ReadLine(),$source.cursor))'
+const cursorCommand = windowLoader + '[DshWindow]::WatchCursor($source.cursor)'
 
 export async function nativeWindow(action,signal) {
   const shell = join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe')
   const code = embeddedSource ?? await readFile(new URL('./desktop-window.cs',import.meta.url),'utf8')
   signal.throwIfAborted()
-  const work = promisify(execFile)(shell,['-NoProfile','-NonInteractive','-STA','-Command',windowCommand],
-    {windowsHide:true,timeout:20000,maxBuffer:24*1024*1024})
-  work.child.stdin.on('error',()=>{})
-  const cancel = () => work.child.stdin.destroy()
+  const cursor = pointerMethods.includes(action.method) ? randomUUID() : ''
+  const source = JSON.stringify({code,cursor})+'\n'
+  const start = command => {
+    const work = promisify(execFile)(shell,['-NoProfile','-NonInteractive','-STA','-Command',command],
+      {windowsHide:true,timeout:command===cursorCommand ? 25000 : 20000,maxBuffer:24*1024*1024})
+    work.child.stdin.on('error',()=>{})
+    return work
+  }
+  const work = start(windowCommand)
+  // Run in parallel with the input worker's compilation. The guard receives
+  // no action or key data. Closing its pipe requests restoration.
+  const guard = cursor && start(cursorCommand)
+  const stopped = guard && guard.catch(()=>{})
+  const cancel = () => {
+    work.child.stdin.destroy()
+    if (guard) guard.child.stdin.destroy()
+  }
   signal.addEventListener('abort',cancel,{once:true})
-  work.child.stdin.write(JSON.stringify({code})+'\n'+JSON.stringify(action)+'\n')
+  if (guard) guard.child.stdin.write(source)
+  work.child.stdin.write(source+JSON.stringify(action)+'\n')
   try {
-    const {stdout} = await work
+    const {stdout,stderr} = await work
+    if (stderr.includes('DSH_CURSOR_RESTORE_FAILED'))
+      console.error('Windows 未确认光标已恢复。请停止桌面操作并检查光标是否可见。')
     return JSON.parse(stdout.trim())
   } catch {
     throw new Error('Windows 窗口组件运行失败或超时，请检查 PowerShell、.NET 和桌面状态。请先核对操作结果。')
   } finally {
     signal.removeEventListener('abort',cancel)
     cancel()
+    await stopped
   }
 }
 

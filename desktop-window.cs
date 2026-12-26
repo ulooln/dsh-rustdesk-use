@@ -1,5 +1,5 @@
 // Compiled by the visible Windows desktop helper in the paired user's session.
-// The only input is one validated JSON action. No global hooks or cursor changes.
+// The only input is one validated JSON action. No hooks or cursor scheme changes.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -7,6 +7,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -36,6 +37,7 @@ public static class DshWindow {
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flag);
+    [DllImport("user32.dll")] static extern uint GetDoubleClickTime();
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
@@ -219,10 +221,22 @@ public static class DshWindow {
             return t*t*(3-2*t);
         }
         public const int TravelMs=110, FadeMs=410;
+        public static float Travel(int dx,int dy,float scale) {
+            float distance=(Math.Abs(dx)+Math.Abs(dy))/scale;
+            return distance==0 ? 0 : Math.Min(TravelMs,30+distance*1.25f);
+        }
+        public static float DragTilt(Point from,Point to,float scale) {
+            return Math.Max(-9f,Math.Min(9f,(to.X-from.X)*0.45f/scale));
+        }
+        public static int ReleaseMs(Action a) {
+            return a.method=="drag" ? 140 : a.method=="click" ? 115 : 90;
+        }
+        public static byte GlowOpacity(Action a,float ms) {
+            return (byte)(255*(1-Ease((ms/ReleaseMs(a)-0.4f)/0.6f)));
+        }
         public static float Press(Action a, float ms) {
             if (a.method=="drag") return 1-Ease(ms/140);
             if (a.method!="click") return 0;
-            if (a.count==2 && ms>=165) ms-=165;
             return Ease(ms/48)*(1-Ease((ms-48)/115));
         }
         public static byte Fade(float ms) {
@@ -345,7 +359,7 @@ public static class DshWindow {
             }
         }
         public const int Radius=48;
-        public static void Pointer(Graphics g, float scale, float press, float tilt) {
+        public static void Glow(Graphics g, float scale, float press, float tilt) {
             g.SmoothingMode=SmoothingMode.AntiAlias;
             g.TranslateTransform(Pixels(scale,Radius),Pixels(scale,Radius));
             g.ScaleTransform(scale,scale);
@@ -360,23 +374,290 @@ public static class DshWindow {
                     g.FillPath(fog,cloud);
                 }
             }
-            float zoom=1-0.15f*press;
+        }
+        public static void Arrow(Graphics g, float scale, float press, float tilt) {
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            g.TranslateTransform(Pixels(scale,Radius)-0.45f,Pixels(scale,Radius)-0.45f);
+            g.RotateTransform(tilt);
+            // Rounded black silhouette and white keyline, about 19 x 20 at 96 dpi.
+            float zoom=scale*0.64f*(1-0.15f*press);
             g.ScaleTransform(zoom,zoom);
             using (var arrow=new GraphicsPath())
-            using (var body=new SolidBrush(Color.FromArgb(19,24,32)))
-            using (var outline=new Pen(Color.White,2.2f) { LineJoin=LineJoin.Round })
-            using (var shade=new Pen(Color.FromArgb(85,0,67,147),4.2f) { LineJoin=LineJoin.Round }) {
+            using (var body=new SolidBrush(Color.Black))
+            using (var outline=new Pen(Color.White,1.8f) { LineJoin=LineJoin.Round })
+            using (var fringe=new Pen(Color.FromArgb(43,Color.White),4.2f) { LineJoin=LineJoin.Round }) {
                 arrow.AddBezier(0,4,-1,0,1,-1,4,0);
                 arrow.AddLine(4,0,25,7.4f);
                 arrow.AddBezier(25,7.4f,28,8.6f,28,11,25,12.5f);
-                arrow.AddLine(25,12.5f,15,17);
-                arrow.AddLine(15,17,10.7f,26.5f);
-                arrow.AddBezier(10.7f,26.5f,9.5f,29.5f,6.8f,29.5f,5.9f,26);
+                arrow.AddLine(25,12.5f,16.85f,18.55f);
+                arrow.AddLine(16.85f,18.55f,11.7f,25.3f);
+                arrow.AddBezier(11.7f,25.3f,10.6f,28.3f,7.9f,28.3f,7.0f,25.2f);
                 arrow.CloseFigure();
-                g.DrawPath(shade,arrow);
+                var state=g.Save();
+                g.TranslateTransform(0,1.5f);
+                using (var soft=new Pen(Color.FromArgb(13,Color.Black),7f) { LineJoin=LineJoin.Round })
+                using (var near=new Pen(Color.FromArgb(26,Color.Black),4.2f) { LineJoin=LineJoin.Round }) {
+                    g.DrawPath(soft,arrow);
+                    g.DrawPath(near,arrow);
+                }
+                g.Restore(state);
+                g.DrawPath(fringe,arrow);
                 g.FillPath(body,arrow);
                 g.DrawPath(outline,arrow);
             }
+        }
+    }
+
+    // A separate process owns both the custom arrow and cursor visibility.
+    // A stalled input worker cannot leave an arrow behind after restoration.
+    // No cursor scheme changes or global input hooks.
+    [StructLayout(LayoutKind.Sequential)] struct CursorInfo {
+        public int size, flags;
+        public IntPtr cursor;
+        public Point position;
+    }
+    [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CursorInfo info);
+    [DllImport("user32.dll")] static extern IntPtr LoadCursorW(IntPtr module,IntPtr name);
+    [DllImport("user32.dll")] static extern IntPtr CreateCursor(IntPtr instance,int x,int y,int width,int height,byte[] andMask,byte[] xorMask);
+    [DllImport("user32.dll")] static extern IntPtr CopyImage(IntPtr image,int kind,int width,int height,int flags);
+    [DllImport("user32.dll")] static extern bool DestroyCursor(IntPtr cursor);
+    [DllImport("user32.dll")] static extern bool SetSystemCursor(IntPtr image,int id);
+    [DllImport("user32.dll")] static extern bool SystemParametersInfoW(int action,int param,IntPtr value,int flags);
+    [DllImport("user32.dll")] static extern bool DrawIconEx(IntPtr dc,int x,int y,IntPtr cursor,int w,int h,int frame,IntPtr brush,int flags);
+
+    // Preserve the active desktop's stock shapes. Application-owned cursors
+    // are never replaced. A viewer can read the Win32 cursor separately
+    // from the composited desktop.
+    internal sealed class CursorMask {
+        readonly Dictionary<int,IntPtr> saved=new Dictionary<int,IntPtr>();
+        static readonly int[] stock={32512,32513,32514,32515,32516,32642,32643,32644,32645,32646,32648,32649,32650};
+        static IntPtr Current() {
+            var info=new CursorInfo { size=Marshal.SizeOf(typeof(CursorInfo)) };
+            return GetCursorInfo(ref info) && info.flags==1 ? info.cursor : IntPtr.Zero;
+        }
+        // A cursor that changes neither black nor white is transparent,
+        // including monochrome cursors with an XOR mask. No screen capture.
+        internal static bool Transparent(IntPtr cursor) {
+            if (cursor==IntPtr.Zero) return false;
+            using (var b=new Bitmap(64,32,PixelFormat.Format32bppRgb))
+            using (var g=Graphics.FromImage(b)) {
+                g.Clear(Color.Black);
+                g.FillRectangle(Brushes.White,32,0,32,32);
+                IntPtr dc=g.GetHdc();
+                try {
+                    if (!DrawIconEx(dc,0,0,cursor,32,32,0,IntPtr.Zero,3) ||
+                        !DrawIconEx(dc,32,0,cursor,32,32,0,IntPtr.Zero,3)) return false;
+                } finally { g.ReleaseHdc(dc); }
+                var bits=b.LockBits(new Rectangle(0,0,64,32),ImageLockMode.ReadOnly,b.PixelFormat);
+                try {
+                    int[] pixels=new int[2048];
+                    Marshal.Copy(bits.Scan0,pixels,0,pixels.Length);
+                    for (int i=0;i<pixels.Length;i++)
+                        if ((pixels[i]&0xffffff)!=((i%64)<32 ? 0 : 0xffffff)) return false;
+                    return true;
+                } finally { b.UnlockBits(bits); }
+            }
+        }
+        internal static IntPtr Blank() {
+            byte[] andMask=new byte[128];
+            for (int i=0;i<andMask.Length;i++) andMask[i]=255;
+            return CreateCursor(IntPtr.Zero,0,0,32,32,andMask,new byte[128]);
+        }
+        IntPtr foreground;
+        public bool Visible() {
+            Unlocked();
+            foreground=GetForegroundWindow();
+            if (foreground==IntPtr.Zero) return false;
+            IntPtr current=Current();
+            if (current==IntPtr.Zero || Transparent(current)) return false;
+            foreach (int id in stock)
+                if (LoadCursorW(IntPtr.Zero,new IntPtr(id))==current) return true;
+            return false;
+        }
+        // Mask the standard shapes together before revealing the overlay. A
+        // control can switch to an I-beam or hand between two motion frames.
+        bool HideStandard() {
+            IntPtr current=Current();
+            if (current==IntPtr.Zero) return false;
+            bool includesCurrent=false;
+            foreach (int id in stock) {
+                IntPtr original=LoadCursorW(IntPtr.Zero,new IntPtr(id));
+                if (original==IntPtr.Zero) continue;
+                IntPtr copy=CopyImage(original,2,0,0,0); // IMAGE_CURSOR, original size
+                if (copy==IntPtr.Zero) break;
+                IntPtr blank=Blank();
+                if (blank==IntPtr.Zero || !SetSystemCursor(blank,id)) {
+                    DestroyCursor(copy);
+                    break;
+                }
+                // SetSystemCursor consumes its argument. Keep a separate
+                // original so restoration preserves in-memory customizations.
+                saved.Add(id,copy);
+                if (!Transparent(LoadCursorW(IntPtr.Zero,new IntPtr(id)))) return true;
+                if (original==current) includesCurrent=true;
+            }
+            complete=includesCurrent && saved.Count==stock.Length;
+            // Even partial installation needs rollback. Masked will refuse
+            // to draw a second pointer if any of the standard shapes failed.
+            return saved.Count!=0;
+        }
+        bool complete,reload;
+        public bool Masked() {
+            return complete && foreground==GetForegroundWindow() && Transparent(Current());
+        }
+        public bool SetVisible(bool show) {
+            if (!show) return HideStandard();
+            // The arrow has already disappeared. Restore the active shape first.
+            IntPtr active=Current();
+            int first=0;
+            foreach (int id in saved.Keys)
+                if (LoadCursorW(IntPtr.Zero,new IntPtr(id))==active) { first=id; break; }
+            if (first!=0 && !SetSystemCursor(saved[first],first)) reload=true;
+            foreach (var pair in saved)
+                if (pair.Key!=first && !SetSystemCursor(pair.Value,pair.Key)) reload=true;
+            saved.Clear();
+            return !reload || RecoverCursor();
+        }
+    }
+
+    internal interface IPointer : IDisposable {
+        void Prepare(Point tip,float scale,float press,float tilt);
+        bool Show();
+        bool StillMasked();
+    }
+    sealed class Sprite : IPointer {
+        readonly CursorMask mask;
+        Layer layer;
+        public Sprite(CursorMask mask) { this.mask=mask; }
+        public void Prepare(Point tip,float scale,float press,float tilt) {
+            int r=Cue.Pixels(scale,Cue.Radius);
+            if (layer==null) layer=new Layer(new Rectangle(0,0,2*r,2*r),"");
+            layer.At=new Point(tip.X-r,tip.Y-r);
+            using (var g=layer.Begin()) Cue.Arrow(g,scale,press,tilt);
+        }
+        public bool StillMasked() { return mask.Masked(); }
+        public bool Show() {
+            if (!mask.Masked()) return false;
+            layer.Present(255);
+            Application.DoEvents();
+            return true;
+        }
+        public void Dispose() { if (layer!=null) layer.Dispose(); }
+    }
+
+    internal sealed class CursorSession : IDisposable {
+        // Private, one-action mailbox. Only geometry goes to the renderer.
+        readonly EventWaitHandle frame,ready,armed,stop,done;
+        readonly MemoryMappedFile map;
+        readonly MemoryMappedViewAccessor data;
+        bool producer;
+        public CursorSession(string token) {
+            string name=@"Local\Dsh.Pointer."+Guid.Parse(token).ToString("N");
+            frame=new EventWaitHandle(false,EventResetMode.AutoReset,name+".frame");
+            ready=new EventWaitHandle(false,EventResetMode.AutoReset,name+".ready");
+            armed=new EventWaitHandle(false,EventResetMode.ManualReset,name+".armed");
+            stop=new EventWaitHandle(false,EventResetMode.ManualReset,name+".stop");
+            done=new EventWaitHandle(false,EventResetMode.ManualReset,name+".done");
+            map=MemoryMappedFile.CreateOrOpen(name+".data",20);
+            data=map.CreateViewAccessor(0,20);
+        }
+        bool Await(int timeout) {
+            if (WaitHandle.WaitAny(new WaitHandle[]{stop,ready},timeout)==1) return true;
+            stop.Set();
+            return false;
+        }
+        public bool Begin() {
+            producer=true;
+            return Await(800);
+        }
+        public bool Present(Point tip,float scale,float press,float tilt) {
+            if (stop.WaitOne(0)) return false;
+            data.Write(0,tip.X); data.Write(4,tip.Y);
+            data.Write(8,scale); data.Write(12,press); data.Write(16,tilt);
+            frame.Set();
+            return Await(armed.WaitOne(0) ? 120 : 300);
+        }
+        static bool Restore(Func<bool,bool> show) {
+            for (int i=0;i<4;i++) {
+                if (show(true)) return true;
+                Thread.Sleep(15);
+            }
+            return false;
+        }
+        public void Guard(IPointer sprite, Func<bool> visible, Func<bool,bool> show, Func<bool> connected, int limit) {
+            var timer=Stopwatch.StartNew();
+            bool masked=false;
+            try {
+                var signals=new WaitHandle[]{stop,frame};
+                ready.Set();
+                while (!stop.WaitOne(0) && connected() && timer.ElapsedMilliseconds<(masked ? limit : 15000)) {
+                    int next=WaitHandle.WaitAny(signals,10);
+                    if (next==0) break;
+                    if (next==WaitHandle.WaitTimeout) {
+                        if (masked && !sprite.StillMasked()) break;
+                        continue;
+                    }
+                    var tip=new Point(data.ReadInt32(0),data.ReadInt32(4));
+                    float scale=data.ReadSingle(8),press=data.ReadSingle(12),tilt=data.ReadSingle(16);
+                    if (!(scale>=1 && scale<=5 && press>=0 && press<=1 && Math.Abs(tilt)<=10)) break;
+                    sprite.Prepare(tip,scale,press,tilt);
+                    if (stop.WaitOne(0) || !connected()) break;
+                    if (!masked) {
+                        if (!visible()) break;
+                        armed.Set();
+                        if (stop.WaitOne(0) || !connected()) { armed.Reset(); break; }
+                        if (!show(false)) { armed.Reset(); break; }
+                        masked=true;
+                        timer.Restart();
+                    }
+                    if (stop.WaitOne(0) || !connected() || !sprite.Show()) break;
+                    ready.Set();
+                }
+            } finally {
+                stop.Set();
+                try { sprite.Dispose(); }
+                finally {
+                    if (!armed.WaitOne(0) || Restore(show)) {
+                        armed.Reset();
+                        done.Set();
+                    }
+                }
+            }
+        }
+        public void Release(Func<bool> backup) {
+            if (!producer) return;
+            producer=false;
+            stop.Set();
+            if (armed.WaitOne(0) && !done.WaitOne(220) && !backup())
+                Console.Error.WriteLine("DSH_CURSOR_RESTORE_FAILED");
+        }
+        public void Dispose() {
+            try { Release(RecoverCursor); }
+            finally {
+                frame.Dispose(); ready.Dispose(); armed.Dispose(); stop.Dispose(); done.Dispose();
+                data.Dispose(); map.Dispose();
+            }
+        }
+    }
+
+    // Only after a failed restore or loss of the guard. Reload the current
+    // user's scheme in memory, without writing or broadcasting any settings.
+    static bool RecoverCursor() { return SystemParametersInfoW(0x0057,0,IntPtr.Zero,0); }
+    public static void WatchCursor(string token) {
+        using (var session=new CursorSession(token))
+        using (var gate=new Mutex(false,@"Local\Dsh.ComputerUse.Cursor")) {
+            bool owned;
+            try { owned=gate.WaitOne(0); }
+            catch (AbandonedMutexException) { owned=true; }
+            if (!owned) return;
+            try {
+                IntPtr old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+                if (old==IntPtr.Zero) return;
+                try {
+                    var mask=new CursorMask();
+                    session.Guard(new Sprite(mask),mask.Visible,mask.SetVisible,Connected,2500);
+                } finally { SetThreadDpiAwarenessContext(old); }
+            } finally { gate.ReleaseMutex(); }
         }
     }
 
@@ -470,6 +751,20 @@ public static class DshWindow {
         readonly Rectangle bounds;
         long lastFrame=-50;
         Point? site;
+        CursorSession cursor;
+        public void StartPointer(string token) {
+            if (pointer==null || String.IsNullOrEmpty(token)) return;
+            try {
+                cursor=new CursorSession(token);
+                if (!cursor.Begin()) ReleasePointer();
+            } catch (UnauthorizedAccessException) { }
+              catch (IOException) { }
+        }
+        void ReleasePointer() {
+            if (cursor==null) return;
+            cursor.Dispose();
+            cursor=null;
+        }
         public Indicator(Action a, IntPtr h, Rectangle window) {
             action=a;
             bounds=window;
@@ -509,21 +804,22 @@ public static class DshWindow {
         void PaintAt(Point p, float press, float tilt, byte opacity) {
             int r=pointer.Surface.Width/2;
             pointer.At=new Point(p.X-r,p.Y-r);
-            using (var g=pointer.Begin()) Cue.Pointer(g,scale,press,tilt);
+            using (var g=pointer.Begin()) Cue.Glow(g,scale,press,tilt);
             pointer.Present(opacity);
+            if (cursor!=null && !cursor.Present(p,scale,press,tilt)) ReleasePointer();
         }
         public void Approach(IntPtr h) {
-            if (pointer==null) return;
+            if (cursor==null) return;
             Point from=Cursor.Position, to=new Point(bounds.Left+action.x,bounds.Top+action.y);
             if (!bounds.Contains(from) || !bounds.Contains(to) || GetAncestor(WindowFromPoint(from),2)!=h ||
                 GetAncestor(WindowFromPoint(to),2)!=h) return;
             int dx=to.X-from.X, dy=to.Y-from.Y;
-            if (Math.Abs(dx)+Math.Abs(dy)<Cue.Pixels(scale,16)) return;
+            float duration=Cue.Travel(dx,dy,scale);
             var travel=Stopwatch.StartNew();
-            while (travel.ElapsedMilliseconds<Cue.TravelMs) {
+            while (cursor!=null && travel.ElapsedMilliseconds<duration) {
                 Focus(h,bounds);
                 Check(Cursor.Position==from,"鼠标位置已改变，已停止操作。");
-                float t=Cue.Ease((float)travel.ElapsedMilliseconds/Cue.TravelMs);
+                float t=Cue.Ease(travel.ElapsedMilliseconds/duration);
                 var p=new Point(from.X+(int)Math.Round(dx*t),from.Y+(int)Math.Round(dy*t));
                 float arc=4*t*(1-t);
                 Frame(255);
@@ -531,11 +827,35 @@ public static class DshWindow {
                 Thread.Sleep(12);
             }
         }
-        public void Pulse(Point p) {
+        public void Pulse(IntPtr h,Point p,bool pressed) {
             Frame(255);
-            PaintAt(p,action.method=="drag" ? 1 : 0,0,255);
+            bool dragging=action.method=="drag" && site.HasValue;
+            if (pressed) {
+                // Reach the compressed shape when the input is sent, and
+                // leave enough time for the user's double-click setting.
+                float duration=action.count==2 ? Math.Min(48f,GetDoubleClickTime()/6f) : 48f;
+                var down=Stopwatch.StartNew();
+                while (down.ElapsedMilliseconds<duration) {
+                    Focus(h,bounds);
+                    Check(Cursor.Position==p,"鼠标位置已改变，已停止操作。");
+                    PaintAt(p,Cue.Ease(down.ElapsedMilliseconds/duration),0,255);
+                    Thread.Sleep(10);
+                }
+            }
+            float tilt=dragging ? Cue.DragTilt(site.Value,p,scale) : 0;
+            PaintAt(p,dragging || pressed ? 1 : 0,tilt,255);
             site=p;
             Application.DoEvents();
+        }
+        public void BetweenClicks(IntPtr h) {
+            float pause=Math.Min(76f,GetDoubleClickTime()/4f);
+            var up=Stopwatch.StartNew();
+            while (up.ElapsedMilliseconds<pause) {
+                Focus(h,bounds);
+                Check(site.HasValue && Cursor.Position==site.Value,"鼠标位置已改变，已停止操作。");
+                PaintAt(site.Value,1-Cue.Ease(up.ElapsedMilliseconds/pause),0,255);
+                Thread.Sleep(10);
+            }
         }
         public void Fade(IntPtr h) {
             // Avoid reporting a failed input if its target closed or the
@@ -548,7 +868,16 @@ public static class DshWindow {
                     float ms=tail.ElapsedMilliseconds;
                     byte opacity=Cue.Fade(ms);
                     Frame(opacity);
-                    if (site.HasValue) PaintAt(site.Value,Cue.Press(action,ms),0,opacity);
+                    if (site.HasValue) {
+                        float elapsed=action.method=="click" ? 48+ms : ms;
+                        if (ms>=Cue.ReleaseMs(action)) {
+                            // Clear the halo before handing the hot spot back
+                            // to Windows. The screen border has its own fade.
+                            pointer.Present(0);
+                            ReleasePointer();
+                            site=null;
+                        } else PaintAt(site.Value,Cue.Press(action,elapsed),0,Cue.GlowOpacity(action,ms));
+                    }
                     Application.DoEvents();
                     Thread.Sleep(15);
                 }
@@ -556,7 +885,8 @@ public static class DshWindow {
               catch (ExternalException) { }
         }
         public void Dispose() {
-            if (pointer!=null) pointer.Dispose();
+            try { if (pointer!=null) pointer.Dispose(); }
+            finally { ReleasePointer(); }
             if (banner!=null) banner.Dispose();
             foreach (var edge in edges) edge.Dispose();
         }
@@ -591,14 +921,14 @@ public static class DshWindow {
         Check(SendInput((uint)events.Length,events,Marshal.SizeOf(typeof(Input)))==events.Length,
             "Windows 未完整接受键鼠操作，请先检查窗口。");
     }
-    static void Move(IntPtr h, Rectangle r, int x, int y, Indicator cue) {
+    static void Move(IntPtr h, Rectangle r, int x, int y, Indicator cue, bool pressed=false) {
         Focus(h,r);
         Point p = new Point(r.Left+x,r.Top+y);
         Check(x>=0 && x<r.Width && y>=0 && y<r.Height && GetAncestor(WindowFromPoint(p),2)==h,
             "鼠标位置被遮挡或超出目标窗口。");
         Check(SetCursorPos(p.X,p.Y) && Cursor.Position==p && GetAncestor(WindowFromPoint(p),2)==h,
             "无法定位目标窗口中的鼠标。");
-        cue.Pulse(p);
+        cue.Pulse(h,p,pressed);
         Focus(h,r);
         Check(Cursor.Position==p && GetAncestor(WindowFromPoint(p),2)==h, "鼠标位置已改变，已停止操作。");
     }
@@ -633,11 +963,12 @@ public static class DshWindow {
             return;
         }
         Check(bounds.Width==a.width && bounds.Height==a.height,"窗口大小已变化，请重新截图。");
-        Move(h,bounds,a.x,a.y,cue);
+        Move(h,bounds,a.x,a.y,cue,a.method=="drag");
         if (a.method=="click") {
             uint button = a.button=="right" ? 8u : a.button=="middle" ? 32u : 2u;
             for (int i=0;i<a.count;i++) {
-                Move(h,bounds,a.x,a.y,cue);
+                if (i>0) cue.BetweenClicks(h);
+                Move(h,bounds,a.x,a.y,cue,true);
                 Send(Pointer(button),Pointer(button*2));
             }
         } else if (a.method=="scroll") {
@@ -653,7 +984,7 @@ public static class DshWindow {
         } else Check(a.method=="mouseMove","不支持的鼠标操作。");
     }
 
-    static object Execute(Action a) {
+    static object Execute(Action a, string cursorToken) {
         Unlocked();
         if (a.method=="getApps" || a.method=="getWindows") return Discover(a);
         IntPtr h = new IntPtr(Int64.Parse(a.windowId.Split(':')[2]));
@@ -668,6 +999,7 @@ public static class DshWindow {
         using (var cue = new Indicator(a,h,bounds)) {
             Verify(a,h);
             if (a.method!="activate") {
+                cue.StartPointer(cursorToken);
                 cue.Approach(h);
                 Operate(a,h,bounds,cue);
             }
@@ -676,12 +1008,12 @@ public static class DshWindow {
         return new { state="ok" };
     }
 
-    public static string Run(string json) {
+    public static string Run(string json, string cursorToken) {
         var codec = new JavaScriptSerializer { MaxJsonLength=24*1024*1024 };
         try {
             IntPtr old = SetThreadDpiAwarenessContext(new IntPtr(-4));
             Check(old!=IntPtr.Zero,"请使用支持每显示器 DPI 的 Windows 10/11。");
-            try { return codec.Serialize(Execute(codec.Deserialize<Action>(json))); }
+            try { return codec.Serialize(Execute(codec.Deserialize<Action>(json),cursorToken)); }
             finally { SetThreadDpiAwarenessContext(old); }
         } catch (InvalidOperationException e) {
             return codec.Serialize(new { state="error",message=e.Message });
