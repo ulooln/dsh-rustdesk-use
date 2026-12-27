@@ -84,9 +84,9 @@ window.__ModuleLoader__.load({
 .rdvm .diagnosis li{padding-left:3px}
 .rdvm .diagnosis li+li{margin-top:7px}
 .rdvm .diagnosis li::marker{color:var(--vm-accent);font-weight:600}
-.rdvm .diagnosis .log{border:1px solid var(--vm-line);border-radius:8px;padding:9px 11px;background:var(--vm-soft)}
-.rdvm .diagnosis .log summary{padding:0;font-weight:600}
-.rdvm .diagnosis .log pre{margin:9px 0 0;max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;font:12px/1.55 ui-monospace,monospace}
+.rdvm :is(.diagnosis,.kit) .log{border:1px solid var(--vm-line);border-radius:8px;padding:9px 11px;background:var(--vm-soft)}
+.rdvm :is(.diagnosis,.kit) .log summary{padding:0;font-weight:600}
+.rdvm :is(.diagnosis,.kit) .log pre{margin:9px 0 0;max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;font:12px/1.55 ui-monospace,monospace}
 .rdvm .admin-warning{color:var(--vm-bad);background:color-mix(in srgb,currentColor 5%,transparent);border:1px solid color-mix(in srgb,currentColor 25%,transparent);border-radius:10px;padding:12px 14px;line-height:1.55}
 .rdvm .admin-warning strong{display:block;font-size:15px;margin-bottom:5px}
 .rdvm .admin-warning code{font:12px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}
@@ -169,6 +169,7 @@ window.__ModuleLoader__.load({
       windowsDownload: [3, 'Windows 正在直接下载 node.exe'],
       verify: [3, '正在校验 node.exe', '等待 Windows 确认完整文件的 SHA-256。'],
       launch: [4, '正在启动 Windows 运行器', '等待运行器返回主机信息和工作区。'],
+      helperBuild: [4, '正在生成桌面助手安装包'],
       helperProbe: [4, '正在检查桌面助手', '检查配套版本和 Windows 安装文件。'],
       helperTransfer: [4, '正在传输桌面助手'],
       helperVerify: [4, '正在解包并校验桌面助手', '完成后请在桌面账户中确认安装。']
@@ -574,17 +575,21 @@ window.__ModuleLoader__.load({
       const [pending,setPending] = useState('')
       const desktop = active.desktop
       const version = active.kitVersion
-      const current = desktop?.helperVersion
-      const installed = current === version && desktop?.connected
+      const current = desktop?.connected ? desktop.helperVersion : undefined
+      const previous = !desktop?.connected && (desktop?.helperVersion || active.helperSetup?.lastPaired)
+      const installed = !!current && current === version
+      const newer = !!current && active.kitRelation === 'newer'
       const setup = active.helperSetup
+      const sshInstall = !desktop?.connected && setup?.sshInstall
+      const failed = setup?.state === 'error'
       const ready = setup?.state === 'ready'
       const [copied,setCopied] = useState('')
       const {scope,revision,canWorkspace,effect} = active.access
       const canSend = (!desktop || desktop.connected) && ['workspace','authorized'].includes(effect)
       const disabled = !!busy || !!pending || !canWorkspace
-      const title = installed ? '桌面助手已是配套版本' :
-        desktop?.connected ? (current ? '桌面助手版本不同，查看更新' : '旧助手未报告版本，查看更新') :
-        setup?.state === 'error' ? '未能自动准备助手' : ready ? '桌面助手安装文件已备好' : '安装或更新桌面助手'
+      const title = failed ? '未能自动准备助手' : installed ? '桌面助手已是配套版本' :
+        newer ? '桌面助手版本较新' : desktop?.connected ? (current ? '桌面助手可更新' : '助手未报告版本') :
+        ready ? '桌面助手安装文件已备好' : '安装或更新桌面助手'
       async function copy(value,ok) {
         try { await navigator.clipboard.writeText(value); return ok }
         catch { return '请手动复制下方内容。' }
@@ -647,20 +652,30 @@ window.__ModuleLoader__.load({
             result.value && h('code',null,result.value),
             result.value && button('复制',async()=>setResult({...result,message:await copy(result.value,'已复制。')}),{disabled}),
             result.digest && h('details',null,h('summary',null,'核对 ZIP 的 SHA-256'),h('code',null,result.digest)))))
-      return h('details',{className:'setup kit',open:setup && !installed ? true : undefined},
-        h('summary',null,title + ' · ' + version),
+      return h('details',{className:'setup kit',open:failed || (!installed && (setup || current)) ? true : undefined},
+        h('summary',null,title + ' · 目标 ' + version),
         box('sub',
-          current && hint('当前运行 ' + current + '，插件配套 ' + version + '。'),
-          !current && setup?.lastPaired && hint('上次配对版本 ' + setup.lastPaired + '，本次配对后核实当前版本。'),
-          ready && !installed && box('sub',
-            hint('首次使用或从旧版升级时，在桌面账户按 Win + R，粘贴入口并回车，核对来源后点「确定」。'),
+          current && hint('当前运行 ' + current + (installed ? '，与插件配套。' :
+            newer ? '，高于插件配套版本。请更新插件，保留现有助手。' : '，低于插件配套版本。')),
+          desktop?.connected && !current && hint('已配对，但助手没有报告版本。请核对 Windows 助手窗口标题下方的版本。'),
+          previous && hint('上次配对 ' + previous + (active.kitRelation === 'older' ? '，低于目标版本。' :
+            active.kitRelation === 'newer' ? '，高于目标版本，请勿降级。' : '。') + '本次配对后核实运行版本。'),
+          sshInstall && hint('SSH 账户 ' + active.sshUser + ' 已安装 ' + sshInstall.version + '。其他桌面账户需配对后核实。'),
+          sshInstall && sshInstall.source !== 'same' && hint((sshInstall.source === 'manual' ?
+            '该账户尚未设置更新目录。' : '该账户的更新目录与本次运行器目录不同。') + '请使用本次安装入口确认新的更新目录。'),
+          failed && h('small',{className:'warn',role:'status'},setup.message),
+          failed && !desktop?.connected && hint('已有助手仍可按 P 配对。若弹窗显示「重新安装」且版本相同，请取消并重试准备。'),
+          setup?.diagnostic && h('details',{className:'log'},
+            h('summary',null,failed ? '查看助手错误日志（已脱敏）' : '查看助手准备日志（已脱敏）'),
+            h('pre',null,setup.diagnostic)),
+          ready && !installed && !newer && box('sub',
+            hint('首次使用或旧版未提示时，先在旧助手按 Q 退出。在桌面账户按 Win + R 打开下方本次入口，确认目标版本为 ' + version + '。'),
             h('code',{'aria-label':'助手安装入口'},'"'+setup.path+'"'),
             box('line',button('复制安装入口',async()=>setCopied(await copy('"'+setup.path+'"','已复制。')),{disabled:!!busy}),
               copied && hint(copied)),
-            hint((setup.reused ? '已复用校验过的文件。' : '已自动传输并解包。')+'通过此入口安装后，助手会在桌面解锁且空闲时提示新版。'),
+            hint((setup.reused ? '已复用校验过的文件。' : '安装包已校验并解包。')+'助手在桌面解锁且空闲时提示新版。等待配对或已连接时，按 D 断开后再检查。支持 U 的助手可按 U 重试。'),
             hint('若桌面账户看不到入口，请核对运行器目录的读取权限。')),
-          setup?.state === 'error' && h('small',{className:'warn'},setup.message),
-          setup && !installed && button(busy==='checkKit'?'正在复查…':'重新检查助手',
+          setup && (failed || (!installed && !newer)) && button(busy==='checkKit'?'正在复查…':failed?'重试准备助手':'重新检查助手',
             ()=>run('checkKit',{revision,scope}),{disabled}),
           fallback))
     }

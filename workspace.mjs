@@ -11,7 +11,7 @@ import { startManaged } from './managed.mjs'
 import { createHostKeys, hostAlias } from './hostkey.mjs'
 import { errorWithDiagnostic } from './diagnostic.mjs'
 import { connectionAccess } from './access.mjs'
-import { computerAction } from './desktop-channel.mjs'
+import { computerAction, newerHelper } from './desktop-channel.mjs'
 import { pairDesktop } from './desktop-host.mjs'
 import { desktopKit, kitVersion } from './desktop-kit.mjs'
 
@@ -236,6 +236,9 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       access.message = (desktop.machine.sandboxIssue || '当前助手没有可用的写入沙箱。') +
         '工作区文件工具可用，受限命令将停止。'
     }
+    const observed = desktop?.machine.helperVersion ?? l.helperSetup?.lastPaired
+    const kitRelation = observed === kitVersion ? 'current' : newerHelper(kitVersion,observed) ? 'older' :
+      newerHelper(observed,kitVersion) ? 'newer' : 'unknown'
     return { name, port, exchangeDir, project: l.project, hostname: l.machine.hostname, runner: l.runner,
       mode, user:desktop?.machine.user ?? l.target.user, kitVersion,
       sshUser:l.target.user, sshRoot:l.machine.root,
@@ -259,6 +262,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         sharedWorkspace: !!l.machine.root && win32.relative(l.machine.root, desktop.machine.root) === '' } } : {}),
       windows: l.machine.release, arch: l.machine.arch, root: desktop?.machine.root ?? l.machine.root,
       automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError,
+      ...(sidebar && {kitRelation}),
       ...(sidebar && l.helperSetup && {helperSetup:l.helperSetup}),
       ...(sidebar && l.lastDiagnostic ? { lastDiagnostic: l.lastDiagnostic } : {}), lastJob: l.lastJob }
   }
@@ -299,17 +303,20 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (!prepareKit || link.target.desktopSetup === false) return
     const timeout = AbortSignal.timeout(90000)
     const combined = AbortSignal.any([signal,link.abort.signal,timeout])
+    const lastPaired = (await readFile(pairingRecord(link),'utf8').catch(()=> '')).trim()
+    const history = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?$/.test(lastPaired) ? {lastPaired} : {}
     try {
-      const lastPaired = (await readFile(pairingRecord(link),'utf8').catch(()=> '')).trim()
       const setup = await prepareKit(link.target,link.runner,combined,link.report)
-      if (/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?$/.test(lastPaired)) setup.lastPaired = lastPaired
       combined.throwIfAborted()
-      return setup
+      return {...setup,...history}
     } catch (err) {
       signal.throwIfAborted()
       link.abort.signal.throwIfAborted()
-      return {state:'error',message:timeout.aborted ? '桌面助手准备超时，SSH 通道可用。'
-        : err.userMessage || '桌面助手准备失败，请检查 SSH 连接和运行器目录的读写权限。SSH 通道可用。'}
+      // Only structured helper diagnostics belong in the sidebar. Neither
+      // raw stderr nor historical versions indicate an active desktop.
+      const message = timeout.aborted ? '桌面助手准备超时，请重新检查助手。' : '桌面助手准备失败，请重新检查助手。'
+      return {...(err.kitFailure || {state:'error',message:message + ' SSH 通道仍可用。',
+        diagnostic:'[阶段] 准备桌面助手\n[原因] ' + message}),...history}
     }
   }
 

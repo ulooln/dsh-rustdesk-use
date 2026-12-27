@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
-import { computerAction, pointerMethods, listenForPair, packets, pairingCode, writePacket } from './desktop-channel.mjs'
+import { computerAction, pointerMethods, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
 import { handle } from './runner.mjs'
 import { desktopSandbox, prepareDesktopSandbox } from './sandbox.mjs'
@@ -225,17 +225,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
   }
 }
 
-function versionParts(version) {
-  const match = /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-beta\.(\d{1,6}))?$/.exec(version)
-  return match && [+match[1],+match[2],+match[3],match[4]===undefined ? Infinity : +match[4]]
-}
-
-export function newerHelper(candidate, current) {
-  const a = versionParts(candidate), b = versionParts(current)
-  if (!a || !b) return false
-  const i = a.findIndex((n,i)=>n!==b[i])
-  return i !== -1 && a[i] > b[i]
-}
+export { newerHelper }
 
 // Check only the directory approved by the desktop user during installation.
 // No network listener, pairing code, or remote command is involved.
@@ -269,6 +259,55 @@ async function reviewUpdate(folder) {
   return /^DSH_UPDATED\r?$/m.test(stdout)
 }
 
+// The Windows user can retry a declined or failed review without restarting
+// the helper. An automatic scan must never interrupt pairing or a live session.
+export function updateChecks({source,idle,log,finish,find=availableUpdate,inspect=desktopState,review=reviewUpdate}) {
+  let checking = false, reviewing = false, declined, failed
+  async function check(manual = false) {
+    if (!/^[a-z]:\\/i.test(source)) {
+      if (manual) log('没有已确认的更新目录。请从 dsh 面板复制本次安装入口。')
+      return
+    }
+    if (checking || !idle()) {
+      if (manual) log(checking ? '正在检查更新，请稍候。' : '请等助手准备完成，并按 D 结束配对或连接后重试。')
+      return
+    }
+    checking = true
+    try {
+      const candidate = await find(source)
+      if (!idle()) return
+      if (!candidate) {
+        if (manual) log('当前版本 ' + pkg.version + '。未找到新版，请在 dsh 重新检查助手并核对更新目录。')
+        return
+      }
+      const {version,folder} = candidate
+      if (!manual && (declined === version || failed === folder)) return
+      const blocked = desktopBlock(await inspect())
+      if (!idle()) return
+      if (blocked) { if (manual) log(blocked); return }
+      reviewing = true
+      log('可更新至 ' + version + '。请在桌面核对来源并确认，取消将保留当前版本。')
+      try {
+        if (await review(folder)) {
+          log('新助手已启动，当前窗口即将退出。')
+          finish()
+        } else {
+          declined = version
+          log('本次未更新，继续使用 ' + pkg.version + '。按 U 并回车可重新确认。')
+        }
+      } catch {
+        // A failure may occur after confirmation. Do not re-open a dialog
+        // automatically or treat a failed installation as a user refusal.
+        failed = folder
+        log('未完成更新，请在 dsh 重新检查助手，核对文件和权限后按 U 重试。')
+      }
+    } catch {
+      if (manual) log('无法检查更新，请核对已确认的更新目录、读取权限和桌面状态。')
+    } finally { reviewing = checking = false }
+  }
+  return {check, get reviewing() { return reviewing }}
+}
+
 async function main() {
   if (process.platform !== 'win32' || !process.stdin.isTTY || !process.stdout.isTTY)
     throw new Error('请在 Windows 测试账户的可见终端中运行。')
@@ -283,7 +322,7 @@ async function main() {
     current = null
   }
   function menu() {
-    console.log('\n  P  生成配对码     D  断开     Q  退出\n')
+    console.log('\n  P  生成配对码     D  断开     U  检查更新     Q  退出\n')
   }
   console.log('\n  DSH · Windows 桌面测试助手 ' + pkg.version + '\n')
   console.log('  配对将允许 dsh 工作区在当前账户下运行 PowerShell、操作桌面和传输文件。')
@@ -313,36 +352,19 @@ async function main() {
     if (!controller.signal.aborted) log(sandboxIssue || '写入沙箱组件校验通过。')
   })()
   menu()
-  let reviewing = false, checking = false, declined, closed = false
-  const source = await readFile(new URL('./update-source.txt',import.meta.url),'utf8').catch(()=> '')
-  let pairing = false
-  const idle = () => !preparing && !closed && !pending && !current && !pairing
-  async function checkUpdate() {
-    if (checking || !idle() || !/^[a-z]:\\/i.test(source)) return
-    checking = true
-    try {
-      const candidate = await availableUpdate(source)
-      if (!candidate || candidate.version === declined || !idle()) return
-      const state = await desktopState()
-      if (desktopBlock(state) || !idle()) return
-      reviewing = true
-      declined = candidate.version
-      log('可更新至 ' + candidate.version + '。请在桌面核对来源并确认，取消将保留当前版本。')
-      if (await reviewUpdate(candidate.folder)) {
-        closed = true
-        log('新助手已启动，当前窗口即将退出。')
-        cli.close()
-      } else log('本次未更新，继续使用 ' + pkg.version + '。')
-    } catch (err) {
-      if (err.code!=='ENOENT') log('无法检查或完成更新，请从 dsh 面板核对助手目录和权限。')
-    } finally { reviewing = checking = false }
-  }
-  const timer = source && setInterval(checkUpdate,20000)
-  if (source) void checkUpdate()
+  let closed = false, pairing = false
+  const source = (await readFile(new URL('./update-source.txt',import.meta.url),'utf8').catch(()=> '')).trim()
+  const updates = updateChecks({source,log,
+    idle:() => !preparing && !closed && !pending && !current && !pairing,
+    finish() { closed = true; cli.close() }
+  })
+  const timer = source && setInterval(updates.check,20000)
+  if (source) void preparation.then(()=>updates.check())
   try {
     for await (const input of cli) {
       const cmd = input.trim().toLowerCase()
-      if (reviewing) { log('请先完成或取消桌面更新确认。'); continue }
+      if (updates.reviewing) { log('请先完成或取消桌面更新确认。'); continue }
+      if (cmd === 'u') { void updates.check(true); continue }
       if (cmd === 'q') break
       if (cmd === 'd') { stop(); log('已断开。'); menu(); continue }
       if (cmd !== 'p') { menu(); continue }

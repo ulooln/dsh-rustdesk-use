@@ -31,7 +31,7 @@ function register(layout, overlay = true, react) {
     plugin.apply(ctx)
   }
   runInNewContext(code, {
-    window: { isSecureContext:true, __ModuleLoader__: { load } },
+    window: { isSecureContext:true, location:{hostname:'localhost'}, __ModuleLoader__: { load } },
     document: { createElement: () => ({ dataset: {} }), head: { appendChild() {} } }
   })
   return entries
@@ -126,4 +126,55 @@ test('runtime buttons follow the pending choice immediately and return on cancel
   check('SSH 通道')
   buttons.get('确认切换').onClick()
   assert.deepEqual(calls.at(-1),['execution','lite','r2'])
+})
+
+test('desktop setup keeps pairing available, marks historical versions and retries with the current revision',()=>{
+  const host={name:'demo',user:'test'}
+  const access={scope:'workspace',revision:'new-revision',canWorkspace:true}
+  const active={...host,mode:'full',access,verifiedAt:1,kitVersion:'0.2.2-beta.4',kitRelation:'older',
+    desktop:{connected:false,user:'tester',sessionId:1,helperVersion:'0.2.2-beta.1'},
+    sshUser:'test',helperSetup:{state:'error',message:'检查失败',diagnostic:'[失败阶段] 解压助手 ZIP',
+      sshInstall:{version:'0.2.2-beta.2',source:'other'}}}
+  let runtime,kit,calls=[]
+  const buttons=new Map()
+  const ui=register(null,false,{
+    useEffect(){},useRef:current=>({current}),
+    useState(value){return [value?.hosts?{hosts:[host],active,workspace:{id:'demo'}}:value,()=>{}]},
+    createElement(type,props,...children){
+      if(type.name==='RuntimeMode')runtime={type,props}
+      if(type.name==='DesktopKit')kit={type,props}
+      if(type==='button')buttons.set(children[0],props)
+      return {type,props,children}
+    }
+  })
+  const panel=ui.get('main').render({useSessions:()=> 's'})
+  panel.type(panel.props)
+  runtime.props.run=(action,params)=>calls.push([action,params.scope,params.revision])
+  function render(){
+    buttons.clear()
+    runtime.type(runtime.props)
+    return JSON.stringify(kit.type(kit.props))
+  }
+  const failed=render()
+  assert.match(failed,/上次配对 0.2.2-beta.1/)
+  assert.match(failed,/SSH 账户 test 已安装 0.2.2-beta.2/)
+  assert.match(failed,/更新目录与本次运行器目录不同/)
+  assert.doesNotMatch(failed,/当前运行/)
+  assert.match(failed,/查看助手错误日志/)
+  assert.match(failed,/解压助手 ZIP/)
+  assert.ok(buttons.has('配对并切换'))
+  buttons.get('重试准备助手').onClick()
+  assert.deepEqual(calls,[['checkKit','workspace','new-revision']])
+  active.helperSetup={state:'ready',path:'new/Install-Desktop.cmd'}
+  active.desktop.connected=true
+  assert.match(render(),/当前运行 0.2.2-beta.1，低于插件配套版本/)
+  assert.ok(buttons.has('复制安装入口'))
+  active.desktop.helperVersion='0.2.2-beta.10'
+  active.kitRelation='newer'
+  assert.match(render(),/高于插件配套版本/)
+  assert.ok(!buttons.has('复制安装入口'))
+  active.desktop.helperVersion=active.kitVersion
+  active.kitRelation='current'
+  assert.match(render(),/已是配套版本/)
+  assert.ok(!buttons.has('复制安装入口'))
 })

@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join, win32 } from 'node:path'
-import { desktopKit } from './desktop-kit.mjs'
+import { desktopKit, kitVersion } from './desktop-kit.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { gzip, gzipSync } from 'node:zlib'
-import { errorWithDiagnostic } from './diagnostic.mjs'
+import { decodeStderr, errorWithDiagnostic } from './diagnostic.mjs'
 import { request, runSSH } from './transport.mjs'
 import { identifier, partsOf, sha256 } from './wire.mjs'
 import { sandboxFiles } from './sandbox.mjs'
@@ -407,11 +407,22 @@ try {
 `)
 }
 
+// Use a fixed diagnostic vocabulary. Raw PowerShell messages can contain
+// Windows paths and SSH stderr can contain usernames and command text.
+const kitCatch = `
+  $cause = $_.Exception.GetBaseException()
+  $reason = [string]$cause.Message
+  if ($reason -notmatch '^(KIT_CONFLICT|KIT_DIRECTORY|DSH_LINK|DSH_HASH)$') { $reason = 'IO' }
+  [Console]::Error.WriteLine(('DSH_KIT_ERROR {0} {1} 0x{2:X8} {3}' -f $phase,$reason,$cause.HResult,$_.InvocationInfo.ScriptLineNumber))
+  exit 1
+`
+
 // Publish a verified file with a same-directory non-replacing move.
 // If a concurrent install wins, accept only the same bytes.
-function installCommand(path, name, digest) {
+function installCommand(path, name, digest, kit = false) {
   return command(`
 ${guard}
+${kit ? "$phase = 'upload'" : ''}
 $dir = ${directoryExpr(path)}
 $file = Join-Path $dir '${name}'
 $tmp = Join-Path $dir ('.dsh-' + [guid]::NewGuid() + '.tmp')
@@ -426,7 +437,9 @@ try {
     $stream = [IO.Compression.GZipStream]::new([Console]::OpenStandardInput(),[IO.Compression.CompressionMode]::Decompress)
     try { $stream.CopyTo($out) } finally { $stream.Dispose() }
   } finally { $out.Dispose() }
+  ${kit ? "$phase = 'checksum'" : ''}
   if ((FileHash $tmp) -ne '${digest}') { throw 'DSH_HASH' }
+  ${kit ? "$phase = 'publish'" : ''}
   try { [IO.File]::Move($tmp,$file); $owned = $false }
   catch {
     CheckPath $file
@@ -434,23 +447,120 @@ try {
         (FileHash $file) -ne '${digest}') { throw }
   }
   Write-Output 'DSH_INSTALLED'
-} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+} catch { ${kit ? kitCatch : '[Console]::Error.WriteLine($_.Exception.Message); exit 1'} }
 finally { if ($owned) { [IO.File]::Delete($tmp) } }
 `)
+}
+
+// This hint belongs to the SSH user only. Do not enumerate profiles, follow
+// redirected locations or send paths from the desktop user's settings.
+const kitLocalVersion = `
+function ReadLocalKit {
+  try {
+    $local = Join-Path $env:USERPROFILE 'AppData\\Local'
+    if ($local -ne $env:LOCALAPPDATA) { return }
+    $app = Join-Path $local 'DshDesktop'
+    $pkg = Join-Path $app 'package.json'
+    $entry = Join-Path $app 'desktop-helper.mjs'
+    CheckPath $pkg
+    if (!(Test-Path -LiteralPath $pkg -PathType Leaf) -or (Get-Item -LiteralPath $pkg -Force).Length -gt 4096) { return }
+    CheckPath $entry
+    if (!(Test-Path -LiteralPath $entry -PathType Leaf)) { return }
+    $info = [IO.File]::ReadAllText($pkg) | ConvertFrom-Json
+    if ($info.name -ne 'dsh-rustdesk-use' -or $info.version -notmatch '^\\d{1,6}\\.\\d{1,6}\\.\\d{1,6}(-beta\\.\\d{1,6})?$') { return }
+    $record = Join-Path $app 'update-source.txt'
+    $mode = 'manual'
+    CheckPath $record
+    if (Test-Path -LiteralPath $record -PathType Leaf) {
+      if ((Get-Item -LiteralPath $record -Force).Length -gt 4096) { return }
+      $saved = [IO.File]::ReadAllText($record).Trim()
+      if ($saved) { $mode = if ($saved -eq $dir) { 'same' } else { 'other' } }
+    }
+    Write-Output ('DSH_KIT_LOCAL ' + $info.version + ' ' + $mode)
+  } catch { return }
+}
+ReadLocalKit
+`
+
+const kitStages = {
+  build:'生成助手安装包', probe:'检查运行器目录', upload:'上传助手 ZIP',
+  checksum:'校验 ZIP 摘要', publish:'保存助手 ZIP', extract:'解压助手 ZIP',
+  verify:'校验助手文件', ready:'核对安装入口'
+}
+
+function kitIssue(error, phase, timeout) {
+  const detail = error.diagnostic || ''
+  const marker = /DSH_KIT_ERROR (probe|upload|checksum|publish|extract|verify|ready) (KIT_CONFLICT|KIT_DIRECTORY|DSH_LINK|DSH_HASH|IO) (0x[\da-f]{8}) (\d{1,6})/i.exec(detail || error.message)
+  const exit = /\[SSH\] exit code=(-?\d{1,4}|SIGTERM)\b/.exec(detail)?.[1]
+  const code = marker?.[2] || /\b(KIT_CONFLICT|KIT_DIRECTORY|DSH_LINK|DSH_HASH)\b/.exec(detail)?.[1]
+  const hr = marker?.[3].toLowerCase()
+  const facts = []
+  if (marker) {
+    phase = marker[1].toLowerCase()
+    facts.push('[Windows] ' + code + ' · ' + hr + ' · 脚本第 ' + marker[4] + ' 行')
+  }
+  if (exit) facts.push('[SSH] exit code=' + exit)
+  let reason, retry = false
+  if (timeout) reason = '本次准备已超时。请重新检查已传输的文件。'
+  else if (phase === 'build') {
+    reason = '无法生成安装包，请核对 dsh 插件文件是否完整、可读。'
+    if (error.kitFile) facts.push('[组件] ' + error.kitFile)
+    if (['ENOENT','EACCES','EPERM','EISDIR'].includes(error.code)) facts.push('[本机] ' + error.code)
+  } else if (code === 'DSH_LINK') reason = '目录含链接或重解析点，请改用普通本地目录。'
+  else if (code === 'KIT_DIRECTORY') reason = '未找到运行器目录，请重新连接 SSH。'
+  else if (code === 'KIT_CONFLICT') reason = '文件与配套版本校验值不符，已保留原文件。请检查目录或改用新目录。'
+  else if (code === 'DSH_HASH') reason = '上传内容与 ZIP 校验值不符，已停止写入。请检查传输后重试。'
+  else if (error.loginMethods || error.unknownKey || /Permission denied \(|Host key verification failed/i.test(detail))
+    reason = 'SSH 身份或主机密钥验证失败，请核对后重新连接。'
+  else if (hr === '0x80070005' || /拒绝访问|access (?:is )?denied|EACCES/i.test(detail))
+    reason = 'Windows 拒绝访问，请核对 SSH 账户对运行器目录的读写权限。'
+  else if (hr === '0x80070070' || hr === '0x80070027') reason = 'Windows 磁盘空间不足。'
+  else if (hr === '0x80070002' || hr === '0x80070003') reason = 'Windows 找不到所需文件或目录，请核对安装包是否完整。'
+  else if (hr === '0x80070020' || hr === '0x80070021') {
+    reason = 'Windows 文件暂被占用，请稍后重试。'
+    retry = true
+  } else if (error.sshInterrupted || exit === 'SIGTERM') {
+    reason = 'SSH 中断或等待响应超时，未能确认远端结果。'
+    retry = error.sshSession || exit === 'SIGTERM' || /connection (?:reset|timed out|refused)|broken pipe/i.test(detail)
+  } else if (error.kitReceipt) {
+    reason = '未收到有效的 Windows 完成回执。'
+    retry = true
+  } else if (error.message === 'Windows 运行器目录太长。') reason = 'Windows 命令过长，请改用较短的运行器目录。'
+  else if (phase === 'ready') reason = '安装入口不符合预期，请检查运行器路径及长度。'
+  else if (phase === 'extract') reason = 'Windows 解压失败，请检查目录写入权限和磁盘空间。'
+  else reason = 'Windows 未能完成操作，请检查 PowerShell 和运行器目录权限。'
+  return {phase,reason,facts,retry}
 }
 
 // Prepare only the matching helper distribution under the already verified
 // runner directory. Nothing here runs the installer or changes Windows ACLs.
 export async function prepareDesktopKit(target, runner, signal, report, run = runSSH) {
-  const kit = await desktopKit()
-  const leaf = 'desktop-' + kit.manifestHash.slice(0,24)
-  const archive = leaf + '.zip'
+  const started = performance.now()
+  const log = ['[目标版本] ' + kitVersion]
+  const note = text => log.push('[' + ((performance.now()-started)/1000).toFixed(1) + ' 秒] ' + text)
+  let phase = 'build', kit, leaf, archive, sshInstall
+  function localVersion(line) {
+    const hint = /^DSH_KIT_LOCAL (\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?) (same|manual|other)$/.exec(line)
+    if (!hint) return false
+    sshInstall = {version:hint[1],source:hint[2]}
+    return true
+  }
+  function begin(next, progress, fields) {
+    phase = next
+    note('[阶段] ' + kitStages[next])
+    report?.(progress,fields)
+  }
+  // A shell can report an error on stderr and still exit with code zero.
+  const receipt = stderr => Object.assign(new Error('Invalid helper response'),
+    {kitReceipt:true,diagnostic:stderr ? decodeStderr(stderr) : ''})
   const inspect = async () => {
     signal.throwIfAborted()
     const source = `& {
 ${guard}
+$phase = 'probe'
 try {
   $dir = ${directoryExpr(runner.path)}
+  ${phase === 'probe' ? kitLocalVersion : ''}
   CheckPath $dir
   if (!(Test-Path -LiteralPath $dir -PathType Container)) { throw 'KIT_DIRECTORY' }
   $zip = Join-Path $dir '${archive}'
@@ -473,29 +583,38 @@ try {
     CheckPath $zip
     if (!(Test-Path -LiteralPath $zip)) { Write-Output 'DSH_KIT_MISSING'; return }
     $tmp = Join-Path $dir ('desktop-part-' + [guid]::NewGuid().ToString('N'))
+    $phase = 'checksum'
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $stream = [IO.File]::Open($zip,'Open','Read','Read')
     try {
       if ((StreamHash $stream) -ne '${kit.sha256}') { throw 'KIT_CONFLICT' }
+      $phase = 'extract'
       [IO.Compression.ZipFile]::ExtractToDirectory($zip,$tmp)
+      $phase = 'verify'
       VerifyKit $tmp
+      $phase = 'publish'
       try { [IO.Directory]::Move($tmp,$cache) }
       catch { if (!(Test-Path -LiteralPath $cache -PathType Container)) { throw } }
     } finally { $stream.Dispose() }
   }
+  $phase = 'verify'
   CheckPath $cache
   VerifyKit $cache
+  $phase = 'ready'
   $entry = Join-Path $cache 'Install-Desktop.cmd'
   Write-Output ('DSH_KIT_READY ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($entry)))
-} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+} catch { ${kitCatch} }
 }
 
 `.replaceAll('\n','\r\n')
-    const {stdout} = await run(target,ps+'-Command -',source,signal,45000,65536)
-    const response = stdout.toString().trim()
+    const {stdout,stderr} = await run(target,ps+'-Command -',source,signal,40000,65536,observeLines(localVersion))
+    const lines = stdout.toString().trim().split(/\r?\n/)
+    if (localVersion(lines[0])) lines.shift()
+    const response = lines.join('\n')
     if (response === 'DSH_KIT_MISSING') return
     const match = /^DSH_KIT_READY ([a-zA-Z0-9+/]+=*)$/.exec(response)
-    if (!match) throw new Error('Invalid helper response')
+    if (!match) throw receipt(stderr)
+    phase = 'ready'
     const path = Buffer.from(match[1],'base64').toString('utf8')
     const parent = win32.dirname(win32.dirname(path))
     if (path.length>255 || /[\x00-\x1f"<>|&%`$!^]/.test(path) || win32.normalize(path)!==path ||
@@ -503,26 +622,62 @@ try {
         path !== win32.join(parent,leaf,'Install-Desktop.cmd')) throw new Error('Invalid helper path')
     return path
   }
-  try {
-    report?.('helperProbe')
-    let path = await inspect()
-    const reused = !!path
-    if (!path) {
+
+  let uploaded = false
+  for (let attempt = 1; ; attempt++) {
+    try {
       signal.throwIfAborted()
-      report?.('helperTransfer',{file:archive,bytes:0,total:kit.bytes.length})
-      const cmd = installCommand(runner.path,archive,kit.sha256)
-      const ack = await step(run,target,archive,cmd,await compress(kit.bytes),signal,kit.bytes.length)
-      if (ack !== 'DSH_INSTALLED') throw new Error('No helper acknowledgement')
-      report?.('helperVerify')
-      path = await inspect()
-      if (!path) throw new Error('Missing helper package')
+      if (!kit) {
+        begin('build','helperBuild')
+        kit = await desktopKit()
+        leaf = 'desktop-' + kit.manifestHash.slice(0,24)
+        archive = leaf + '.zip'
+        note('ZIP ' + kit.bytes.length + ' 字节 · SHA-256 ' + kit.sha256)
+      }
+      begin('probe','helperProbe')
+      let path = await inspect()
+      if (!path) {
+        signal.throwIfAborted()
+        note('未找到配套文件。')
+        begin('upload','helperTransfer',{file:archive,bytes:0,total:kit.bytes.length})
+        const cmd = installCommand(runner.path,archive,kit.sha256,true)
+        const payload = await compress(kit.bytes)
+        signal.throwIfAborted()
+        uploaded = true
+        const {stdout,stderr} = await run(target,cmd,payload,signal,40000,65536)
+        if (stdout.toString().trim() !== 'DSH_INSTALLED') throw receipt(stderr)
+        note('Windows 已确认 ZIP 写入并通过摘要校验。')
+        begin('extract','helperVerify')
+        path = await inspect()
+        if (!path) throw receipt()
+      }
+      signal.throwIfAborted()
+      note('助手文件和安装入口校验通过。')
+      return {state:'ready',path,version:kit.version,reused:!uploaded,sshInstall,diagnostic:log.join('\n')}
+    } catch (err) {
+      if (signal.aborted && signal.reason?.name !== 'TimeoutError') signal.throwIfAborted()
+      const issue = kitIssue(err,phase,signal.aborted)
+      const stage = kitStages[issue.phase]
+      note('[失败阶段] ' + stage)
+      log.push(...issue.facts,'[原因] ' + issue.reason)
+      // The previous command may have completed. Always re-probe before
+      // considering another upload. Never retry a key, permission or hash error.
+      if (attempt === 1 && issue.retry && !signal.aborted) {
+        note('[自动重试] 复查远端文件，仅在缺失时补传。')
+        try {
+          await delay(750,undefined,{signal})
+          continue
+        } catch (stop) {
+          if (!signal.aborted) throw stop
+          if (signal.reason?.name !== 'TimeoutError') signal.throwIfAborted()
+          issue.reason = '等待复查时已超时，请重新检查助手。'
+          note(issue.reason)
+        }
+      }
+      err.kitFailure = {state:'error',stage,sshInstall,message:stage + '失败。' + issue.reason,
+        diagnostic:log.join('\n')}
+      throw err
     }
-    return {state:'ready',path,version:kit.version,reused}
-  } catch (err) {
-    signal.throwIfAborted()
-    if (/KIT_CONFLICT|DSH_LINK/i.test(err.diagnostic || err.message))
-      err.userMessage = '助手目录或文件校验异常，已停止准备并保留现有文件。SSH 通道可用。'
-    throw err
   }
 }
 

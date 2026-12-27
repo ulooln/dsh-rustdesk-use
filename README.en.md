@@ -2,7 +2,7 @@
 
 [中文](README.md) · [Setup guide](docs/setup.md) · [Windows helper](docs/windows.md) · [Changes](CHANGELOG.md)
 
-Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.2-beta.3`** is experimental. Install this version from source. The older GitHub Release has a different interface.
+Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.2-beta.4`** is experimental. Install this version from source. The older GitHub Release has a different interface.
 
 ## Choose a runtime
 
@@ -42,8 +42,10 @@ For a linked checkout on `main`, use `git pull --ff-only`, verify the version, r
 
 After SSH authentication, DSH checks for the matching kit in the Windows runner directory. It transfers, verifies and extracts missing kits, then verifies and reuses them on reconnect. For an SSH-only setup, turn off **连接时自动准备桌面助手** under **编辑 → 高级设置**.
 
-1. For the first install or an upgrade from beta.2 or earlier, quit any old helper with `Q`. Open **RustDesk 连接 → 运行模式 → 交互桌面通道 / 双通道** and select **复制安装入口**. As desktop user B, press **Win + R**, paste the path, press Enter and check the source, version and visible logon startup setting before clicking **OK**.
-2. Helpers installed this way check for updates while unlocked, idle and unpaired. Confirm to update and reopen, or cancel to keep the current version. Before pairing, DSH can show the prepared files and last paired version. Pair to verify the running version.
+1. For the first install or if an older helper does not prompt, quit any old helper with `Q`. Open **RustDesk 连接 → 运行模式 → 交互桌面通道 / 双通道** and select **复制安装入口**. As desktop user B, press **Win + R**, paste the path, press Enter and check the source, version and visible logon startup setting before clicking **OK**.
+2. Helpers installed this way check for updates while unlocked, idle and unpaired. Confirm to update and reopen, or cancel to keep the current version. Before pairing, DSH can show the prepared files and last paired version. Pair to verify the running version. Starting with helper `0.2.2-beta.4`, type `U` and press Enter to check again. End any active or pending pairing with `D` first.
+
+If preparation fails, expand **查看助手错误日志（已脱敏）** for the stage and error code. Select **重试准备助手** to retry over the existing SSH connection. An installed helper can still pair. Cancel any reinstall prompt that offers the same version and copy the new installer path from the panel.
 
 Use a dedicated local runner directory writable only by trusted accounts and already readable by B. DSH leaves permissions unchanged. If B cannot open the entry, choose an appropriate **Windows 运行器目录** in advanced settings or use **手动获取 ZIP**. Use `Remove-Desktop.cmd` to disable logon startup.
 

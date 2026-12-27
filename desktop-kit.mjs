@@ -48,7 +48,11 @@ function zip(entries) {
 }
 
 async function build() {
-  const read = name => readFile(new URL('./' + name, import.meta.url))
+  // Report only the fixed package entry, never a local path or an OS error string.
+  const read = async name => {
+    try { return await readFile(new URL('./' + name, import.meta.url)) }
+    catch (err) { err.kitFile = name; throw err }
+  }
   const entries = new Map()
   for (const name of files) {
     const bytes = await read(name)

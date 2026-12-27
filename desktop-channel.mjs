@@ -122,6 +122,18 @@ export async function pairChannel(stream, code, signal) {
   return { request, close, signal:closed.signal }
 }
 
+function versionParts(version) {
+  const match = /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-beta\.(\d{1,6}))?$/.exec(version)
+  return match && [+match[1],+match[2],+match[3],match[4]===undefined ? Infinity : +match[4]]
+}
+
+export function newerHelper(candidate, current) {
+  const a = versionParts(candidate), b = versionParts(current)
+  if (!a || !b) return false
+  const i = a.findIndex((n,i)=>n!==b[i])
+  return i !== -1 && a[i] > b[i]
+}
+
 // Shared validation. Only these fields can reach the fixed Windows adapter.
 export const computerMethods = ['getApps','getWindows','activate','screenshot','mouseMove','click','scroll','drag','pressKey','typeText']
 export const pointerMethods = ['mouseMove','click','scroll','drag']
