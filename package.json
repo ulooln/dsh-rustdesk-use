@@ -42,6 +42,8 @@
     "desktop-host.mjs",
     "desktop-helper.mjs",
     "desktop-kit.mjs",
+    "sftp.mjs",
+    "windows-update.json",
     "desktop-setup.ps1",
     "Install-Desktop.cmd",
     "Remove-Desktop.cmd",

@@ -121,7 +121,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   // The initial connection and an explicit installer retry both use this
   // allowlist. Never expose the request, credentials, paths or SSH output.
   function progressReporter(state, active) {
-    return (stage, { file, bytes, total, offset, attempt, full, alternate, block, blocks, ready } = {}) => {
+    return (stage, { file, bytes, total, offset, attempt, full, alternate, block, blocks, files } = {}) => {
       if (!active()) return
       if (stage === 'retry' || stage === 'helperRetry') state.retry = true
       if (stage === 'helperBuild') state.retry = false
@@ -129,7 +129,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       state.progress = { stage, file, bytes, total, offset }
       if (stage === 'windowsDownload') Object.assign(state.progress, { attempt, full })
       if (stage === 'helperTransfer' || stage === 'helperChecksum')
-        Object.assign(state.progress, { attempt, block, blocks, ready })
+        Object.assign(state.progress, { block, blocks })
+      if (stage === 'helperDownload') state.progress.files = files
       if (alternate) state.progress.alternate = true
     }
   }
@@ -353,7 +354,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
 
   async function ensureKit(link, signal, report = link.report) {
     if (!prepareKit || link.target.desktopSetup === false) return
-    const timeout = AbortSignal.timeout(90000)
+    const timeout = AbortSignal.timeout(135000)
     const combined = AbortSignal.any([signal,link.abort.signal,timeout])
     const lastPaired = (await readFile(pairingRecord(link),'utf8').catch(()=> '')).trim()
     const history = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?$/.test(lastPaired) ? {lastPaired} : {}

@@ -2,7 +2,7 @@
 
 [中文](README.md) · [Setup guide](docs/setup.md) · [Windows helper](docs/windows.md) · [Changes](CHANGELOG.md)
 
-Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.2-beta.6`** is experimental. Install this version from source. The older GitHub Release has a different interface.
+Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.2-beta.7`** is experimental. Install this version from source. The older GitHub Release has a different interface.
 
 ## Choose a runtime
 
@@ -45,7 +45,9 @@ After SSH authentication, DSH checks for the matching kit in the Windows runner 
 1. For the first install or if an older helper does not prompt, quit any old helper with `Q`. Open **RustDesk 连接 → 运行模式 → 交互桌面通道 / 双通道** and select **复制安装入口**. As desktop user B, press **Win + R**, paste the path, press Enter and check the source, version and visible logon startup setting before clicking **OK**.
 2. Helpers installed this way check for updates while unlocked, idle and unpaired. Confirm to update and reopen, or cancel to keep the current version. Before pairing, DSH can show the prepared files and last paired version. Pair to verify the running version. Starting with helper `0.2.2-beta.4`, type `U` and press Enter to check again. End any active or pending pairing with `D` first.
 
-The helper ZIP is sent in 16 KiB blocks. The panel shows bytes and blocks acknowledged by Windows. After a transfer interruption, DSH checks the remote file once and resumes from the verified prefix. You can also reconnect or retry manually.
+DSH uploads the helper ZIP through the SFTP subsystem over the same SSH tunnel. It shows confirmed bytes and resumes after checking the remote prefix. If SFTP fails, DSH checks for a completed upload first. Otherwise Windows downloads the source files over HTTPS from a pinned GitHub commit and verifies them against the local manifest digest.
+
+To upgrade an older helper, update the Linux plugin and reconnect first. Starting with `0.2.2-beta.7`, press **U** on the Windows desktop to check for an update without a DSH connection. If the local update directory has no newer version, the helper checks this repository and downloads the files. Background checks stay local. Both download paths need access to `raw.githubusercontent.com`. Review the version before confirming installation.
 
 If preparation fails, expand **查看助手错误日志（已脱敏）** for the stage and error code. Select **重试准备助手** to retry over the existing SSH connection. An installed helper can still pair. Cancel any reinstall prompt that offers the same version and copy the new installer path from the panel.
 

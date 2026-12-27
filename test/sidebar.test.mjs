@@ -217,11 +217,13 @@ test('assistant ZIP progress shows confirmed bytes, block count and resumption o
     assert.equal(bar['aria-valuenow'],50)
     assert.equal(bar['aria-valuetext'],'Windows 已确认 32.0 / 64.0 KiB')
     Object.assign(sample,{stage:'helperChecksum',block:3,bytes:65536})
-    assert.match(render(),/正在校验并保存助手 ZIP/)
+    assert.match(render(),/正在校验并解压助手 ZIP/)
     assert.equal(bar['aria-valuenow'],100)
-    Object.assign(sample,{stage:'helperVerify'})
-    assert.match(render(),/解包并校验桌面助手/)
-    assert.equal(bar['aria-valuenow'],100)
-    assert.equal(bar['aria-valuetext'],'ZIP 已校验 64.0 KiB')
+    sample={stage:'helperDownload',files:3,bytes:16384,at:1000,elapsed:2000,quiet:0}
+    assert.match(render(),/HTTPS 下载助手/)
+    assert.equal(bar['aria-valuetext'],'已下载 3 个文件，共 16.0 KiB')
+    assert.equal(bar['aria-valuenow'],undefined)
+    sample.stage='helperVerify'
+    assert.match(render(),/正在核验下载的助手文件/)
   }
 })

@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join, win32 } from 'node:path'
 import { desktopKit, kitVersion } from './desktop-kit.mjs'
+import { helperFiles, githubSource } from './desktop-helper.mjs'
+import { sendSftp, sftpBlockSize } from './sftp.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { gzip, gzipSync } from 'node:zlib'
@@ -21,7 +23,6 @@ const userPath = '%USERPROFILE%\\DshVM\\runtime'
 const maxNode = 128 * 1024 * 1024
 const compress = promisify(gzip)
 const blockSize = 32 * 1024
-const kitBlockSize = 16 * 1024
 
 export function runnerDirectory(value) {
   if (value == null || value === '') return ''
@@ -355,18 +356,15 @@ async function downloadOnWindows(run, target, path, arch, signal, report) {
 // Keep one SSH stream on a healthy connection. The partial is never executed.
 // Check the prefix under an exclusive lock. Close the handle before waiting
 // for each new frame, then check the length again before appending.
-function blockCommand(path, digest, size, {offset, prefix, alternate, archive}) {
-  const chunkSize = archive ? kitBlockSize : blockSize
-  const part = archive ? archive + '.part' : '.dsh-node-' + digest.slice(0,16) + (alternate ? '.alt' : '') + '.part'
+function nodeCommand(path, digest, size, offset, prefix, alternate) {
   return command(`
 ${streamGuard}
-$dir = ${archive ? literalDirectory(path) : directoryExpr(path)}
-$file = Join-Path $dir '${archive || 'node.exe'}'
-$part = Join-Path $dir '${part}'
-${archive ? "$phase='upload'" : ''}
+$dir = ${directoryExpr(path)}
+$file = Join-Path $dir 'node.exe'
+$part = Join-Path $dir '.dsh-node-${digest.slice(0,16)}${alternate ? '.alt' : ''}.part'
 try {
   CheckPath $dir
-  ${archive ? '' : '[void][IO.Directory]::CreateDirectory($dir)'}
+  [void][IO.Directory]::CreateDirectory($dir)
   $pos=[long]${offset}
   $size=[long]${size}
   function OpenPart {
@@ -391,7 +389,7 @@ try {
     $m=[IO.MemoryStream]::new()
     try {
       $z.CopyTo($m)
-      if ($m.Length -ne [Math]::Min([long]${chunkSize},$size-$pos)) { throw 'DSH_HASH' }
+      if ($m.Length -ne [Math]::Min([long]${blockSize},$size-$pos)) { throw 'DSH_HASH' }
       $f=OpenPart
       try {
         $f.Position=$pos
@@ -402,14 +400,12 @@ try {
     [Console]::WriteLine("DSH_BYTES $pos")
     [Console]::Out.Flush()
   }
-  ${archive ? "$phase='checksum'" : ''}
   $f=OpenPart
   try { if ((StreamHash $f) -ne '${digest}') { throw 'DSH_HASH' } }
   finally { $f.Dispose() }
-  ${archive ? "$phase='publish'" : ''}
   [IO.File]::Move($part,$file)
   Write-Output 'DSH_INSTALLED'
-} catch { ${archive ? kitCatch : '[Console]::Error.WriteLine($_.Exception.Message); exit 1'} }
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 `)
 }
 
@@ -486,7 +482,7 @@ ReadLocalKit
 `
 
 const kitStages = {
-  build:'生成助手安装包', probe:'检查运行器目录', upload:'上传助手 ZIP',
+  build:'生成助手安装包', probe:'检查运行器目录', upload:'SFTP 上传助手 ZIP', https:'Windows HTTPS 下载助手',
   checksum:'校验 ZIP 摘要', publish:'保存助手 ZIP', extract:'解压助手 ZIP',
   verify:'校验助手文件', ready:'核对安装入口'
 }
@@ -510,12 +506,11 @@ function kitIssue(error, phase, timeout) {
     if (error.kitFile) facts.push('[组件] ' + error.kitFile)
     if (['ENOENT','EACCES','EPERM','EISDIR'].includes(error.code)) facts.push('[本机] ' + error.code)
   } else if (code === 'DSH_LINK') reason = '目录含链接或重解析点，请改用普通本地目录。'
-  else if (error.kitStall) {
-    reason = error.message
-    retry = true
-  } else if (code === 'DSH_INCOMPLETE') {
-    reason = '助手 ZIP 数据块中断，重新检查后可续传。'
-    retry = true
+  else if (error.online) {
+    facts.push('[HTTPS] ' + error.online)
+    reason = /MANIFEST|VERSION|INDEX|SIZE/.test(error.online) ? '下载的文件与插件版本或摘要不符，未安装。'
+      : /PATH|CONFLICT|IO/.test(error.online) ? '助手目录或文件冲突，请核对运行器目录和写入权限。'
+      : 'Windows 下载未完成，请检查 raw.githubusercontent.com 的网络连接。'
   } else if (code === 'DSH_CONFLICT' || error.kitConflict) {
     reason = '助手 ZIP 续传文件长度或摘要不符，已保留原文件。请核对运行器目录中的 .zip.part 文件。'
   } else if (code === 'KIT_DIRECTORY') reason = '未找到运行器目录，请重新连接 SSH。'
@@ -548,9 +543,56 @@ function kitReceipt(stderr) {
     {kitReceipt:true,diagnostic:stderr ? decodeStderr(stderr) : ''})
 }
 
+// Only send the trusted downloader and the plugin's pin over the authenticated
+// channel. Windows fetches the files as data and publishes a verified directory.
+async function fetchOnWindows(run,target,runner,kit,signal,report,note) {
+  const pin=JSON.parse(await readFile(new URL('./windows-update.json',import.meta.url),'utf8'))
+  const failed=online=>Object.assign(new Error('Windows HTTPS'),{online})
+  if(pin.version!==kit.version||pin.manifestHash!==kit.manifestHash||!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(pin.commit))
+    throw failed('INDEX')
+  const cmd=command(`
+${streamGuard}
+$dir = ${literalDirectory(runner.path)}
+$node = Join-Path $dir 'node.exe'
+CheckPath $node
+$start = [Diagnostics.ProcessStartInfo]::new()
+$start.UseShellExecute = $false
+$start.FileName = $node
+$start.Arguments = '--input-type=module -'
+$start.WorkingDirectory = $dir
+$child = [Diagnostics.Process]::Start($start)
+$child.WaitForExit()
+exit $child.ExitCode
+`)
+  const source=`${helperFiles}
+${githubSource}
+try {
+  await githubSource(${JSON.stringify({version:kit.version,commit:pin.commit,manifestHash:kit.manifestHash})},
+    process.cwd(),AbortSignal.timeout(50000),(count,size)=>console.log('DSH_FETCH',count,size))
+  console.log('DSH_FETCH_OK')
+} catch(e) {
+  console.log('DSH_FETCH_FAILED',/^(INDEX|HTTP|MANIFEST|VERSION|SIZE|PATH|CONFLICT)$/.test(e.message)
+    ? e.message : ['EACCES','EPERM','ENOSPC','EEXIST'].includes(e.code)?'IO':e.name==='TimeoutError'?'TIMEOUT':'NETWORK')
+}
+`
+  note('[HTTPS] raw.githubusercontent.com · '+pin.commit.slice(0,12)+' · 等待 Windows 下载并核对清单。')
+  const observe=observeLines(line=>{
+    const m=/^DSH_FETCH (\d{1,2}) (\d{1,8})$/.exec(line)
+    if(!m)return
+    note('[HTTPS] 已下载 '+m[1]+' 个文件，共 '+m[2]+' 字节。')
+    report?.('helperDownload',{files:+m[1],bytes:+m[2]})
+  })
+  const {stdout,stderr}=await run(target,cmd,source,signal,62000,65536,observe)
+  const last=stdout.toString().trim().split(/\r?\n/).at(-1)
+  const error=/^DSH_FETCH_FAILED (INDEX|HTTP|MANIFEST|VERSION|SIZE|PATH|CONFLICT|IO|TIMEOUT|NETWORK)$/.exec(last)
+  if(error)throw failed(error[1])
+  if(last!=='DSH_FETCH_OK')throw kitReceipt(stderr)
+  note('[HTTPS] Windows 已确认文件与配套清单一致。')
+}
+
 // Prepare only the matching helper distribution under the already verified
 // runner directory. Nothing here runs the installer or changes Windows ACLs.
-export async function prepareDesktopKit(target, runner, signal, report, run = runSSH, idleMs = 25000) {
+export async function prepareDesktopKit(target, runner, signal, report, run = runSSH, upload = sendSftp) {
   const started = performance.now()
   const log = ['[目标版本] ' + kitVersion]
   const note = text => log.push('[' + ((performance.now()-started)/1000).toFixed(1) + ' 秒] ' + text)
@@ -566,6 +608,8 @@ export async function prepareDesktopKit(target, runner, signal, report, run = ru
     note('[阶段] ' + kitStages[next])
     report?.(progress,fields)
   }
+  const validDir = dir => win32.normalize(dir) === dir && !/[\x00-\x1f"<>|&%`$!^]/.test(dir) &&
+    (runner.path === userPath ? /^[a-z]:\\.+\\DshVM\\runtime$/i.test(dir) : win32.relative(runner.path,dir)==='')
   const inspect = async () => {
     signal.throwIfAborted()
     const source = `& {
@@ -597,13 +641,19 @@ try {
     if (!(Test-Path -LiteralPath $zip)) {
       $part = $zip + '.part'
       CheckPath $part
-      if (!(Test-Path -LiteralPath $part)) { Write-Output 'DSH_KIT_MISSING'; return }
+      $base = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($dir))
+      if (!(Test-Path -LiteralPath $part)) { Write-Output "DSH_KIT_MISSING $base"; return }
       $item = Get-Item -LiteralPath $part -Force
       if ($item.PSIsContainer -or $item.Length -gt ${kit.bytes.length}) { throw 'DSH_CONFLICT' }
       $stream = [IO.File]::OpenRead($part)
-      try { Write-Output ("DSH_KIT_PART " + $stream.Length + " " + (StreamHash $stream)) }
-      finally { $stream.Dispose() }
-      return
+      try {
+        $size = $stream.Length
+        $prefix = StreamHash $stream
+      } finally { $stream.Dispose() }
+      if ($size -lt ${kit.bytes.length}) { Write-Output "DSH_KIT_PART $size $prefix $base"; return }
+      if ($size -ne ${kit.bytes.length} -or $prefix -ne '${kit.sha256}') { throw 'DSH_CONFLICT' }
+      $phase = 'publish'
+      [IO.File]::Move($part,$zip)
     }
     $tmp = Join-Path $dir ('desktop-part-' + [guid]::NewGuid().ToString('N'))
     $phase = 'checksum'
@@ -634,14 +684,18 @@ try {
     const lines = stdout.toString().trim().split(/\r?\n/)
     if (localVersion(lines[0])) lines.shift()
     const response = lines.join('\n')
-    if (response === 'DSH_KIT_MISSING') return {offset:0}
-    const part = /^DSH_KIT_PART (\d{1,9}) ([0-9a-fA-F]{64})$/.exec(response)
+    const part = /^DSH_KIT_(?:MISSING|PART (\d{1,9}) ([0-9a-fA-F]{64})) ([a-zA-Z0-9+/]+=*)$/.exec(response)
     if (part) {
-      const offset = Number(part[1]), prefix = part[2].toLowerCase()
-      note('[复核] 找到续传文件 ' + offset + ' / ' + kit.bytes.length + ' 字节。')
-      if (offset > kit.bytes.length || sha256(kit.bytes.subarray(0,offset)) !== prefix)
-        throw Object.assign(new Error('Invalid ZIP prefix'), {kitConflict:true})
-      return {offset,prefix}
+      const dir=Buffer.from(part[3],'base64').toString('utf8')
+      if (!validDir(dir) || win32.join(dir,leaf,'Install-Desktop.cmd').length>255)
+        throw new Error('Invalid helper path')
+      const offset=Number(part[1]??0), prefix=part[2]?.toLowerCase()
+      if(prefix) {
+        note('[复核] 找到续传文件 ' + offset + ' / ' + kit.bytes.length + ' 字节。')
+        if (offset >= kit.bytes.length || sha256(kit.bytes.subarray(0,offset)) !== prefix)
+          throw Object.assign(new Error('Invalid ZIP prefix'), {kitConflict:true})
+      }
+      return {offset,prefix,dir}
     }
     const match = /^DSH_KIT_READY ([a-zA-Z0-9+/]+=*)$/.exec(response)
     if (!match) throw kitReceipt(stderr)
@@ -649,12 +703,12 @@ try {
     const path = Buffer.from(match[1],'base64').toString('utf8')
     const parent = win32.dirname(win32.dirname(path))
     if (path.length>255 || /[\x00-\x1f"<>|&%`$!^]/.test(path) || win32.normalize(path)!==path ||
-        (runner.path === userPath ? !/^[a-z]:\\.+\\DshVM\\runtime$/i.test(parent) : win32.relative(runner.path,parent)!=='') ||
+        !validDir(parent) ||
         path !== win32.join(parent,leaf,'Install-Desktop.cmd')) throw new Error('Invalid helper path')
     return {path}
   }
 
-  let uploaded = false
+  let usedSftp=false,usedHttps=false
   for (let attempt = 1; ; attempt++) {
     try {
       signal.throwIfAborted()
@@ -667,36 +721,48 @@ try {
         note('[续传文件] ' + archive + '.part')
       }
       begin('probe','helperProbe')
-      const plan = await inspect()
+      let plan = await inspect()
       let path = plan.path
-      if (!path) {
+      if (!path && !usedSftp) {
         signal.throwIfAborted()
-        const {offset,prefix} = plan
-        const total = kit.bytes.length
-        const blocks = Math.ceil((total-offset) / kitBlockSize)
-        note(prefix ? '[续传] 前 ' + offset + ' 字节 SHA-256 一致。' : '未找到配套文件。')
-        phase = 'upload'
-        note('[阶段] ' + kitStages.upload + '，第 ' + attempt + ' 次尝试，每块 ' + kitBlockSize/1024 +
-          ' KiB，本次需传 ' + blocks + ' 块，等待回执上限 ' + idleMs/1000 + ' 秒。')
-        uploaded = true
-        await uploadBlocks(run,target,runner.path,kit.bytes,{
-          offset, prefix, signal, archive, retry:attempt > 1, idleMs, note,
-          report(stage, info) {
-            if (stage === 'helperChecksum' && phase !== 'checksum') {
-              phase = 'checksum'
-              note('[阶段] 校验 ZIP 摘要并保存。')
-            }
-            report?.(stage,info)
-          }
-        })
-        note('Windows 已确认 ZIP 写入并通过摘要校验。')
-        begin('extract','helperVerify',{file:archive,bytes:total,total})
-        path = (await inspect()).path
-        if (!path) throw kitReceipt()
+        const {offset,prefix,dir}=plan
+        const total=kit.bytes.length
+        const blocks=Math.ceil((total-offset)/sftpBlockSize)
+        note(prefix ? '[续传] 前 '+offset+' 字节 SHA-256 一致。' : '未找到配套文件。')
+        const progress=bytes=>({file:archive,bytes,total,offset,blocks,block:Math.ceil((bytes-offset)/sftpBlockSize)})
+        begin('upload','helperTransfer',progress(offset))
+        usedSftp=true
+        let confirmed=offset
+        try {
+          await upload(target,win32.join(dir,archive+'.part'),kit.bytes,offset,!!prefix,signal,bytes=>{
+            confirmed=bytes
+            const state=progress(bytes)
+            report?.('helperTransfer',state)
+            note('[SFTP] 第 '+state.block+'/'+blocks+' 块，Windows 已确认 '+bytes+' / '+total+' 字节。')
+          })
+          begin('checksum','helperChecksum',progress(total))
+        } catch(err) {
+          signal.throwIfAborted()
+          if(err.loginMethods||err.unknownKey)throw err
+          note('[SFTP] '+(err.sftpReason||'传输失败')+'，已确认 '+confirmed+' / '+total+' 字节。复查后决定是否切换。')
+          begin('probe','helperProbe')
+        }
+        plan=await inspect()
+        path=plan.path
       }
+      if (!path && !usedHttps) {
+        signal.throwIfAborted()
+        note('[自动切换] SFTP 未完成，保留断点，改由 Windows 直接下载。')
+        begin('https','helperDownload')
+        usedHttps=true
+        await fetchOnWindows(run,target,runner,kit,signal,report,note)
+        begin('verify','helperVerify')
+        path=(await inspect()).path
+      }
+      if (!path) throw kitReceipt()
       signal.throwIfAborted()
       note('助手文件和安装入口校验通过。')
-      return {state:'ready',path,version:kit.version,reused:!uploaded,sshInstall,diagnostic:log.join('\n')}
+      return {state:'ready',path,version:kit.version,reused:!usedSftp&&!usedHttps,sshInstall,diagnostic:log.join('\n')}
     } catch (err) {
       if (signal.aborted && signal.reason?.name !== 'TimeoutError') signal.throwIfAborted()
       const issue = kitIssue(err,phase,signal.aborted)
@@ -887,43 +953,29 @@ async function step(run, t, stage, cmd, input, signal, total, onOutput) {
 
 // A frame consists of a 32-bit little-endian length and one independent
 // gzip member. Limit outstanding data by Windows receipts, not pipe capacity.
-async function uploadBlocks(run, target, path, bytes, { offset, prefix, signal, report, retry, idleMs, alternate, archive, note }) {
-  const total = bytes.length, kit = !!archive
-  const file = archive || 'node.exe'
-  const size = kit ? kitBlockSize : blockSize
-  const cmd = blockCommand(path, sha256(bytes), total, {offset, prefix, alternate, archive})
+async function uploadRuntime(run, target, path, bytes, offset, prefix, signal, report, retry, idleMs, alternate) {
+  const file = 'node.exe', total = bytes.length
+  const cmd = nodeCommand(path, sha256(bytes), total, offset, prefix, alternate)
   const stop = new AbortController()
   const combined = AbortSignal.any([signal, stop.signal])
   let sent = offset, written = offset, stream, timer, ready = false, finished = false
-  const blocks = Math.ceil((total - offset) / size)
-  const confirmed = () => Math.ceil((written - offset) / size)
-  const waiting = () => !ready ? '等待 Windows 接收端就绪' : written === total
-    ? '等待完整 ZIP 校验和保存回执' : '等待第 ' + (confirmed() + 1) + '/' + blocks + ' 块写入确认'
-  function update() {
-    if (!kit) return report?.(written === total ? 'verify' : 'upload', { file, bytes: written, total, offset, alternate })
-    report?.(written === total ? 'helperChecksum' : 'helperTransfer',
-      { file, bytes:written, total, offset, block:confirmed(), blocks, ready, attempt:retry ? 2 : 1 })
-  }
+  const update = () => report?.(written === total ? 'verify' : 'upload', { file, bytes: written, total, offset, alternate })
   const watch = (delay = idleMs) => {
     clearTimeout(timer)
     timer = setTimeout(() => {
-      const error = kit
-        ? Object.assign(new Error(waiting() + '超时（' + delay / 1000 + ' 秒）。'), {kitStall:true})
-        : errorWithDiagnostic('上传 node.exe 时长时间没有收到写入确认，已暂停传输。',
-          '[阶段] 上传 node.exe\n[进度] 等待 ' + delay / 1000 + ' 秒，Windows 已确认 ' +
-          written + ' / ' + total + ' 字节，本次交给 SSH ' + (sent - offset) + ' 字节（解压后）')
+      const error = errorWithDiagnostic('上传 node.exe 时长时间没有收到写入确认，已暂停传输。',
+        '[阶段] 上传 node.exe\n[进度] 等待 ' + delay / 1000 + ' 秒，Windows 已确认 ' +
+        written + ' / ' + total + ' 字节，本次交给 SSH ' + (sent - offset) + ' 字节（解压后）')
       error.recheck = ready
       error.sshSession = ready
       stop.abort(error)
     }, delay)
   }
   function pump() {
-    if (!stream || combined.aborted || finished || stream.destroyed || stream.writableEnded || (kit && !ready)) return
-    // Keep the runtime pipeline. For ZIPs, even the first frame waits for
-    // READY and there is never more than one unacknowledged frame.
-    const limit = kit || written === offset ? 1 : retry ? 2 : 4
-    while (sent < total && sent - written < limit * size) {
-      const end = Math.min(sent + size, total)
+    if (!stream || combined.aborted || finished || stream.destroyed || stream.writableEnded) return
+    const limit = written === offset ? 1 : retry ? 2 : 4
+    while (sent < total && sent - written < limit * blockSize) {
+      const end = Math.min(sent + blockSize, total)
       const zipped = gzipSync(bytes.subarray(sent, end), { level: 1 })
       const frame = Buffer.allocUnsafe(4 + zipped.length)
       frame.writeUInt32LE(zipped.length)
@@ -939,40 +991,25 @@ async function uploadBlocks(run, target, path, bytes, { offset, prefix, signal, 
     if (line === 'DSH_READY' && !ready) {
       ready = true
       watch()
-      if (kit) {
-        note('Windows 接收端已就绪。')
-        update()
-        pump()
-      }
       return
     }
     const count = Number(/^DSH_BYTES ([0-9]{1,9})$/.exec(line)?.[1])
-    if (ready && count > written && count <= sent && count === Math.min(written + size, total)) {
+    if (count > written && count <= sent && count === Math.min(written + blockSize, total)) {
       written = count
       watch()
-      if (kit) note('[写入] 本次第 ' + confirmed() + '/' + blocks + ' 块，Windows 已确认 ' + written + ' / ' + total + ' 字节。')
       update()
       pump()
     }
   })
   update()
-  watch(kit ? idleMs : 60000)
+  // Allow the SSH handshake and prefix verification to complete before
+  // switching to the shorter inter-block deadline.
+  watch(60000)
   try {
-    const result = kit ? await run(target,cmd,input,combined,0,65536,receive) : undefined
-    const reply = kit ? result.stdout.toString().trim() : await step(run,target,file,cmd,input,combined,total,receive)
+    const reply = await step(run, target, file, cmd, input, combined, total, receive)
     combined.throwIfAborted()
-    const lines = reply.split(/\r?\n/)
-    if (written !== total || !ready || lines.length !== blocks + 2 || lines[0] !== 'DSH_READY' ||
-        lines.at(-1) !== 'DSH_INSTALLED' ||
-        lines.slice(1,-1).some((line,i) => line !== 'DSH_BYTES ' + Math.min(total,offset+(i+1)*size))) {
-      if (kit) throw kitReceipt(result.stderr)
+    if (written !== total || !ready || !/^DSH_READY\r?\n(?:DSH_BYTES [0-9]{1,9}\r?\n)*DSH_INSTALLED$/.test(reply))
       throw new Error('未确认运行器文件写入结果，请重新连接。')
-    }
-  } catch (error) {
-    if (kit) note('[中断] ' + waiting() + '。已确认 ' + written + ' / ' + total +
-      ' 字节，本次交给 SSH ' + (sent-offset) + ' 字节（按 ZIP 内容计）。')
-    combined.throwIfAborted()
-    throw error
   } finally {
     finished = true
     clearTimeout(timer)
@@ -1007,7 +1044,7 @@ export function createTransport(home, { run = runSSH, getRuntime = runtime, idle
         const offset = Number(count ?? 0), prefix = hash?.toLowerCase()
         if (prefix && (offset > bytes.length || sha256(bytes.subarray(0, offset)) !== prefix))
           throw new Error('运行器目录中的 node.exe 续传文件校验失败，原文件已保留。请更换空目录。')
-        await uploadBlocks(run, target, path, bytes, { offset, prefix, signal, report, retry, idleMs, alternate:!!slot })
+        await uploadRuntime(run, target, path, bytes, offset, prefix, signal, report, retry, idleMs, !!slot)
         continue
       }
       const file = files[i], bytes = scripts[i - 1]

@@ -6,7 +6,11 @@
 
 版本以 `package.json` 为准。核对中英文 README、更新记录和部署教程中的版本与文件名。检查截图仅含示例值。
 
-## 2. 测试和打包
+## 2. 准备在线更新信息
+
+从 `0.2.2-beta.7` 起，先把版本号和本版 Windows 助手所需的全部源码提交到本地 Git，再在仓库根目录运行 `node scripts/pin-desktop.mjs`。脚本从该提交重建文件清单并与工作树比较，生成 `windows-update.json`。把它随下一次提交推送到 main。保留清单引用的提交，避免压缩或改写该提交。若变更了 Windows 包内容，需要重新提交来源并刷新清单。检查、下载与验证都不依赖 GitHub Release。
+
+## 3. 测试和打包
 
 建议使用 Node.js 24 及 Python 3.9 或以上。按[测试清单](testing.md)配置本地开发环境。在 Windows 上可将 `python3` 换成 `python`。
 
@@ -21,7 +25,7 @@ sha256sum -c SHA256SUMS
 
 在隔离的 dsh Web profile 里加载新 TGZ，核对左侧栏及保存主机功能。在 Windows 端使用同版本 ZIP，按[部署指南](setup.md)和测试清单记录实机结果。在发布正文注明尚未验证的场景。
 
-## 3. GitHub 预发布
+## 4. 可选的 GitHub 预发布
 
 1. 只提交仓库源码。确认根目录包含 `package.json`、`LICENSE` 和 `.github/`，不包含本机凭据、主机清单、测试目录和安装包。
 2. 在 GitHub 仓库的 About 中添加 `dsh-plugin` 主题。版本标签应指向打包所用源码的提交，避免重新使用已发布的标签。

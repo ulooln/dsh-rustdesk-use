@@ -171,9 +171,10 @@ window.__ModuleLoader__.load({
       launch: [4, '正在启动 Windows 运行器', '等待运行器返回主机信息和工作区。'],
       helperBuild: [5, '正在生成桌面助手安装包'],
       helperProbe: [5, '正在检查桌面助手', '核对配套版本、安装文件和可续传的位置。'],
-      helperRetry: [5, '正在复查助手 ZIP', '校验已写入的内容后自动续传。'],
-      helperChecksum: [5, '正在校验并保存助手 ZIP', '等待 Windows 确认完整文件的 SHA-256。'],
-      helperVerify: [5, '正在解包并校验桌面助手', '完成后请在桌面账户中确认安装。']
+      helperRetry: [5, '正在复查助手文件', '检查已写入的内容和配套版本。'],
+      helperDownload: [5, 'Windows 正在通过 HTTPS 下载助手', 'SFTP 未完成，已切换到 GitHub 指定提交。下载后校验文件清单。'],
+      helperChecksum: [5, '正在校验并解压助手 ZIP', '等待 Windows 确认 ZIP 和配套文件的 SHA-256。'],
+      helperVerify: [5, '正在核验下载的助手文件', '完成后请在桌面账户中确认安装。']
     }
     function amount(bytes, total) {
       if (total >= 1048576 && bytes > 0 && bytes < 1048576)
@@ -218,12 +219,12 @@ window.__ModuleLoader__.load({
       const manual = action === 'checkKit'
       const fallback = manual ? 'helperProbe' : action === 'auto' ? 'tunnel' : action === 'trust' ? 'trust'
         : action === 'repairKeys' ? 'repairKeys' : action === 'login' || action === 'adminLogin' ? 'login' : 'ssh'
-      const { stage = fallback, file, bytes, total, offset, retry, attempt, full, alternate, block, blocks, ready } = sample || {}
+      const { stage = fallback, file, bytes, total, offset, retry, attempt, full, alternate, block, blocks, files } = sample || {}
       const elapsed = Math.floor(((sample?.elapsed || 0) + Math.max(0, now - (sample?.at ?? since.current))) / 1000)
       const quiet = sample ? Math.floor((sample.quiet + Math.max(0, now - sample.at)) / 1000) : 0
       const duration = Math.floor(elapsed / 60) + ' 分 ' + String(elapsed % 60).padStart(2, '0') + ' 秒'
       const [current, title, info] = stage === 'download' ? [file === 'rdcli' ? 0 : 3, '正在下载 ' + file]
-        : stage === 'helperTransfer' ? [5, offset ? '正在续传助手 ZIP' : '正在上传助手 ZIP']
+        : stage === 'helperTransfer' ? [5, offset ? 'SFTP 正在续传助手 ZIP' : 'SFTP 正在上传助手 ZIP']
         : stage === 'upload' ? [3, (offset ? '正在续传 ' : '正在上传 ') + file] : phases[stage] || phases[fallback]
       const labels = current === 5 ? [...steps, '助手'] : steps
       const kit = stage === 'helperTransfer' || stage === 'helperChecksum'
@@ -233,7 +234,7 @@ window.__ModuleLoader__.load({
         ? Math.floor(10000 * bytes / total) / 100 : Math.floor(100 * bytes / total)) : undefined
       const count = stage === 'download' ? 'Linux 已下载 ' + amount(bytes, total)
         : stage === 'windowsDownload' ? 'Windows 已下载 ' + amount(bytes, total)
-        : stage === 'helperVerify' && measured ? 'ZIP 已校验 ' + amount(total)
+        : stage === 'helperDownload' && files ? '已下载 ' + files + ' 个文件，共 ' + amount(bytes)
         : kit ? 'Windows 已确认 ' + amount(bytes, total)
         : script ? null : stage === 'upload' || stage === 'verify' ? 'Windows 已写入 ' + amount(bytes, total) : null
       return box('connecting',
@@ -250,8 +251,7 @@ window.__ModuleLoader__.load({
             h('span', { style: measured ? { width: (100 * bytes / total) + '%' } : undefined })),
           count && box('line', count, stage === 'upload' && hint('解压后'),
             kit && blocks > 0 && hint('本次已写入 ' + block + ' / ' + blocks + ' 块')),
-          stage === 'helperTransfer' && hint(!ready ? '等待 Windows 接收端就绪。' :
-            '等待第 ' + (block + 1) + ' 块写入确认。'),
+          stage === 'helperTransfer' && hint(block < blocks ? '等待第 ' + (block + 1) + ' 块写入确认。' : '等待 SFTP 保存。'),
           kit && offset > 0 && hint('已核对前 ' + amount(offset) + '，只补传缺失内容。'),
           stage === 'windowsDownload' && hint(attempt
             ? '下载中断后正在重试（' + attempt + '/3），完成后会核对 SHA-256。'
@@ -267,7 +267,7 @@ window.__ModuleLoader__.load({
         unavailable ? hint('暂时无法刷新进度，正在重试。连接请求仍在等待结果。')
           : quiet >= 15 && hint('已 ' + quiet + ' 秒没有新进度。' +
             (stage === 'windowsDownload' && !(attempt >= 3) ? '读取超时后会自动重试。'
-              : kit && attempt === 1 ? '连续 25 秒未收到回执时，将自动复查一次。'
+              : stage === 'helperTransfer' ? 'SFTP 超时后将复查文件，必要时由 Windows 直接下载。'
               : stage === 'upload' && !script && bytes > offset && !retry
               ? '连续 30 秒未收到写入确认时，将自动复查并续传一次。' : '仍在等待响应。')))
     }
@@ -574,7 +574,7 @@ window.__ModuleLoader__.load({
         : 'Linux 准备 node.exe，通过 SSH 分块上传并支持续传。测试机无需联网下载。'),
       h('label',{className:'line'},h('input',{type:'checkbox',checked:draft.desktopSetup!==false,
         onChange:e=>update({desktopSetup:e.target.checked}),style:{minHeight:0,width:'auto'}}),'连接时自动准备桌面助手'),
-      hint('将配套版本备到 Windows 运行器目录。桌面账户需已有读取权限。只使用 SSH 通道可以关闭。'),
+      hint('优先用 SFTP，传输失败时 Windows 将从 GitHub 直接下载并校验。桌面账户需已有读取权限。只使用 SSH 通道可以关闭。'),
       field('Linux SSH 私钥路径', 'identityFile', '/home/dev/.ssh/dsh_win11'),
       field('Linux 文件交换目录', 'exchangeDir', '/home/dev/project/vm-exchange'),
       hint('请预先建立交换目录。首次连接可使用 Windows 账户密码自动配置登录密钥。已有密钥可在上方填写路径。'))),
@@ -679,7 +679,7 @@ window.__ModuleLoader__.load({
           sshInstall && sshInstall.source !== 'same' && hint((sshInstall.source === 'manual' ?
             '该账户尚未设置更新目录。' : '该账户的更新目录与本次运行器目录不同。') + '请使用本次安装入口确认新的更新目录。'),
           failed && h('small',{className:'warn',role:'status'},setup.message),
-          failed && !desktop?.connected && hint('已有助手仍可按 P 配对。若弹窗显示「重新安装」且版本相同，请取消并重试准备。'),
+          failed && !desktop?.connected && hint('已有助手仍可按 P 配对。助手 beta.7 起可在空闲时按 U 独立联网检查更新。旧版可用下方手动 ZIP。'),
           setup?.diagnostic && h('details',{className:'log'},
             h('summary',null,failed ? '查看助手错误日志（已脱敏）' : '查看助手准备日志（已脱敏）'),
             h('pre',null,setup.diagnostic)),
@@ -688,7 +688,7 @@ window.__ModuleLoader__.load({
             h('code',{'aria-label':'助手安装入口'},'"'+setup.path+'"'),
             box('line',button('复制安装入口',async()=>setCopied(await copy('"'+setup.path+'"','已复制。')),{disabled:!!busy}),
               copied && hint(copied)),
-            hint((setup.reused ? '已复用校验过的文件。' : '安装包已校验并解包。')+'助手在桌面解锁且空闲时提示新版。等待配对或已连接时，按 D 断开后再检查。支持 U 的助手可按 U 重试。'),
+            hint((setup.reused ? '已复用校验过的文件。' : '安装文件已准备并校验。')+'助手在桌面解锁且空闲时提示新版。等待配对或已连接时，按 D 断开后再检查。支持 U 的助手可按 U 重试。'),
             hint('若桌面账户看不到入口，请核对运行器目录的读取权限。')),
           setup && (failed || (!installed && !newer)) && button(failed?'重试准备助手':'重新检查助手',
             ()=>run('checkKit',{revision,scope}),{disabled}),
