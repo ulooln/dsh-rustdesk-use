@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { gunzipSync } from 'node:zlib'
 import { availableUpdate, newerHelper, updateChecks } from '../desktop-helper.mjs'
 import { desktopKit } from '../desktop-kit.mjs'
 import { sha256 } from '../wire.mjs'
@@ -55,6 +56,65 @@ test('old sidebar requests cannot start a legacy installation',async t=>{
   assert.deepEqual(calls,['open','open','open'])
 })
 
+function localKitReceiver(dir, {localApp=join(dir,'AppData','Local'), interrupt=false}={}) {
+  const env={...process.env,USERPROFILE:dir,HOME:dir,LOCALAPPDATA:localApp}
+  // Use Windows PowerShell's own modules even when Node was launched by pwsh 7.
+  for(const key of Object.keys(env)) if(key.toLowerCase()==='psmodulepath') delete env[key]
+  const transfers=[]
+  const run=async(t,cmd,input,signal,timeout,limit,emit)=>new Promise((resolve,reject)=>{
+    const child=execFile(process.env.ComSpec,['/d','/c',cmd],{cwd:dir,
+      env,encoding:'buffer',windowsHide:true,timeout:15000,signal},
+      (err,stdout,stderr)=>err?reject(new Error(stderr.toString()+' '+stdout.toString())):resolve({stdout,stderr}))
+    child.stdin.on('error',()=>{})
+    if (emit) child.stdout.on('data',emit)
+    if (typeof input!=='function') return child.stdin.end(input)
+    const chunks=[]
+    transfers.push(chunks)
+    input({
+      get writableEnded(){return child.stdin.writableEnded},
+      write(frame) {
+        chunks.push(gunzipSync(frame.subarray(4)))
+        if (interrupt && transfers.length===1) child.stdin.end(frame)
+        else child.stdin.write(frame)
+      },
+      end(){child.stdin.end()}
+    })
+  })
+  return {env,run,transfers}
+}
+
+test('Windows resumes the real ZIP after EOF, finalizes a complete partial, and leaves corrupt data untouched',
+  {skip:process.platform!=='win32',timeout:65000},async()=>{
+    const dir=await home(), path=join(dir,'测试 runtime')
+    await mkdir(path)
+    const kit=await desktopKit()
+    const zip=join(path,'desktop-'+kit.manifestHash.slice(0,24)+'.zip')
+    const part=zip+'.part'
+    const {run,transfers}=localKitReceiver(dir,{interrupt:true})
+    const prepare=()=>deploy.prepareDesktopKit(profile,{path},signal,undefined,run)
+    const bad=Buffer.from('corrupt')
+    await writeFile(part,bad)
+    await assert.rejects(prepare(),e=>/续传文件长度或摘要/.test(e.kitFailure.message))
+    assert.deepEqual(await readFile(part),bad)
+    assert.equal(transfers.length,0)
+    await writeFile(part,Buffer.alloc(0))
+    const result=await prepare()
+    assert.match(result.diagnostic,/DSH_INCOMPLETE/)
+    assert.match(result.diagnostic,/自动重试[\s\S]*前 16384 字节 SHA-256 一致/)
+    assert.equal(transfers.length,2)
+    assert.equal(transfers[0].length,1)
+    assert.deepEqual(Buffer.concat(transfers[1]),kit.bytes.subarray(16384))
+    assert.deepEqual(await readFile(zip),kit.bytes)
+    await assert.rejects(readFile(part),{code:'ENOENT'})
+    const other=join(dir,'complete')
+    await mkdir(other)
+    await writeFile(join(other,basename(part)),kit.bytes)
+    const done=await deploy.prepareDesktopKit(profile,{path:other},signal,undefined,run)
+    assert.equal(transfers[2].length,0)
+    assert.equal(done.state,'ready')
+    assert.deepEqual(await readFile(join(other,basename(zip))),kit.bytes)
+  })
+
 test('Windows prepares a verified installer alongside the runner without running it, reuses it and preserves conflicts',
   {skip:process.platform!=='win32',timeout:65000},async()=>{
     const dir=await home()
@@ -67,20 +127,12 @@ test('Windows prepares a verified installer alongside the runner without running
     await writeFile(join(app,'package.json'),JSON.stringify({name:'dsh-rustdesk-use',version:'0.2.2-beta.1'}))
     await writeFile(join(app,'desktop-helper.mjs'),'// installed')
     await writeFile(join(app,'update-source.txt'),join(dir,'previous'))
-    const env={...process.env,USERPROFILE:dir,HOME:dir,LOCALAPPDATA:localApp}
-    // Use Windows PowerShell's own modules even when Node was launched by pwsh 7.
-    for(const key of Object.keys(env)) if(key.toLowerCase()==='psmodulepath') delete env[key]
-    let uploads=0
-    const run=async(t,cmd,input,signal)=>new Promise((resolve,reject)=>{
-      if (Buffer.isBuffer(input)) uploads++
-      const child=execFile(process.env.ComSpec,['/d','/c',cmd],{cwd:dir,
-        env,encoding:'buffer',windowsHide:true,timeout:15000,signal},
-        (err,stdout,stderr)=>err?reject(new Error(stderr.toString()+' '+stdout.toString())):resolve({stdout,stderr}))
-      child.stdin.on('error',()=>{})
-      child.stdin.end(input)
-    })
-    const phases=[]
-    const prepare=()=>deploy.prepareDesktopKit(host,{path},signal,s=>phases.push(s),run)
+    const {env,run,transfers}=localKitReceiver(dir,{localApp})
+    const phases=[], samples=[]
+    const prepare=()=>deploy.prepareDesktopKit(host,{path},signal,(s,info)=>{
+      if (phases.at(-1)!==s) phases.push(s)
+      if (info) samples.push({stage:s,...info})
+    },run)
     const first=await prepare()
     assert.equal(first.reused,false)
     assert.deepEqual(first.sshInstall,{version:'0.2.2-beta.1',source:'other'})
@@ -88,12 +140,18 @@ test('Windows prepares a verified installer alongside the runner without running
     assert.equal(first.state,'ready')
     assert.equal(dirname(dirname(first.path)),path)
     assert.equal(basename(first.path),'Install-Desktop.cmd')
-    assert.deepEqual(phases,['helperBuild','helperProbe','helperTransfer','helperVerify'])
+    assert.deepEqual(phases,['helperBuild','helperProbe','helperTransfer','helperChecksum','helperVerify'])
+    const kit=await desktopKit()
+    assert.equal(samples[0].bytes,0)
+    assert.equal(samples.at(-1).bytes,kit.bytes.length)
+    assert.equal(samples.findLast(e=>e.stage==='helperChecksum').block,Math.ceil(kit.bytes.length/16384))
+    assert.match(first.diagnostic,/第 1\/\d+ 块，Windows 已确认 16384/)
+    assert.deepEqual(await readFile(dirname(first.path)+'.zip'),kit.bytes)
     await writeFile(join(app,'update-source.txt'),path)
     const checked=await prepare()
     assert.equal(checked.reused,true)
     assert.equal(checked.sshInstall.source,'same')
-    assert.equal(uploads,1)
+    assert.equal(transfers.length,1)
     const folder=dirname(first.path)
     const embedded=await readFile(join(folder,'desktop-helper.mjs'),'utf8')
     const source=await readFile(new URL('../desktop-window.cs',import.meta.url),'utf8')
@@ -125,7 +183,7 @@ test('Windows prepares a verified installer alongside the runner without running
       return true
     })
     assert.equal(await readFile(script,'utf8'),'local change')
-    assert.equal(uploads,1)
+    assert.equal(transfers.length,1)
   })
 
 test('desktop updates order prereleases numerically and ignore equal, older and invalid versions',()=>{
@@ -152,6 +210,8 @@ test('only matching manifests in managed folders are offered, newest first',asyn
 test('connection publishes installer status to the panel, respects opt-out and isolates setup failures',async t=>{
   const sessions=new Map([['a',{id:'a',header:{}}]])
   let attempts=0
+  const resume=Promise.withResolvers(), stop=Promise.withResolvers()
+  t.after(()=>stop.resolve())
   const vm=createWorkspace(await home(),{sessions,workspaceRegistry:registry(['a']),
     policyOf:()=>({policy:'never',preset:'danger-full-access',sandbox:'danger-full-access'}),
     async send(t,meta) {assert.equal(meta.op,'open');return {meta:machine,runner}},
@@ -160,11 +220,16 @@ test('connection publishes installer status to the panel, respects opt-out and i
       return {machine:{...machine,user:'desktop',root:'B-root',helperVersion:'0.2.1-beta.2'},
         close:()=>stop.abort(),signal:stop.signal}
     },
-    async prepareKit(t,r,sig) {
+    async prepareKit(t,r,sig,report) {
       attempts++
       assert.equal(r,runner)
       sig.throwIfAborted()
       if(attempts===1 || attempts===3)throw new Error('private debug data')
+      report('helperRetry')
+      report('helperTransfer',{file:'kit.zip',bytes:32768,total:64159,offset:16384,
+        attempt:2,block:1,blocks:3,ready:true,diagnostic:'private debug data'})
+      resume.resolve(report)
+      await stop.promise
       return {state:'ready',path:'test/Install-Desktop.cmd',version:'test'}
     }
   })
@@ -176,7 +241,17 @@ test('connection publishes installer status to the panel, respects opt-out and i
   assert.equal(active.mode,'lite')
   assert.doesNotMatch(JSON.stringify(active.helperSetup),/private debug data/)
   await assert.rejects(ui('checkKit',{scope:'workspace',revision:'stale'}),/刷新/)
-  const status=await ui('checkKit',{scope:'workspace',revision:active.access.revision})
+  const check=ui('checkKit',{scope:'workspace',revision:active.access.revision})
+  const report=await resume.promise
+  const {elapsed,quiet,...progress}=(await ui('progress')).progress
+  assert.deepEqual(progress,{stage:'helperTransfer',file:'kit.zip',bytes:32768,total:64159,offset:16384,
+    block:1,blocks:3,ready:true,attempt:2,retry:true})
+  assert.ok(elapsed>=quiet&&quiet>=0)
+  await assert.rejects(ui('checkKit',{scope:'workspace',revision:active.access.revision}),/刷新/)
+  stop.resolve()
+  const status=await check
+  report('helperTransfer')
+  assert.equal((await ui('progress')).progress,null)
   assert.equal(status.active.helperSetup.state,'ready')
   assert.equal(status.active.access.granted,false)
   assert.equal((await vm.tool('status',{},{agent:{session:sessions.get('a')},signal},{})).helperSetup,undefined)
@@ -196,14 +271,129 @@ test('connection publishes installer status to the panel, respects opt-out and i
   assert.equal(attempts,3)
 })
 
+// A receiver that accepts one frame at a time. Deliver the acknowledgments
+// in fragments to exercise the same streaming parser as OpenSSH.
+function receiveZip(kit,input,emit,offset=0) {
+  const queue=[]
+  let ended=false, stdout=''
+  input({write:frame=>queue.push(frame),end(){ended=true}})
+  assert.equal(queue.length,0)
+  function line(text) {
+    stdout+=text+'\r\n'
+    emit(Buffer.from(text.slice(0,5)))
+    emit(Buffer.from(text.slice(5)+'\r\n'))
+  }
+  line('DSH_READY')
+  while (offset<kit.bytes.length) {
+    assert.equal(queue.length,1)
+    const frame=queue.shift()
+    assert.equal(frame.readUInt32LE(),frame.length-4)
+    const bytes=gunzipSync(frame.subarray(4))
+    assert.deepEqual(bytes,kit.bytes.subarray(offset,offset+16384))
+    offset+=bytes.length
+    line('DSH_BYTES '+offset)
+  }
+  assert.equal(queue.length,0)
+  assert.ok(ended)
+  line('DSH_INSTALLED')
+  return {stdout}
+}
+
+test('ZIP stalls wait for receipts, re-probe disk, and resume past a lost acknowledgment', {timeout:5000},async()=>{
+  const kit=await desktopKit(), bytes=kit.bytes
+  const first=16384, saved=2*first
+  const entry='C:\\Users\\lab\\DshVM\\runtime\\desktop-'+kit.manifestHash.slice(0,24)+'\\Install-Desktop.cmd'
+  const reports=[]
+  let uploads=0,probes=0
+  const run=async(t,cmd,input,sig,timeout,limit,emit)=>{
+    if (typeof input!=='function') {
+      if (++probes===1) return {stdout:'DSH_KIT_MISSING'}
+      if (probes===2) return {stdout:'DSH_KIT_PART '+saved+' '+sha256(bytes.subarray(0,saved))}
+      return {stdout:'DSH_KIT_READY '+Buffer.from(entry).toString('base64')}
+    }
+    assert.equal(timeout,0)
+    if (++uploads===2) return receiveZip(kit,input,emit,saved)
+    const frames=[]
+    input({write:frame=>frames.push(gunzipSync(frame.subarray(4))),end(){}})
+    assert.equal(frames.length,0)
+    emit(Buffer.from('DSH_READY\n'))
+    assert.equal(frames.length,1)
+    emit(Buffer.from('DSH_BYTES 1\nDSH_BYTES 32768\nDSH_BYTES 16'))
+    assert.equal(frames.length,1)
+    emit(Buffer.from('384\r\nDSH_BYTES 16384\n'))
+    assert.equal(frames.length,2)
+    assert.deepEqual(Buffer.concat(frames),bytes.subarray(0,saved))
+    assert.equal(reports.at(-1).bytes,first)
+    return new Promise((resolve,reject)=>sig.addEventListener('abort',()=>reject(new Error('private')),{once:true}))
+  }
+  const result=await deploy.prepareDesktopKit(profile,runner,signal,(stage,fields)=>reports.push({stage,...fields}),run,40)
+  assert.equal(uploads,2)
+  assert.equal(probes,3)
+  assert.match(result.diagnostic,/等待第 2\/\d+ 块写入确认超时/)
+  assert.match(result.diagnostic,/已确认 16384 .*本次交给 SSH 32768/)
+  assert.match(result.diagnostic,/自动重试[\s\S]*前 32768 字节 SHA-256 一致/)
+  assert.doesNotMatch(result.diagnostic,/private/)
+  assert.ok(reports.some(e=>e.stage==='helperRetry'))
+  assert.ok(reports.some(e=>e.attempt===2&&e.bytes===saved&&e.offset===saved&&e.block===0))
+  assert.ok(reports.some(e=>e.stage==='helperChecksum'&&e.bytes===bytes.length&&e.block===e.blocks))
+})
+
+test('ZIP receiver checks its prefix again, never sends on a conflict and fits long paths',async()=>{
+  const kit=await desktopKit()
+  const path='D:\\'+'测'.repeat(177)
+  for (const offset of [kit.bytes.length+1,1234]) {
+    let calls=0
+    const prefix=sha256(kit.bytes.subarray(0,offset))
+    const run=async(t,cmd,input,sig,timeout,limit,emit)=>{
+      if(++calls===1) return {stdout:'DSH_KIT_PART '+offset+' '+prefix}
+      assert.ok(cmd.length<7900)
+      const script=Buffer.from(cmd.split(' ').at(-1),'base64').toString('utf16le')
+      assert.ok(script.includes(prefix))
+      assert.ok(script.indexOf(prefix)<script.indexOf('DSH_READY'))
+      input({write(){assert.fail('sent before receiver validated prefix')}})
+      throw Object.assign(new Error('private'),{diagnostic:'DSH_KIT_ERROR upload DSH_CONFLICT 0x80131501 14'})
+    }
+    await assert.rejects(deploy.prepareDesktopKit(profile,{path},signal,undefined,run),err=>{
+      assert.match(err.kitFailure.message,/续传文件长度或摘要/)
+      assert.doesNotMatch(err.kitFailure.diagnostic,/自动重试|private/)
+      return true
+    })
+    assert.equal(calls,offset>kit.bytes.length?1:2)
+  }
+})
+
+test('ZIP timeout before ready sends no bytes, retries once and never treats a cancellation as a timeout',async()=>{
+  for(const cancel of [false,true]) {
+    const controller=new AbortController()
+    let uploads=0
+    const run=async(t,cmd,input,sig)=>{
+      if(typeof input!=='function')return {stdout:'DSH_KIT_MISSING'}
+      uploads++
+      input({write(){assert.fail('unexpected payload')}})
+      if(cancel)setImmediate(()=>controller.abort())
+      return new Promise((resolve,reject)=>sig.addEventListener('abort',()=>reject(new Error('private')),{once:true}))
+    }
+    await assert.rejects(deploy.prepareDesktopKit(profile,runner,controller.signal,undefined,run,50),err=>{
+      if(cancel)assert.equal(err.name,'AbortError')
+      else {
+        assert.match(err.kitFailure.message,/等待 Windows 接收端就绪超时/)
+        assert.match(err.kitFailure.diagnostic,/本次交给 SSH 0 字节/)
+        assert.doesNotMatch(err.kitFailure.diagnostic,/private/)
+      }
+      return true
+    })
+    assert.equal(uploads,cancel?1:2)
+  }
+})
+
 test('retry after a lost receipt re-probes before uploading and never duplicates a committed package',async()=>{
   const kit=await desktopKit()
   const entry='C:\\Users\\lab\\DshVM\\runtime\\desktop-'+kit.manifestHash.slice(0,24)+'\\Install-Desktop.cmd'
   const ready='DSH_KIT_READY '+Buffer.from(entry).toString('base64')
   for (const committed of [true,false]) {
     const calls=[]
-    const run=async (t,cmd,input)=>{
-      const type=Buffer.isBuffer(input)?'upload':'probe'
+    const run=async (t,cmd,input,sig,timeout,limit,emit)=>{
+      const type=typeof input==='function'?'upload':'probe'
       calls.push(type)
       if (calls.length===1) return {stdout:'DSH_KIT_MISSING'}
       if (calls.length===2) {
@@ -212,7 +402,7 @@ test('retry after a lost receipt re-probes before uploading and never duplicates
           diagnostic:'[SSH] exit code=255\nprivate debug data'})
       }
       if(!committed && calls.length===3) return {stdout:'DSH_KIT_MISSING'}
-      return {stdout:type==='upload'?'DSH_INSTALLED':ready}
+      return type==='upload'?receiveZip(kit,input,emit):{stdout:ready}
     }
     const result=await deploy.prepareDesktopKit(profile,runner,signal,undefined,run)
     assert.equal(result.path,entry)

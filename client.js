@@ -169,10 +169,11 @@ window.__ModuleLoader__.load({
       windowsDownload: [3, 'Windows 正在直接下载 node.exe'],
       verify: [3, '正在校验 node.exe', '等待 Windows 确认完整文件的 SHA-256。'],
       launch: [4, '正在启动 Windows 运行器', '等待运行器返回主机信息和工作区。'],
-      helperBuild: [4, '正在生成桌面助手安装包'],
-      helperProbe: [4, '正在检查桌面助手', '检查配套版本和 Windows 安装文件。'],
-      helperTransfer: [4, '正在传输桌面助手'],
-      helperVerify: [4, '正在解包并校验桌面助手', '完成后请在桌面账户中确认安装。']
+      helperBuild: [5, '正在生成桌面助手安装包'],
+      helperProbe: [5, '正在检查桌面助手', '核对配套版本、安装文件和可续传的位置。'],
+      helperRetry: [5, '正在复查助手 ZIP', '校验已写入的内容后自动续传。'],
+      helperChecksum: [5, '正在校验并保存助手 ZIP', '等待 Windows 确认完整文件的 SHA-256。'],
+      helperVerify: [5, '正在解包并校验桌面助手', '完成后请在桌面账户中确认安装。']
     }
     function amount(bytes, total) {
       if (total >= 1048576 && bytes > 0 && bytes < 1048576)
@@ -190,18 +191,20 @@ window.__ModuleLoader__.load({
         let stopped = false, next, timeout, controller
         const tick = setInterval(() => setNow(performance.now()), 1000)
         async function poll() {
+          let interval = 650
           controller = new AbortController()
           timeout = setTimeout(() => controller.abort(), 4500)
           try {
             const { progress } = await api('progress', sessionId, {}, controller.signal)
             if (stopped) return
             setUnavailable(false)
+            if (progress?.stage === 'helperTransfer' || progress?.stage === 'helperProbe') interval = 250
             if (progress) setSample({ ...progress, at: performance.now() })
             else if (onIdle) { onIdle(); return }
           } catch {
             if (!stopped) setUnavailable(true)
           } finally { clearTimeout(timeout) }
-          if (!stopped) next = setTimeout(poll, 650)
+          if (!stopped) next = setTimeout(poll, interval)
         }
         void poll()
         return () => {
@@ -212,24 +215,30 @@ window.__ModuleLoader__.load({
           clearInterval(tick)
         }
       }, [sessionId, action])
-      const fallback = action === 'auto' ? 'tunnel' : action === 'trust' ? 'trust'
+      const manual = action === 'checkKit'
+      const fallback = manual ? 'helperProbe' : action === 'auto' ? 'tunnel' : action === 'trust' ? 'trust'
         : action === 'repairKeys' ? 'repairKeys' : action === 'login' || action === 'adminLogin' ? 'login' : 'ssh'
-      const { stage = fallback, file, bytes, total, offset, retry, attempt, full, alternate } = sample || {}
+      const { stage = fallback, file, bytes, total, offset, retry, attempt, full, alternate, block, blocks, ready } = sample || {}
       const elapsed = Math.floor(((sample?.elapsed || 0) + Math.max(0, now - (sample?.at ?? since.current))) / 1000)
       const quiet = sample ? Math.floor((sample.quiet + Math.max(0, now - sample.at)) / 1000) : 0
       const duration = Math.floor(elapsed / 60) + ' 分 ' + String(elapsed % 60).padStart(2, '0') + ' 秒'
       const [current, title, info] = stage === 'download' ? [file === 'rdcli' ? 0 : 3, '正在下载 ' + file]
+        : stage === 'helperTransfer' ? [5, offset ? '正在续传助手 ZIP' : '正在上传助手 ZIP']
         : stage === 'upload' ? [3, (offset ? '正在续传 ' : '正在上传 ') + file] : phases[stage] || phases[fallback]
-      const script = stage === 'helperTransfer' || (stage === 'upload' && file !== 'node.exe')
+      const labels = current === 5 ? [...steps, '助手'] : steps
+      const kit = stage === 'helperTransfer' || stage === 'helperChecksum'
+      const script = stage === 'upload' && file !== 'node.exe'
       const measured = !script && Number.isFinite(bytes) && total > 0
       const percent = measured ? (bytes > 0 && bytes * 100 < total
         ? Math.floor(10000 * bytes / total) / 100 : Math.floor(100 * bytes / total)) : undefined
       const count = stage === 'download' ? 'Linux 已下载 ' + amount(bytes, total)
         : stage === 'windowsDownload' ? 'Windows 已下载 ' + amount(bytes, total)
+        : stage === 'helperVerify' && measured ? 'ZIP 已校验 ' + amount(total)
+        : kit ? 'Windows 已确认 ' + amount(bytes, total)
         : script ? null : stage === 'upload' || stage === 'verify' ? 'Windows 已写入 ' + amount(bytes, total) : null
       return box('connecting',
         box('line', h('strong', null, name), h('small', { className: 'push' }, '已用 ' + duration)),
-        h('ol', { className: 'steps', 'aria-label': '连接步骤' }, ...steps.map((label, i) =>
+        !manual && h('ol', { className: 'steps', 'aria-label': '连接步骤' }, ...labels.map((label, i) =>
           h('li', { key: label, className: i < current ? 'done' : i === current ? 'current' : '',
             'aria-current': i === current ? 'step' : undefined },
             h('span', { 'aria-hidden': true }, i < current ? '✓' : i + 1), label))),
@@ -239,7 +248,11 @@ window.__ModuleLoader__.load({
           h('div', { className: 'meter', role: 'progressbar', 'aria-label': title,
             'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': percent, 'aria-valuetext': count || undefined },
             h('span', { style: measured ? { width: (100 * bytes / total) + '%' } : undefined })),
-          count && box('line', count, stage === 'upload' && hint('解压后')),
+          count && box('line', count, stage === 'upload' && hint('解压后'),
+            kit && blocks > 0 && hint('本次已写入 ' + block + ' / ' + blocks + ' 块')),
+          stage === 'helperTransfer' && hint(!ready ? '等待 Windows 接收端就绪。' :
+            '等待第 ' + (block + 1) + ' 块写入确认。'),
+          kit && offset > 0 && hint('已核对前 ' + amount(offset) + '，只补传缺失内容。'),
           stage === 'windowsDownload' && hint(attempt
             ? '下载中断后正在重试（' + attempt + '/3），完成后会核对 SHA-256。'
             : '下载来源为 nodejs.org，完成后会核对 SHA-256。'),
@@ -250,10 +263,11 @@ window.__ModuleLoader__.load({
           info && hint(info),
           stage === 'upload' && offset > 0 && hint('已校验前 ' + amount(offset) + '，只传输剩余部分。'),
           stage === 'upload' && alternate && hint('原续传文件仍被占用，已改用备用文件。'),
-          retry && !offset && stage !== 'retry' && hint('连接曾中断，已触发自动复查。')),
+          retry && !offset && stage !== 'retry' && stage !== 'helperRetry' && hint('连接曾中断，已触发自动复查。')),
         unavailable ? hint('暂时无法刷新进度，正在重试。连接请求仍在等待结果。')
           : quiet >= 15 && hint('已 ' + quiet + ' 秒没有新进度。' +
             (stage === 'windowsDownload' && !(attempt >= 3) ? '读取超时后会自动重试。'
+              : kit && attempt === 1 ? '连续 25 秒未收到回执时，将自动复查一次。'
               : stage === 'upload' && !script && bytes > offset && !retry
               ? '连续 30 秒未收到写入确认时，将自动复查并续传一次。' : '仍在等待响应。')))
     }
@@ -587,6 +601,7 @@ window.__ModuleLoader__.load({
       const {scope,revision,canWorkspace,effect} = active.access
       const canSend = (!desktop || desktop.connected) && ['workspace','authorized'].includes(effect)
       const disabled = !!busy || !!pending || !canWorkspace
+      if (busy === 'checkKit') return h(ConnectionProgress, {sessionId, action:busy, name:'重新检查助手'})
       const title = failed ? '未能自动准备助手' : installed ? '桌面助手已是配套版本' :
         newer ? '桌面助手版本较新' : desktop?.connected ? (current ? '桌面助手可更新' : '助手未报告版本') :
         ready ? '桌面助手安装文件已备好' : '安装或更新桌面助手'
@@ -675,7 +690,7 @@ window.__ModuleLoader__.load({
               copied && hint(copied)),
             hint((setup.reused ? '已复用校验过的文件。' : '安装包已校验并解包。')+'助手在桌面解锁且空闲时提示新版。等待配对或已连接时，按 D 断开后再检查。支持 U 的助手可按 U 重试。'),
             hint('若桌面账户看不到入口，请核对运行器目录的读取权限。')),
-          setup && (failed || (!installed && !newer)) && button(busy==='checkKit'?'正在复查…':failed?'重试准备助手':'重新检查助手',
+          setup && (failed || (!installed && !newer)) && button(failed?'重试准备助手':'重新检查助手',
             ()=>run('checkKit',{revision,scope}),{disabled}),
           fallback))
     }

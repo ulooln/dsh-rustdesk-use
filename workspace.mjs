@@ -118,10 +118,24 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     }
   }
 
-  // Keep telemetry on the pending connection only. Never expose link.target,
-  // prompts, tokens, SSH output or the connection request to progress readers.
+  // The initial connection and an explicit installer retry both use this
+  // allowlist. Never expose the request, credentials, paths or SSH output.
+  function progressReporter(state, active) {
+    return (stage, { file, bytes, total, offset, attempt, full, alternate, block, blocks, ready } = {}) => {
+      if (!active()) return
+      if (stage === 'retry' || stage === 'helperRetry') state.retry = true
+      if (stage === 'helperBuild') state.retry = false
+      state.updated = performance.now()
+      state.progress = { stage, file, bytes, total, offset }
+      if (stage === 'windowsDownload') Object.assign(state.progress, { attempt, full })
+      if (stage === 'helperTransfer' || stage === 'helperChecksum')
+        Object.assign(state.progress, { attempt, block, blocks, ready })
+      if (alternate) state.progress.alternate = true
+    }
+  }
+
   function connectionProgress(id, sessionId) {
-    const link = pending.get(id)
+    const link = pending.get(id) ?? links.get(id)?.checking
     if (!link?.progress || (link.waiting && link.initiator === sessionId)) return null
     const now = performance.now()
     return { ...(link.waiting ? { stage: 'confirm' } : link.progress), elapsed: Math.floor(now - link.started),
@@ -337,14 +351,14 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     return join(home,'desktop-'+key+'.version')
   }
 
-  async function ensureKit(link, signal) {
+  async function ensureKit(link, signal, report = link.report) {
     if (!prepareKit || link.target.desktopSetup === false) return
     const timeout = AbortSignal.timeout(90000)
     const combined = AbortSignal.any([signal,link.abort.signal,timeout])
     const lastPaired = (await readFile(pairingRecord(link),'utf8').catch(()=> '')).trim()
     const history = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?$/.test(lastPaired) ? {lastPaired} : {}
     try {
-      const setup = await prepareKit(link.target,link.runner,combined,link.report)
+      const setup = await prepareKit(link.target,link.runner,combined,report)
       combined.throwIfAborted()
       return {...setup,...history}
     } catch (err) {
@@ -428,14 +442,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       throw new Error('该端口正由另一个 dsh 工作区使用，请先断开或使用另一个主机配置。')
     const abort = new AbortController()
     const link = { target, project, abort, automatic, initiator: body.sessionId, started: performance.now() }
-    link.report = (stage, { file, bytes, total, offset, attempt, full, alternate } = {}) => {
-      if (pending.get(id) !== link || abort.signal.aborted) return
-      if (stage === 'retry') link.retry = true
-      link.updated = performance.now()
-      link.progress = { stage, file, bytes, total, offset }
-      if (stage === 'windowsDownload') Object.assign(link.progress, { attempt, full })
-      if (alternate) link.progress.alternate = true
-    }
+    link.report = progressReporter(link, () => pending.get(id) === link && !abort.signal.aborted)
     pending.set(id, link)
     const combined = AbortSignal.any([signal, abort.signal, AbortSignal.timeout(600000)])
     try {
@@ -713,12 +720,14 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
           !revision.canWorkspace || revision.revision !== body.revision || body.scope !== 'workspace' ||
           link.checking || link.target.desktopSetup === false || !prepareKit)
         throw new Error('请在已连接的主对话刷新后重试。')
-      link.checking = true
+      const check = {started:performance.now()}
+      link.checking = check
+      const report = progressReporter(check, () => links.get(id) === link && link.checking === check && !link.abort.signal.aborted)
       try {
-        const setup = await ensureKit(link,signal)
+        const setup = await ensureKit(link,signal,report)
         if (links.get(id) !== link) throw new Error('连接已变化。')
         link.helperSetup = setup
-      } finally { link.checking = false }
+      } finally { delete link.checking }
     } else if (action === 'kitLink' || action === 'sendKit') {
       const link = links.get(id)
       if (!id || id !== body.expectedWorkspaceId || !link) throw new Error('请在已连接的工作区重新操作。')

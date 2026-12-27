@@ -178,3 +178,50 @@ test('desktop setup keeps pairing available, marks historical versions and retri
   assert.match(render(),/已是配套版本/)
   assert.ok(!buttons.has('复制安装入口'))
 })
+
+test('assistant ZIP progress shows confirmed bytes, block count and resumption on connect and on manual retry',()=>{
+  const host={name:'demo',user:'tester'}
+  const active={...host,mode:'full',access:{canWorkspace:true},kitVersion:'test',helperSetup:{state:'error'},verifiedAt:1}
+  let runtime,kit,progress,sample,bar
+  const ui=register(null,false,{
+    useEffect(){},useRef:current=>({current}),
+    useState(value){
+      if(value?.hosts)return [{hosts:[host],active,workspace:{id:'demo'}},()=>{}]
+      if(sample && value===null)return [sample,()=>{}]
+      return [typeof value==='function'?1000:value,()=>{}]
+    },
+    createElement(type,props,...children){
+      const item={type,props,children}
+      if(type.name==='RuntimeMode')runtime=item
+      if(type.name==='DesktopKit')kit=item
+      if(type.name==='ConnectionProgress')progress=item
+      if(props?.role==='progressbar')bar=props
+      return item
+    }
+  })
+  const panel=ui.get('main').render({useSessions:()=> 's'})
+  panel.type(panel.props)
+  runtime.type({...runtime.props,busy:'checkKit'})
+  kit.type(kit.props)
+  assert.equal(progress.props.action,'checkKit')
+  for (const action of ['connect','checkKit']) {
+    const render=()=>JSON.stringify(progress.type({...progress.props,action}))
+    sample={stage:'helperTransfer',at:1000,elapsed:2000,quiet:0,attempt:2,ready:true,offset:16384,
+      block:1,blocks:3,bytes:32768,total:65536}
+    const partial=render()
+    assert.match(partial,/正在续传助手 ZIP/)
+    assert.match(partial,/本次已写入 1 \/ 3 块/)
+    assert.match(partial,/等待第 2 块写入确认/)
+    assert.match(partial,/已核对前 16.0 KiB/)
+    assert.equal(partial.includes('连接步骤'),action==='connect')
+    assert.equal(bar['aria-valuenow'],50)
+    assert.equal(bar['aria-valuetext'],'Windows 已确认 32.0 / 64.0 KiB')
+    Object.assign(sample,{stage:'helperChecksum',block:3,bytes:65536})
+    assert.match(render(),/正在校验并保存助手 ZIP/)
+    assert.equal(bar['aria-valuenow'],100)
+    Object.assign(sample,{stage:'helperVerify'})
+    assert.match(render(),/解包并校验桌面助手/)
+    assert.equal(bar['aria-valuenow'],100)
+    assert.equal(bar['aria-valuetext'],'ZIP 已校验 64.0 KiB')
+  }
+})
