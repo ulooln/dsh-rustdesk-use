@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { readFile, readdir, lstat, realpath } from 'node:fs/promises'
+import { readFile, readdir, lstat, realpath, mkdir } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -280,6 +280,92 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
 
 export { newerHelper }
 
+// One canonical file list for local ZIPs, pinned Windows downloads and U.
+// Also embedded in the checked runner's stdin script. No downloaded code is
+// imported or run here. The only variable URL component is a git object ID.
+export async function helperFiles(version,read,hash) {
+  const names=['runner.mjs','wire.mjs','sandbox.mjs','desktop-channel.mjs','desktop-helper.mjs',
+    'desktop-setup.ps1','Install-Desktop.cmd','Remove-Desktop.cmd','LICENSE','THIRD_PARTY.md',
+    'desktop-window.cs','vendor/windows-acl.mjs','docs/windows.md','package.json']
+  const entries=new Map()
+  for(let i=0;i<names.length;i+=4) {
+    const group=names.slice(i,i+4)
+    const data=await Promise.all(group.map(name=>read(name)))
+    group.forEach((name,j)=>entries.set(name,data[j]))
+  }
+  const pkg=JSON.parse(entries.get('package.json'))
+  if(pkg.name!=='dsh-rustdesk-use'||pkg.version!==version)throw Error('VERSION')
+  for(const name of names.slice(6,8))
+    entries.set(name,Buffer.from(entries.get(name).toString().replace(/\r?\n/g,'\r\n')))
+  const marker='/*window-'+'source*/null', helper=entries.get('desktop-helper.mjs').toString()
+  if(helper.split(marker).length!==2)throw Error('MANIFEST')
+  entries.set('desktop-helper.mjs',Buffer.from(helper.replace(marker,()=>JSON.stringify(entries.get('desktop-window.cs').toString()))))
+  const acl=entries.get('vendor/windows-acl.mjs'), doc=entries.get('docs/windows.md')
+  for(const name of names.slice(10))entries.delete(name)
+  entries.set('windows-acl-'+hash(acl).slice(0,16)+'.mjs',acl)
+  entries.set('README.md',doc)
+  entries.set('package.json',Buffer.from(JSON.stringify({name:pkg.name,version,type:'module'})+'\n'))
+  const hashes=Object.fromEntries([...entries].map(([name,data])=>[name,hash(data)]))
+  entries.set('desktop-manifest.json',Buffer.from(JSON.stringify({version,hashes},null,2)+'\n'))
+  return entries
+}
+
+export async function githubSource(pin,dir,signal,progress,download=fetch) {
+  const {createHash}=await import('node:crypto')
+  const {join,relative}=await import('node:path')
+  const fs=await import('node:fs/promises')
+  const hash=b=>createHash('sha256').update(b).digest('hex')
+  const check=p=>{
+    if(typeof p?.version!=='string'||!(/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?$/.test(p.version))||
+       typeof p.commit!=='string'||!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(p.commit)||
+       typeof p.manifestHash!=='string'||!/^[a-f0-9]{64}$/.test(p.manifestHash))throw Error('INDEX')
+    return {version:p.version,commit:p.commit,manifestHash:p.manifestHash}
+  }
+  let count=0,bytes=0
+  async function get(file) {
+    const response=await download('https://raw.githubusercontent.com/ulooln/dsh-rustdesk-use/'+file,
+      {signal,redirect:'error',credentials:'omit'})
+    const limit=pin?1024*1024:2048
+    if(response.status!==200||Number(response.headers.get('content-length'))>limit)throw Error('HTTP')
+    const chunks=[]
+    let length=0
+    for await(const data of response.body) {
+      if((length+=data.length)>limit)throw Error('SIZE')
+      chunks.push(data)
+    }
+    bytes+=length
+    progress?.(++count,bytes)
+    return Buffer.concat(chunks)
+  }
+  if(!pin)return check(JSON.parse(await get('main/windows-update.json')))
+  const {version,commit,manifestHash}=check(pin)
+  const entries=await helperFiles(version,name=>get(commit+'/'+name),hash)
+  if(hash(entries.get('desktop-manifest.json'))!==manifestHash)throw Error('MANIFEST')
+  signal.throwIfAborted()
+  if(!(await fs.lstat(dir)).isDirectory()||relative(await fs.realpath(dir),dir)!=='')throw Error('PATH')
+  const folder=join(dir,'desktop-'+manifestHash.slice(0,24))
+  async function verify(root) {
+    if(!(await fs.lstat(root)).isDirectory()||(await fs.readdir(root)).length!==entries.size)throw Error('CONFLICT')
+    for(const [name,data] of entries) {
+      const path=join(root,name), info=await fs.lstat(path)
+      if(!info.isFile()||info.nlink!==1||info.size!==data.length||!(await fs.readFile(path)).equals(data))throw Error('CONFLICT')
+    }
+  }
+  try { await verify(folder); return {version,folder} }
+  catch(e){ if(e.code!=='ENOENT')throw e }
+  const tmp=await fs.mkdtemp(join(dir,'desktop-part-'))
+  try {
+    for(const [name,data] of entries)await fs.writeFile(join(tmp,name),data,{flag:'wx',signal})
+    await verify(tmp)
+    signal.throwIfAborted()
+    await fs.rename(tmp,folder)
+    return {version,folder}
+  } catch(e) {
+    await fs.rm(tmp,{recursive:true,force:true}).catch(()=>{})
+    throw e
+  }
+}
+
 // Check only the directory approved by the desktop user during installation.
 // No network listener, pairing code, or remote command is involved.
 export async function availableUpdate(dir, current = pkg.version) {
@@ -302,37 +388,64 @@ export async function availableUpdate(dir, current = pkg.version) {
   return best
 }
 
-async function reviewUpdate(folder) {
+async function reviewUpdate(folder,online) {
   // Invoke the already installed, local review dialog. It verifies the complete
   // package before prompting. No program in the new package is launched here.
   const script = fileURLToPath(new URL('./desktop-setup.ps1',import.meta.url))
   const shell = join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe')
-  const {stdout} = await promisify(execFile)(shell,['-NoProfile','-File',script,'-PackageDirectory',folder],
+  const {stdout} = await promisify(execFile)(shell,['-NoProfile','-File',script,'-PackageDirectory',folder,...(online?['-Online']:[])],
     {maxBuffer:65536})
   return /^DSH_UPDATED\r?$/m.test(stdout)
 }
 
 // The Windows user can retry a declined or failed review without restarting
 // the helper. An automatic scan must never interrupt pairing or a live session.
-export function updateChecks({source,idle,log,finish,find=availableUpdate,inspect=desktopState,review=reviewUpdate}) {
+export function updateChecks({source,idle,log,finish,find=availableUpdate,inspect=desktopState,review=reviewUpdate,
+  remote=githubSource, directory=helperDir, signal=new AbortController().signal}) {
   let checking = false, reviewing = false, declined, failed
   async function check(manual = false) {
-    if (!/^[a-z]:\\/i.test(source)) {
-      if (manual) log('没有已确认的更新目录。请从 dsh 面板复制本次安装入口。')
-      return
-    }
+    const local=/^[a-z]:\\/i.test(source)
+    if(!manual && !local)return
     if (checking || !idle()) {
       if (manual) log(checking ? '正在检查更新，请稍候。' : '请等助手准备完成，并按 D 结束配对或连接后重试。')
       return
     }
     checking = true
     try {
-      const candidate = await find(source)
-      if (!idle()) return
-      if (!candidate) {
-        if (manual) log('当前版本 ' + pkg.version + '。未找到新版，请在 dsh 重新检查助手并核对更新目录。')
-        return
+      let candidate, online=false
+      if (local) {
+        try { candidate=await find(source) }
+        catch { if(manual)log('无法读取本地更新目录。') }
       }
+      if (!idle()) return
+      if (!candidate && manual) {
+        const blocked=desktopBlock(await inspect())
+        if (!idle())return
+        if (blocked){ log(blocked); return }
+        log('正在从 GitHub 检查新版助手…')
+        const deadline=AbortSignal.any([signal,AbortSignal.timeout(60000)])
+        try {
+          const pin=await remote(null,null,deadline)
+          if(!idle())return
+          if(!newerHelper(pin.version,pkg.version)){
+            log('当前版本 '+pkg.version+'，没有可用的新版助手。')
+            return
+          }
+          log('正在下载 '+pin.version+'，来源为 ulooln/dsh-rustdesk-use · '+pin.commit.slice(0,12))
+          const root=join(directory,'updates')
+          await mkdir(root,{recursive:true})
+          candidate=await remote(pin,root,deadline,(files,bytes)=>{
+            if(idle())log('已下载 '+files+' 个文件，共 '+bytes+' 字节。')
+          })
+          online=true
+        } catch(e) {
+          if(idle())log(/^(INDEX|MANIFEST|VERSION|SIZE|CONFLICT|PATH)$/.test(e.message)
+            ? '更新来源、文件或目录校验失败，保留当前版本。'
+            : '下载未完成，保留当前版本。请核对 raw.githubusercontent.com 的网络和本机写入权限后按 U 重试。')
+          return
+        }
+      }
+      if (!candidate || !idle()) return
       const {version,folder} = candidate
       if (!manual && (declined === version || failed === folder)) return
       const blocked = desktopBlock(await inspect())
@@ -341,7 +454,7 @@ export function updateChecks({source,idle,log,finish,find=availableUpdate,inspec
       reviewing = true
       log('可更新至 ' + version + '。请在桌面核对来源并确认，取消将保留当前版本。')
       try {
-        if (await review(folder)) {
+        if (await review(folder,online)) {
           log('新助手已启动，当前窗口即将退出。')
           finish()
         } else {
@@ -375,7 +488,7 @@ async function main() {
     current = null
   }
   function menu() {
-    console.log('\n  P  生成配对码     D  断开     U  检查更新     Q  退出\n')
+    console.log('\n  P  生成配对码     D  断开     U  检查更新（本机及 GitHub）     Q  退出\n')
   }
   console.log('\n  DSH · Windows 桌面测试助手 ' + pkg.version + '\n')
   console.log('  配对将允许 dsh 工作区在当前账户下运行 PowerShell、操作桌面和传输文件。')
@@ -407,7 +520,7 @@ async function main() {
   menu()
   let closed = false, pairing = false
   const source = (await readFile(new URL('./update-source.txt',import.meta.url),'utf8').catch(()=> '')).trim()
-  const updates = updateChecks({source,log,
+  const updates = updateChecks({source,log,signal:controller.signal,
     idle:() => !preparing && !closed && !pending && !current && !pairing,
     finish() { closed = true; cli.close() }
   })

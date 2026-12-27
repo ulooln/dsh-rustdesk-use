@@ -1,11 +1,16 @@
-﻿param([switch]$Remove, [switch]$VerifyOnly, [string]$PackageDirectory)
+﻿param([switch]$Remove, [switch]$VerifyOnly, [string]$PackageDirectory, [switch]$Online)
 $ErrorActionPreference = 'Stop'
 $fromUpdate = !!$PackageDirectory
 $source = $PSScriptRoot
 $sourceFile = Join-Path $PSScriptRoot 'update-source.txt'
+if ($Online -and !$fromUpdate) { throw '缺少更新目录。' }
 if ($fromUpdate) {
-  if ($Remove -or !(Test-Path -LiteralPath $sourceFile -PathType Leaf)) { throw '未设置助手更新目录。' }
-  $trusted = [IO.File]::ReadAllText($sourceFile).Trim()
+  if ($Remove) { throw '更新时无法移除。' }
+  if ($Online) { $trusted = Join-Path $PSScriptRoot 'updates' }
+  else {
+    if (!(Test-Path -LiteralPath $sourceFile -PathType Leaf)) { throw '未设置助手更新目录。' }
+    $trusted = [IO.File]::ReadAllText($sourceFile).Trim()
+  }
   $source = [IO.Path]::GetFullPath($PackageDirectory)
   if ($trusted -notmatch '^[a-z]:\\' -or [IO.Path]::GetDirectoryName($source) -ne $trusted -or
       [IO.Path]::GetFileName($source) -notmatch '^desktop-[a-f0-9]{24}$') { throw '更新来源与首次确认的目录不一致。' }
@@ -93,7 +98,8 @@ if (Test-Path -LiteralPath $entry) {
 Write-Host $action $package.version '到' $dest
 $message = "将$action DSH 桌面测试助手 $($package.version) 到 $dest。"
 if ($current) { $message += "`n当前版本 $current。" }
-if ($managed) { $message += "`n仅信任自己的测试主机。以后从下列目录检查更新，每次仍需你确认。`n$parent" }
+if ($Online) { $message += "`n本次更新来自 GitHub · ulooln/dsh-rustdesk-use。保留原来的本机更新目录。" }
+elseif ($managed) { $message += "`n仅信任自己的测试主机。以后从下列目录检查更新，每次仍需你确认。`n$parent" }
 $message += "`n助手首次启动时会检查写入沙箱。缺少 Koffi 3.1.1 时会从 registry.npmjs.org 下载并校验。"
 $message += "`n`n助手随当前用户登录可见启动。配对后允许该工作区执行命令、操作桌面和传输文件。`n`n是否确认$action？"
 if ($wsh.Popup($message,0,"DSH 桌面助手 · $action",305) -ne 1) { return }
@@ -154,7 +160,8 @@ $record = Join-Path $dest 'update-source.txt'
 if ((Test-Path -LiteralPath $record) -and ((Get-Item -LiteralPath $record -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
   throw '更新目录记录不能是链接。'
 }
-if ($managed) {
+if ($Online) { Write-Host '保留现有更新来源。' }
+elseif ($managed) {
   [IO.File]::WriteAllText($record,$parent,[Text.UTF8Encoding]::new($false))
 } elseif (Test-Path -LiteralPath $record -PathType Leaf) {
   [IO.File]::WriteAllText($record,'',[Text.UTF8Encoding]::new($false))

@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import { helperFiles } from './desktop-helper.mjs'
 import { crc32, deflateRawSync } from 'node:zlib'
 import { sha256 } from './wire.mjs'
 import pkg from './package.json' with { type: 'json' }
@@ -6,10 +7,7 @@ import pkg from './package.json' with { type: 'json' }
 export const kitVersion = pkg.version
 if (!/^\d+\.\d+\.\d+(?:-beta\.\d+)?$/.test(kitVersion)) throw new Error('桌面助手版本号无效。')
 const filename = 'dsh-rustdesk-use-windows-' + kitVersion + '.zip'
-const files = [
-  'runner.mjs','wire.mjs','sandbox.mjs','desktop-channel.mjs','desktop-helper.mjs',
-  'desktop-setup.ps1','Install-Desktop.cmd','Remove-Desktop.cmd','LICENSE','THIRD_PARTY.md'
-]
+
 
 // Small, fixed list of ASCII names. No client paths or per-machine data enter the archive.
 // ZIP32 headers with a fixed DOS date and no extra fields.
@@ -53,21 +51,7 @@ async function build() {
     try { return await readFile(new URL('./' + name, import.meta.url)) }
     catch (err) { err.kitFile = name; throw err }
   }
-  const entries = new Map()
-  for (const name of files) {
-    const bytes = await read(name)
-    entries.set(name, name.endsWith('.cmd') ? Buffer.from(bytes.toString().replace(/\r?\n/g,'\r\n')) : bytes)
-  }
-  const source = (await read('desktop-window.cs')).toString()
-  const helper = entries.get('desktop-helper.mjs').toString()
-  if (!helper.includes('/*window-source*/null')) throw new Error('缺少窗口组件入口。')
-  entries.set('desktop-helper.mjs',Buffer.from(helper.replace('/*window-source*/null',()=>JSON.stringify(source))))
-  const acl = await read('vendor/windows-acl.mjs')
-  entries.set('windows-acl-' + sha256(acl).slice(0,16) + '.mjs',acl)
-  entries.set('README.md',await read('docs/windows.md'))
-  entries.set('package.json',Buffer.from(JSON.stringify({name:pkg.name,version:kitVersion,type:'module'})+'\n'))
-  const hashes = Object.fromEntries([...entries].map(([name,data]) => [name,sha256(data)]))
-  entries.set('desktop-manifest.json',Buffer.from(JSON.stringify({version:kitVersion,hashes},null,2)+'\n'))
+  const entries = await helperFiles(kitVersion, read, sha256)
   const bytes = zip(entries)
   return { filename, version:kitVersion, sha256:sha256(bytes), bytes,
     manifestHash:sha256(entries.get('desktop-manifest.json')) }
