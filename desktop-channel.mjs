@@ -119,7 +119,11 @@ export async function pairChannel(stream, code, signal) {
       deadline.removeEventListener('abort',close)
     }
   }
-  return { request, close, signal:closed.signal }
+  function cue(project,cueOwner,method) {
+    if (!closed.signal.aborted && !socket.destroyed && ['clear','renew'].includes(method))
+      writePacket(socket,encode({op:'cue',project,cueOwner,method}))
+  }
+  return { request, close, signal:closed.signal, cue }
 }
 
 function versionParts(version) {

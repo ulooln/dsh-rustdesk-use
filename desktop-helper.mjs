@@ -55,7 +55,7 @@ public static class DesktopProbe {
   $connected = [DesktopProbe]::Connected($session)
   $active = $connected -and [DesktopProbe]::InputActive()
 }
-@{sessionId=$session; user=$id.Name; integrity=$integrity; interactive=$interactive; active=$active; connected=$connected
+@{sessionId=$session; user=$id.Name; sid=$id.User.Value; integrity=$integrity; interactive=$interactive; active=$active; connected=$connected
   elevated=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)} | ConvertTo-Json -Compress
 `
 
@@ -127,9 +127,52 @@ export async function nativeWindow(action,signal) {
   }
 }
 
-function windowSession(computer,signal) {
+// Same ownership and clear protocol as dsh-cua-animations, transported over
+// the existing pairing. The renderer receives no keystrokes, text or pixels.
+export function animationWorker(signal,log,launch=execFile,systemRoot=process.env.SystemRoot) {
+  let child
+  function close() {
+    if (!child) return
+    const previous=child
+    child=undefined
+    previous.stdin.end()
+    const deadline=setTimeout(()=>previous.kill(),1500)
+    deadline.unref()
+    previous.once('exit',()=>clearTimeout(deadline))
+  }
+  signal.addEventListener('abort',close,{once:true})
+  function send(event) {
+    if (child && !signal.aborted && !child.stdin.destroyed) child.stdin.write(JSON.stringify(event)+'\n')
+  }
+  return {
+    async hold(owner,action) {
+      if ((!action.windowId && action.method!=='getWindows') || signal.aborted) return
+      if (!child) {
+        const code=embeddedSource ?? await readFile(new URL('./desktop-window.cs',import.meta.url),'utf8')
+        if (signal.aborted) return
+        const shell=join(systemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe')
+        const current=launch(shell,['-NoProfile','-NonInteractive','-STA','-Command',windowLoader+'[DshWindow]::Animate()'],
+          {windowsHide:true,maxBuffer:65536},()=>{
+            if (child===current) {
+              child=undefined
+              if (!signal.aborted) log('窗口高亮已停止，下次操作将重新启动。')
+            }
+          })
+        current.stdin.on('error',()=>{})
+        child=current
+        send({code})
+      }
+      if (!action.windowId) return // Pre-warm on authorized window selection.
+      const {method,appId,windowId,x,y,toX,toY,button,count,lines}=action
+      send({owner,method,appId,windowId,x,y,toX,toY,button,count,lines})
+    },
+    control(owner,method) { send({owner,method}) }
+  }
+}
+
+function windowSession(computer,signal,animation) {
   let frame
-  return async args=>{
+  return async (args,owner)=>{
     const action = computerAction(args)
     const {method,appId,windowId} = action
     if (pointerMethods.includes(method)) {
@@ -139,6 +182,7 @@ function windowSession(computer,signal) {
       Object.assign(action,{width:frame.width,height:frame.height})
     }
     if (windowId) frame = undefined
+    if (owner && (windowId || method==='getWindows')) await animation?.hold(owner,action).catch(()=>{})
     const result = await computer(action,signal)
     signal.throwIfAborted()
     if (result.state!=='ok') return encode({state:'error',message:result.message || '无法完成窗口操作。'})
@@ -151,17 +195,25 @@ function windowSession(computer,signal) {
 }
 
 export async function serveDesktop(socket, { inspect = desktopState, run = handle, sandbox = localSandbox,
-  computer = nativeWindow, sandboxIssue, log = () => {} } = {}) {
+  computer = nativeWindow, sandboxIssue, log = () => {}, animator } = {}) {
   const stop = new AbortController()
   socket.once('close',()=>stop.abort())
   socket.once('end',()=>stop.abort())
-  const windows = windowSession(computer,stop.signal)
+  const animation=animator ?? (computer===nativeWindow ? animationWorker(stop.signal,log) : undefined)
+  const windows = windowSession(computer,stop.signal,animation)
   let project, paired
   for await (const {meta, data} of packets(socket)) {
     if (socket.destroyed) break
     let result, acl
     try {
       const {op} = meta
+      const owner=typeof meta.cueOwner==='string' && /^[a-f0-9]{32}$/.test(meta.cueOwner) ? meta.cueOwner : undefined
+      if (op==='cue') {
+        // One-way lifecycle event. It cannot start an animation or dispatch input.
+        if (project && meta.project===project && owner && ['clear','renew'].includes(meta.method))
+          animation?.control(owner,meta.method)
+        continue
+      }
       if (!project) {
         if (op !== 'open') throw new Error('请先配对。')
         identifier(meta.project)
@@ -196,6 +248,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           paired = {sessionId,user,integrity:status.integrity}
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
+            cueProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
             computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
@@ -204,7 +257,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
       if (op === 'computer_use') {
         const action = computerAction(meta.action)
         log('Computer Use · ' + action.method + ' · ' + project)
-        result = await windows(action)
+        result = await windows(action,owner ?? 'legacy')
       }
       if (op === 'workspaceExec') {
         acl = await sandbox()

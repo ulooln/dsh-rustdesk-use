@@ -9,6 +9,37 @@
 | [rdcli v0.2.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.2.0) | 自动模式在 Linux 主控端按需从上游获取独立进程。上游采用 [AGPL-3.0](https://github.com/4nkitd/rustdesk-cli/blob/v0.2.0/LICENSE)，见[对应源码](https://github.com/4nkitd/rustdesk-cli/tree/v0.2.0)。未随此仓库、插件包或 Windows 包分发。 |
 | [OpenSSH](https://www.openssh.com/) 和 [Node.js](https://nodejs.org/) | 主控端需有 OpenSSH 和 Node.js。Windows 缺少 node.exe 时默认由 Linux 端通过 SSH 部署，也可选择让 Windows 直接下载并校验。仓库及标准脚本包不含二进制文件。 |
 
+## DeepSeek Harness Computer Use
+
+本插件复用并改编 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/tree/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/computer-use) 的 MIT 许可源码，基准提交为 `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`。
+
+- [cua](https://github.com/deepseek-ai/deepseek-harness/tree/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/computer-use/cua/src) 的 `application-access.ts`、`system-input.ts`、`locales.ts` 和 `client/ApplicationApproval.tsx` 提供授权问题、记住选择及系统输入的交互约定。插件使用宿主现有的审批卡，远程应用权限独立保存。
+- [cua-animations](https://github.com/deepseek-ai/deepseek-harness/tree/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/computer-use/cua-animations) 的 `src/index.ts`、`Presence.cs`、`Win32.cs`、`WindowFeedback.cs` 提供轮次清理、持有者、淡出及窗口定位逻辑。Windows 端适配为 PowerShell 5.1 可编译的 C#，使用现有的透明图层和光标保护，不分发上游桌面程序。
+
+```text
+MIT License
+
+Copyright (c) 2026 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## 自动下载核对
 
 Windows 运行时采用 [Node.js v24.22.1](https://nodejs.org/dist/v24.22.1/)，摘要来自[官方清单](https://nodejs.org/dist/v24.22.1/SHASUMS256.txt)。下载与缓存命中均在上传前校验。参见 [Node.js 许可](https://github.com/nodejs/node/blob/v24.22.1/LICENSE)。

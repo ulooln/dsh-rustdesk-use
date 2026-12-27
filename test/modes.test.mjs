@@ -5,10 +5,11 @@ import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { sha256 } from '../wire.mjs'
 import { createWorkspace } from '../workspace.mjs'
+import { createComputerUse } from '../computer-use.mjs'
 import { registry } from './registry.mjs'
 
 const signal = new AbortController().signal
-async function fixture(t, {sandbox=true, beforeSend, computerUse, sandboxIssue}={}) {
+async function fixture(t, {sandbox=true, beforeSend, computerUse, sandboxIssue, desktopExtras}={}) {
   const dir=await mkdtemp(join(resolve(process.env.VM_TEST_DIR || tmpdir()),'mode-'))
   const sessions=new Map(['main','side'].map(id=>[id,{id,header:{}}]))
   const host={name:'test',user:'A',port:22012,rustdeskId:'123456789',identityFile:join(dir,'key'),exchangeDir:dir}
@@ -36,7 +37,7 @@ async function fixture(t, {sandbox=true, beforeSend, computerUse, sandboxIssue}=
     policyOf:()=>({policy:'never',preset:'danger-full-access',sandbox:'danger-full-access'}),
     send:(_,m,data)=>ssh(m,data),
     pair:async()=>({machine:{hostname:'win',root:'B-root',user:'B',sessionId:2,sandboxIssue,computerUse:!!computerUse,workspaceExec:sandbox,commandsWhenLocked:sandbox},
-      close:()=>stop.abort(),signal:stop.signal,request:transport('B')})
+      close:()=>stop.abort(),signal:stop.signal,request:transport('B'),...desktopExtras})
   })
   t.after(()=>vm.dispose())
   const ui=(action,extra={})=>vm.ui({action,sessionId:'main',expectedWorkspaceId:'workspace-0',...extra},signal)
@@ -49,7 +50,7 @@ async function fixture(t, {sandbox=true, beforeSend, computerUse, sandboxIssue}=
   const tool=(op,args={})=>vm.tool(op,args,{agent:{session:sessions.get('side')},signal},{
     request:async q=>{approvals.push(q);return 'rejected'}
   })
-  return {tool,ui,change,calls,approvals,files,stop,takeKit:vm.takeKit}
+  return {tool,ui,change,calls,approvals,files,stop,takeKit:vm.takeKit,vm,sessions}
 }
 
 test('helper links expire, are single use, follow the connection revision and never appear in status',async t=>{
@@ -192,7 +193,53 @@ test('revocation between reading and writing a patch prevents the write',async t
   await assert.rejects(tool('apply_patch',{path:'txt',before:'start',after:'end'}),/变化/)
   assert.equal(files.get('A/txt').toString(),'start')
 })
-test('Computer Use requires full mode, an updated helper and outside access, with no SSH fallback',async t=>{
+test('paired turns keep one window owner until turn/end and sidebar revocation removes the app choice',async t=>{
+  const appId='c'.repeat(24),windowId='42:300:999'
+  const owners=[],cleared=[],prompts=[]
+  const computerUse=createComputerUse({get:name=>name==='userQuestions'?{ask:async({questions:[q]})=>{
+    prompts.push(q.id)
+    return {answers:[{id:q.id,selected:[q.intent.remember.approve]}]}
+  }}:undefined})
+  const {tool,change,ui,approvals,vm,sessions}=await fixture(t,{computerUse,desktopExtras:{
+    identity:'a'.repeat(64),cue:(...args)=>cleared.push(args),
+    request:async m=>{
+      if(m.action.windowId)owners.push(m.cueOwner)
+      return {meta:{state:'ok',apps:[{name:'Demo',path:'C:\\Demo.exe',appId}],windows:[{windowId}]}}
+    }
+  }})
+  await change('execution',{mode:'full',code:'a'.repeat(32)})
+  const app=()=>tool('computer_use',{method:'getWindows',appId})
+  const activate=()=>tool('computer_use',{method:'activate',appId,windowId})
+  const session=sessions.get('side')
+  vm.beginTurn(session)
+  await tool('computer_use',{method:'getApps'})
+  await app()
+  await activate()
+  await activate()
+  assert.match(owners[0],/^[a-f0-9]{32}$/)
+  assert.equal(owners[0],owners[1])
+  assert.equal(cleared.length,0)
+  vm.endTurn(session)
+  assert.deepEqual(cleared,[['demo',owners[0],'clear']])
+  vm.beginTurn(session)
+  await activate()
+  assert.notEqual(owners[0],owners[2])
+  const {active}=await ui('list')
+  assert.equal(active.access.granted,false)
+  assert.equal(active.appPermissions[0].name,'Demo')
+  assert.equal((await tool('status')).appPermissions,undefined)
+  await change('forgetApp',{app:active.appPermissions[0].id})
+  assert.equal(cleared.length,2)
+  assert.equal((await ui('list')).active.appPermissions.length,0)
+  await assert.rejects(activate(),/getApps/)
+  await tool('computer_use',{method:'getApps'})
+  await app()
+  assert.deepEqual(prompts,['cua-app-access','cua-app-access'])
+  assert.equal(approvals.length,0)
+  vm.endTurn(session)
+})
+
+test('full access can request native application consent without granting shell or file access',async t=>{
   const computerUse=async ({send,action})=>(await send(action)).meta
   const {change,tool,calls,stop}=await fixture(t,{computerUse})
   const use=()=>tool('computer_use',{method:'getApps'})
@@ -200,7 +247,9 @@ test('Computer Use requires full mode, an updated helper and outside access, wit
   await change('execution',{mode:'full',code:'a'.repeat(32)})
   assert.equal((await tool('status')).capabilities.computerUse,true)
   await assert.rejects(tool('computer_use',{method:'scroll',lines:2}),/scroll 需要 appId、windowId、snapshotId、x、y、lines/)
-  await assert.rejects(use(),/never/)
+  await use()
+  await assert.rejects(tool('exec',{command:'whoami'}),/never/)
+  await assert.rejects(tool('read',{path:'doc.txt'}),/never/)
   await change('access',{setting:'workspace'})
   await assert.rejects(use(),/超出工作区/)
   await change('access',{setting:'readonly'})
@@ -208,7 +257,7 @@ test('Computer Use requires full mode, an updated helper and outside access, wit
   await change('access',{setting:'follow'})
   await change('access',{setting:'grant'})
   await use()
-  assert.deepEqual(calls,[['A','open'],['B','computer_use']])
+  assert.deepEqual(calls,[['A','open'],['B','computer_use'],['B','computer_use']])
   stop.abort()
   assert.equal((await use()).reason,'desktop_disconnected')
   assert.equal((await tool('status')).capabilities.computerUse,false)

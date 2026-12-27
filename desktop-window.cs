@@ -1,5 +1,5 @@
 // Compiled by the visible Windows desktop helper in the paired user's session.
-// The only input is one validated JSON action. No hooks or cursor scheme changes.
+// Window actions and display-only animation messages run in separate workers.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -18,7 +18,7 @@ using System.Windows.Forms;
 
 public static class DshWindow {
     public class Action {
-        public string method, appId, windowId, snapshotId, key, text, button;
+        public string method, appId, windowId, snapshotId, key, text, button, owner;
         public int width, height, x, y, toX, toY, lines, count;
     }
 
@@ -170,6 +170,20 @@ public static class DshWindow {
         }
     }
 
+    static string AppIcon(string path) {
+        if (path.Length<3 || path[1]!=':' || path[2]!='\\') return null;
+        try {
+            if (new DriveInfo(path.Substring(0,3)).DriveType!=DriveType.Fixed) return null;
+            using (var icon=Icon.ExtractAssociatedIcon(path))
+            using (var bitmap=icon.ToBitmap())
+            using (var image=new Bitmap(bitmap,32,32))
+            using (var output=new MemoryStream()) {
+                image.Save(output,ImageFormat.Png);
+                return "data:image/png;base64,"+Convert.ToBase64String(output.ToArray());
+            }
+        } catch (Exception) { return null; }
+    }
+
     static object Discover(Action a) {
         var apps = new List<object>();
         var windows = new List<object>();
@@ -182,7 +196,7 @@ public static class DshWindow {
             if (failed) failures++;
             if (t==null) return true;
             if (listing) {
-                if (seen.Add(t.appId)) apps.Add(new { t.appId, t.name, t.path });
+                if (seen.Add(t.appId)) apps.Add(new { t.appId, t.name, t.path,icon=AppIcon(t.path) });
             } else if (t.appId==a.appId) {
                 var title = new StringBuilder(256);
                 GetWindowText(h,title,title.Capacity);
@@ -247,31 +261,27 @@ public static class DshWindow {
         }
         public static int Pixels(float scale, int value) { return (int)Math.Round(value*scale); }
         public static Rectangle[] Edges(Rectangle screen, float scale) {
-            int n=Math.Min(Math.Min(screen.Width,screen.Height)/2,Pixels(scale,24));
+            int n=Math.Min(Math.Min(screen.Width,screen.Height)/3,Pixels(scale,12));
             return new [] {
                 new Rectangle(screen.Left,screen.Top,screen.Width,n),
                 new Rectangle(screen.Left,screen.Bottom-n,screen.Width,n),
-                new Rectangle(screen.Left,screen.Top,n,screen.Height),
-                new Rectangle(screen.Right-n,screen.Top,n,screen.Height)
+                new Rectangle(screen.Left,screen.Top+n,n,screen.Height-2*n),
+                new Rectangle(screen.Right-n,screen.Top+n,n,screen.Height-2*n)
             };
         }
-        public static void Edge(Graphics g, Size size, int side, float breath) {
-            // Each strip fades inwards. Overlap at corners combines the two
-            // soft edges without allocating a desktop-sized back buffer.
-            bool vertical=side<2;
-            int length=vertical ? size.Height : size.Width;
-            float d=0.67f+0.33f*breath;
-            float start=side%2==0 ? 0 : length;
-            float end=start+(side%2==0 ? length : -length);
-            var from=vertical ? new PointF(0,start) : new PointF(start,0);
-            var to=vertical ? new PointF(0,end) : new PointF(end,0);
-            using (var brush=new LinearGradientBrush(from,to,blue,Color.Transparent)) {
-                brush.InterpolationColors=new ColorBlend {
-                    Positions=new [] { 0f,0.18f*d,0.58f*d,d*0.999f,1f },
-                    Colors=new [] { Color.FromArgb(148,blue),Color.FromArgb(92,blue),
-                        Color.FromArgb(31,blue),Color.FromArgb(0,blue),Color.FromArgb(0,blue) }
-                };
-                g.FillRectangle(brush,0,0,size.Width,size.Height);
+        public static void Border(Graphics g, Rectangle frame, Rectangle strip, float scale, int radius) {
+            g.TranslateTransform(frame.Left-strip.Left,frame.Top-strip.Top);
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            float w=frame.Width,h=frame.Height;
+            radius=Math.Min(radius,Math.Min(frame.Width,frame.Height)/2);
+            using (var edge=Rounded(0,0,w,h,radius)) {
+                g.SetClip(edge);
+                for (int i=11;i>0;i-=2) {
+                    using (var pen=new Pen(Color.FromArgb((12-i)*3,45,139,255),2*i*scale))
+                        g.DrawPath(pen,edge);
+                }
+                using (var outline=new Pen(Color.FromArgb(235,30,120,255),4*scale))
+                    g.DrawPath(outline,edge);
             }
         }
 
@@ -294,7 +304,8 @@ public static class DshWindow {
         }
         public static Rectangle Banner(Rectangle screen, Rectangle window, Action a, float scale) {
             int w=Pixels(scale,272), h=Pixels(scale,76);
-            int inset=Math.Min(Pixels(scale,32),Math.Max(0,(screen.Height-h)/4));
+            if (screen.Width<w || screen.Height<h) return Rectangle.Empty;
+            int inset=Math.Min(Pixels(scale,8),Math.Max(0,(screen.Height-h)/4));
             var box=new Rectangle(screen.Left+(screen.Width-w)/2,screen.Top+inset,w,h);
             if (HasPointer(a)) {
                 // Leave the input site (including a drag across the label) clear.
@@ -314,6 +325,7 @@ public static class DshWindow {
         }
         static GraphicsPath Rounded(float x, float y, float w, float h, float radius) {
             var path=new GraphicsPath();
+            if (radius<=0) { path.AddRectangle(new RectangleF(x,y,w,h)); return path; }
             float d=radius*2;
             path.AddArc(x,y,d,d,180,90);
             path.AddArc(x+w-d,y,d,d,270,90);
@@ -739,17 +751,204 @@ public static class DshWindow {
         }
     }
 
-    // One operation owns every layer. The animated preview never moves the
-    // real mouse; only Move can do that after the usual target checks.
-    sealed class Indicator : IDisposable {
+    // Adapted from DeepSeek Harness cua-animations, Presence.cs, Win32.cs and
+    // WindowFeedback.cs (MIT, Copyright (c) 2026 DeepSeek, see THIRD_PARTY.md).
+    // Keep the C# 5 implementation compatible with Windows PowerShell 5.1.
+    internal sealed class Presence {
+        internal const long FadeMs=1000, GlowMs=60000, RunningDurationMs=10000;
+        readonly Dictionary<string,long> owners=new Dictionary<string,long>();
+        bool shown;
+        long? fadeEnd;
+        long hintEnd;
+        internal void Hold(string owner,long now) {
+            if (!shown || fadeEnd.HasValue) hintEnd=now+RunningDurationMs;
+            owners[owner]=now+GlowMs;
+        }
+        internal void Release(string owner) { owners.Remove(owner); }
+        internal void Renew(string owner,long now) {
+            if (owners.ContainsKey(owner)) owners[owner]=now+GlowMs;
+        }
+        internal double HintAt(long now) { return Math.Max(0,Math.Min(1,(hintEnd+FadeMs-now)/(double)FadeMs)); }
+        internal double At(long now,bool fades) {
+            List<string> expired=null;
+            foreach (var pair in owners) if (pair.Value<=now) {
+                if (expired==null) expired=new List<string>();
+                expired.Add(pair.Key);
+            }
+            if (expired!=null) foreach (var owner in expired) owners.Remove(owner);
+            if (owners.Count!=0) {
+                shown=true;
+                fadeEnd=null;
+                return 1;
+            }
+            if (shown && fades) fadeEnd=now+FadeMs;
+            shown=false;
+            if (!fades || !fadeEnd.HasValue || now>=fadeEnd.Value) {
+                fadeEnd=null;
+                return 0;
+            }
+            return (fadeEnd.Value-now)/(double)FadeMs;
+        }
+    }
+
+    [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h,int attr,out Rect value,int size);
+    static Rectangle VisibleFrame(IntPtr h) {
+        Rect r;
+        if (DwmGetWindowAttribute(h,9,out r,16)!=0 && !GetWindowRect(h,out r)) return Rectangle.Empty;
+        return Rectangle.FromLTRB(r.left,r.top,r.right,r.bottom);
+    }
+
+    // The painter receives only window identities and display hints. It has
+    // no keyboard or mouse dispatcher, no text content and no screenshot data.
+    sealed class WindowFeedback : IDisposable {
         readonly List<Layer> edges=new List<Layer>();
-        readonly Layer banner, pointer;
+        Layer banner;
+        Rectangle frame;
+        int radius;
+        float scale;
+        readonly IntPtr hwnd;
+        internal readonly Presence Lit=new Presence();
+        internal Action Action;
+        public WindowFeedback(Action a) {
+            hwnd=new IntPtr(Int64.Parse(a.windowId.Split(':')[2]));
+            bool failed;
+            var target=Identify(hwnd,out failed);
+            Check(target!=null && target.windowId==a.windowId && target.appId==a.appId,"窗口已变化。");
+            Action=a;
+        }
+        public void Dispose() {
+            if (banner!=null) { banner.Dispose(); banner=null; }
+            foreach (var edge in edges) edge.Dispose();
+            edges.Clear();
+        }
+        public bool Render(long now) {
+            int pid,cloaked,active,size;
+            if (GetWindowThreadProcessId(hwnd,out pid)==0 || !IsWindowVisible(hwnd) || IsIconic(hwnd)
+                || DwmGetWindowAttribute(hwnd,14,out cloaked,4)!=0 || cloaked!=0
+                || !GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),6,out active,4,out size) || active==0) return false;
+            if (!Action.windowId.StartsWith(pid+":",StringComparison.Ordinal)) return false;
+            var r=VisibleFrame(hwnd);
+            if (r.Width<8 || r.Height<8 || r.Width>32768 || r.Height>32768 ||
+                !SystemInformation.VirtualScreen.IntersectsWith(r)) return false;
+            bool visible=GetForegroundWindow()==hwnd;
+            var alpha=Lit.At(now,visible);
+            if (alpha<=0) return false;
+            if (!visible) { if (edges.Count!=0) Dispose(); return true; }
+            uint dpi=GetDpiForWindow(hwnd);
+            float s=Math.Max(1,Math.Min(5,dpi/96f));
+            int corner=0,preference;
+            if (!IsZoomed(hwnd) && Screen.FromHandle(hwnd).Bounds!=r &&
+                DwmGetWindowAttribute(hwnd,33,out preference,4)==0 && preference!=1)
+                corner=Cue.Pixels(s,preference==3?4:8);
+            if (frame.Size!=r.Size || scale!=s || radius!=corner || edges.Count==0) {
+                Dispose();
+                bool failed;
+                var target=Identify(hwnd,out failed);
+                if (target==null || target.windowId!=Action.windowId || target.appId!=Action.appId) return false;
+                scale=s;
+                radius=corner;
+                foreach (var strip in Cue.Edges(r,s)) {
+                    var layer=new Layer(strip,"");
+                    edges.Add(layer);
+                    using (var g=layer.Begin()) Cue.Border(g,r,strip,s,radius);
+                }
+            }
+            var tiles=Cue.Edges(r,s);
+            var strength=(byte)(alpha*(210+45*Cue.Breath(now)));
+            for(int i=0;i<edges.Count;i++) {
+                edges[i].At=tiles[i].Location;
+                edges[i].Present(strength);
+            }
+            frame=r;
+            double hint=Math.Min(alpha,Lit.HintAt(now));
+            var box=Cue.Banner(r,Bounds(hwnd),Action,s);
+            if (hint<=0 || box.IsEmpty) {
+                if (banner!=null) { banner.Dispose(); banner=null; }
+            } else {
+                if (banner==null) banner=new Layer(box,"dsh 正在使用电脑");
+                banner.At=box.Location;
+                using (var g=banner.Begin()) Cue.Status(g,s,Cue.Label(Action),(now%1800)/1800f);
+                banner.Present((byte)(hint*255));
+            }
+            return true;
+        }
+    }
+
+    // A single STA owns all of the transparent layers for one pairing.
+    // EOF tears down every surface even if the host lost its final clear.
+    public static void Animate() {
+        IntPtr old=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if (old==IntPtr.Zero) return;
+        var stream=new Queue<Action>();
+        var codec=new JavaScriptSerializer();
+        var reader=new Thread(delegate() {
+            try {
+                string line;
+                while ((line=Console.ReadLine())!=null) {
+                    var a=codec.Deserialize<Action>(line);
+                    lock(stream) {
+                        if (stream.Count>=128) break;
+                        stream.Enqueue(a);
+                        Monitor.Pulse(stream);
+                    }
+                }
+            } catch (Exception) { }
+            finally { lock(stream) { stream.Enqueue(null); Monitor.Pulse(stream); } }
+        });
+        reader.IsBackground=true;
+        reader.Start();
+        var clock=Stopwatch.StartNew();
+        var surfaces=new Dictionary<string,WindowFeedback>();
+        try {
+            while (true) {
+                Action[] batch;
+                lock(stream) {
+                    if (stream.Count==0) Monitor.Wait(stream,surfaces.Count==0 ? 1000 : 32);
+                    batch=stream.ToArray();
+                    stream.Clear();
+                }
+                long now=clock.ElapsedMilliseconds;
+                foreach (var a in batch) {
+                    if (a==null) return;
+                    if (a.method=="clear" || a.method=="renew") {
+                        foreach (var surface in surfaces.Values) {
+                            if (a.method=="clear") surface.Lit.Release(a.owner);
+                            else surface.Lit.Renew(a.owner,now);
+                        }
+                        continue;
+                    }
+                    try {
+                        WindowFeedback current;
+                        if (!surfaces.TryGetValue(a.windowId,out current)) {
+                            if (surfaces.Count>=32) continue;
+                            current=new WindowFeedback(a);
+                            surfaces.Add(a.windowId,current);
+                        }
+                        current.Action=a;
+                        current.Lit.Hold(a.owner,now);
+                    } catch (Exception) { }
+                }
+                foreach (string id in new List<string>(surfaces.Keys)) {
+                    var surface=surfaces[id];
+                    try { if (surface.Render(now)) continue; } catch (Exception) { }
+                    surface.Dispose();
+                    surfaces.Remove(id);
+                }
+                Application.DoEvents();
+            }
+        } finally {
+            foreach (var surface in surfaces.Values) surface.Dispose();
+            SetThreadDpiAwarenessContext(old);
+        }
+    }
+
+    // Only the physical mouse feedback and cursor guard are action-scoped.
+    sealed class Indicator : IDisposable {
+        readonly Layer pointer;
         readonly float scale;
-        readonly string label;
-        readonly Stopwatch clock=new Stopwatch();
         readonly Action action;
         readonly Rectangle bounds;
-        long lastFrame=-50;
         Point? site;
         CursorSession cursor;
         public void StartPointer(string token) {
@@ -768,7 +967,6 @@ public static class DshWindow {
         public Indicator(Action a, IntPtr h, Rectangle window) {
             action=a;
             bounds=window;
-            label=Cue.Label(a);
             var target=new Point(bounds.Left+a.x,bounds.Top+a.y);
             var screen=Cue.HasPointer(a) && bounds.Contains(target)
                 ? Screen.FromPoint(target).Bounds : Screen.FromHandle(h).Bounds;
@@ -777,29 +975,11 @@ public static class DshWindow {
             if (GetDpiForMonitor(monitor,0,out dpi,out vertical)!=0 || dpi==0) dpi=GetDpiForWindow(h);
             scale=Math.Max(1,Math.Min(5,dpi/96f));
             try {
-                foreach (var strip in Cue.Edges(screen,scale)) edges.Add(new Layer(strip,""));
-                banner=new Layer(Cue.Banner(screen,window,a,scale),"dsh 正在使用电脑 · "+label);
                 if (Cue.HasPointer(a)) {
                     int size=Cue.Pixels(scale,Cue.Radius)*2;
                     pointer=new Layer(new Rectangle(0,0,size,size),"");
                 }
-                clock.Start();
-                Frame(255);
             } catch { Dispose(); throw; }
-        }
-        void Frame(byte opacity) {
-            long ms=clock.ElapsedMilliseconds;
-            if (ms-lastFrame<25 && opacity==255) return;
-            lastFrame=ms;
-            opacity=(byte)(opacity*(0.56f+0.44f*Cue.Ease(ms/90f)));
-            float beat=Cue.Breath(ms);
-            for (int i=0;i<edges.Count;i++) {
-                var edge=edges[i];
-                using (var g=edge.Begin()) Cue.Edge(g,edge.Surface.Size,i,beat);
-                edge.Present((byte)(opacity*(0.76f+0.24f*beat)));
-            }
-            using (var g=banner.Begin()) Cue.Status(g,scale,label,(ms%530)/530f);
-            banner.Present(opacity);
         }
         void PaintAt(Point p, float press, float tilt, byte opacity) {
             int r=pointer.Surface.Width/2;
@@ -822,13 +1002,11 @@ public static class DshWindow {
                 float t=Cue.Ease(travel.ElapsedMilliseconds/duration);
                 var p=new Point(from.X+(int)Math.Round(dx*t),from.Y+(int)Math.Round(dy*t));
                 float arc=4*t*(1-t);
-                Frame(255);
                 PaintAt(p,0,Math.Sign(dx)*arc*9,(byte)(130+125*t));
                 Thread.Sleep(12);
             }
         }
         public void Pulse(IntPtr h,Point p,bool pressed) {
-            Frame(255);
             bool dragging=action.method=="drag" && site.HasValue;
             if (pressed) {
                 // Reach the compressed shape when the input is sent, and
@@ -858,6 +1036,7 @@ public static class DshWindow {
             }
         }
         public void Fade(IntPtr h) {
+            if (!site.HasValue) return;
             // Avoid reporting a failed input if its target closed or the
             // display changed during the purely decorative tail.
             try {
@@ -866,17 +1045,10 @@ public static class DshWindow {
                     Focus(h,bounds);
                     if (site.HasValue && Cursor.Position!=site.Value) break;
                     float ms=tail.ElapsedMilliseconds;
-                    byte opacity=Cue.Fade(ms);
-                    Frame(opacity);
+                    if (ms>=Cue.ReleaseMs(action)) break;
                     if (site.HasValue) {
                         float elapsed=action.method=="click" ? 48+ms : ms;
-                        if (ms>=Cue.ReleaseMs(action)) {
-                            // Clear the halo before handing the hot spot back
-                            // to Windows. The screen border has its own fade.
-                            pointer.Present(0);
-                            ReleasePointer();
-                            site=null;
-                        } else PaintAt(site.Value,Cue.Press(action,elapsed),0,Cue.GlowOpacity(action,ms));
+                        PaintAt(site.Value,Cue.Press(action,elapsed),0,Cue.GlowOpacity(action,ms));
                     }
                     Application.DoEvents();
                     Thread.Sleep(15);
@@ -887,8 +1059,6 @@ public static class DshWindow {
         public void Dispose() {
             try { if (pointer!=null) pointer.Dispose(); }
             finally { ReleasePointer(); }
-            if (banner!=null) banner.Dispose();
-            foreach (var edge in edges) edge.Dispose();
         }
     }
 
@@ -906,7 +1076,6 @@ public static class DshWindow {
             Check(Bounds(hwnd)==bounds, "窗口已移动或调整大小，请重新截图。");
             bitmap.Save(stream,ImageFormat.Png);
             Check(stream.Length<=16*1024*1024, "截图超过 16 MiB，请缩小窗口。");
-            if (hwnd==GetForegroundWindow()) using (var cue = new Indicator(a,hwnd,bounds)) cue.Fade(hwnd);
             return new { state="ok",width,height,png=Convert.ToBase64String(stream.ToArray()) };
         }
     }

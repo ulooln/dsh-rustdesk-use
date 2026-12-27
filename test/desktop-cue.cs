@@ -86,6 +86,20 @@ public static class CueTest {
         }
         Require(DshWindow.Cue.DragTilt(Point.Empty,new Point(100,5),1)==9 &&
             DshWindow.Cue.DragTilt(Point.Empty,new Point(-12,5),2)<0,"drag direction");
+        var lit=new DshWindow.Presence();
+        lit.Hold("first",0);
+        Require(lit.At(0,true)==1 && lit.At(12000,true)==1 && lit.HintAt(12000)==0,"hold between actions");
+        lit.Hold("first",12000);
+        Require(lit.HintAt(13000)==0,"hint replayed on another action");
+        lit.Hold("second",13000);
+        lit.Release("first");
+        Require(lit.At(25000,true)==1,"another session cleared the border");
+        lit.Renew("second",50000);
+        Require(lit.At(75000,true)==1,"lost a long active turn");
+        lit.Release("second");
+        Require(lit.At(75001,true)==1 && lit.At(75501,true)==0.5,"turn end fade");
+        lit.Hold("next",75600);
+        Require(lit.At(75600,true)==1 && lit.At(136000,false)==0,"resume or idle safety");
         var screen=new Rectangle(-1920,-120,1920,1080);
         var action=new DshWindow.Action { method="click",x=960,y=96,count=1 };
         Require(DshWindow.Cue.HasPointer(action) && DshWindow.Cue.Label(action)=="单击","wrong pointer action");
@@ -100,22 +114,22 @@ public static class CueTest {
         Require(!DshWindow.Cue.HasPointer(shot) &&
             !DshWindow.Cue.HasPointer(new DshWindow.Action {method="typeText"}),"phantom pointer");
         foreach (float s in new [] { 1f,1.25f,1.5f,2f }) {
-            var strips=DshWindow.Cue.Edges(screen,s);
+            var frame=new Rectangle(-1680,-75,1120,780);
+            var strips=DshWindow.Cue.Edges(frame,s);
             for (int i=0;i<4;i++) {
                 Rectangle tile=strips[i];
-                Require(screen.Contains(tile) && !tile.Contains(-960,420),"incorrect negative screen origin");
+                Require(frame.Contains(tile) && !tile.Contains(-960,420),"border escaped the target window");
                 using (var layer=new DshWindow.Layer(tile,"")) {
-                    using (var g=layer.Begin()) DshWindow.Cue.Edge(g,tile.Size,i,1);
+                    using (var g=layer.Begin()) DshWindow.Cue.Border(g,frame,tile,s,(int)(8*s));
                     int w=tile.Width,h=tile.Height;
                     Color outer=layer.Surface.GetPixel(i<2 ? w/2 : i==2 ? 0 : w-1,i>=2 ? h/2 : i==0 ? 0 : h-1);
                     Color inner=layer.Surface.GetPixel(i<2 ? w/2 : i==2 ? w-1 : 0,i>=2 ? h/2 : i==0 ? h-1 : 0);
-                    Color mid=layer.Surface.GetPixel(w/2,h/2);
-                    Require(outer.B>outer.R && outer.A>100 && outer.A<160 && mid.A<outer.A &&
-                        mid.A>inner.A && inner.A<8,"gradient orientation or opacity");
-                    using (var g=layer.Begin()) DshWindow.Cue.Edge(g,tile.Size,i,0);
-                    Require(layer.Surface.GetPixel(w/2,h/2).A<mid.A,"edge did not breathe");
+                    Require(outer.B>outer.R && outer.A>150 && inner.A<10,"window border orientation");
+                    if(i==0)Require(layer.Surface.GetPixel(0,0).A==0,"rounded corner painted outside window");
                 }
             }
+            Require(frame.Contains(DshWindow.Cue.Banner(frame,frame,shot,s)),"hint escaped the target window");
+            Require(DshWindow.Cue.Banner(new Rectangle(8,8,80,60),frame,shot,s).IsEmpty,"tiny window");
             Rectangle top=DshWindow.Cue.Banner(screen,screen,shot,s);
             Rectangle bottom=DshWindow.Cue.Banner(screen,screen,action,s);
             Require(screen.Contains(top) && screen.Contains(bottom) && top.Top<bottom.Top &&

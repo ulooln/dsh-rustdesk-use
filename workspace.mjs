@@ -12,6 +12,7 @@ import { createHostKeys, hostAlias } from './hostkey.mjs'
 import { errorWithDiagnostic } from './diagnostic.mjs'
 import { connectionAccess } from './access.mjs'
 import { computerAction, newerHelper } from './desktop-channel.mjs'
+import { appPermissions } from './computer-use.mjs'
 import { pairDesktop } from './desktop-host.mjs'
 import { desktopKit, kitVersion } from './desktop-kit.mjs'
 
@@ -153,10 +154,46 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     link.managed?.close()
   }
 
+  // Mirror dsh-cua-animations' turn ownership. Send random owner tokens, not
+  // DSH session IDs. Old helpers never receive unsupported lifecycle packets.
+  const turns=new WeakSet()
+  function release(link,session) {
+    for (const [caller,cue] of link.cues ?? []) {
+      if (session && caller!==session) continue
+      clearInterval(cue.timer)
+      link.cues.delete(caller)
+      if (!cue.desktop.signal.aborted) cue.desktop.cue(link.project,cue.id,'clear')
+    }
+  }
+  function endTurn(session) {
+    turns.delete(session)
+    for (const link of links.values()) release(link,session)
+  }
+  function cueOwner(link,session,desktop) {
+    if (!desktop.cue) return
+    link.cues ??= new Map()
+    let cue=link.cues.get(session)
+    if (!cue) {
+      cue={desktop,id:randomUUID().replaceAll('-','')}
+      link.cues.set(session,cue)
+      // Without turn/start (older hosts), the helper retains the native
+      // 60-second inactivity fallback rather than renewing indefinitely.
+      if (turns.has(session)) {
+        cue.timer=setInterval(()=>{
+          if (desktop.signal.aborted || link.desktop!==desktop || !turns.has(session)) release(link,session)
+          else desktop.cue(link.project,cue.id,'renew')
+        },25000)
+        cue.timer.unref()
+      }
+    }
+    return cue.id
+  }
+
   function detach(id) {
     const attempt = pending.get(id)
     if (attempt) discard(id, attempt)
     const link = links.get(id)
+    if (link) release(link)
     link?.abort.abort()
     link?.managed?.close()
     links.delete(id)
@@ -263,6 +300,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       windows: l.machine.release, arch: l.machine.arch, root: desktop?.machine.root ?? l.machine.root,
       automatic: !!l.managed, verifiedAt: l.verifiedAt, lastError: l.lastError,
       ...(sidebar && {kitRelation}),
+      ...(sidebar && !offline && desktop?.permissions && {appPermissions:desktop.permissions.list()}),
       ...(sidebar && l.helperSetup && {helperSetup:l.helperSetup}),
       ...(sidebar && l.lastDiagnostic ? { lastDiagnostic: l.lastDiagnostic } : {}), lastJob: l.lastJob }
   }
@@ -509,6 +547,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         throw new Error('请先断开已配对的交互桌面。')
       // The paired desktop remains the default. Changing whether the second
       // route is available still invalidates all previous consent.
+      release(link)
       link.dual = mode === 'dual'
       link.access.retarget()
       return
@@ -525,18 +564,25 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
           throw new Error('请用普通权限打开交互桌面助手。')
         if (desktop.signal.aborted || desktop.machine.hostname !== link.machine.hostname)
           throw new Error('交互桌面已断开或主机名与 SSH 主机不一致。')
+        if (desktop.identity) {
+          desktop.permissions=await appPermissions(home,[id,pairingRecord(link),desktop.identity,desktop.machine.user])
+          combined.throwIfAborted()
+          check()
+        }
       } catch (err) {
         desktop?.close()
         throw err
       } finally { link.pairing = false }
     } else if (mode !== 'lite' || !link.desktop) throw new Error('无效的执行环境选择。')
     const old = link.desktop
+    release(link)
     link.desktop = desktop
     link.dual = mode === 'dual'
     link.replacing = false
     old?.close()
     function resetTarget() {
       if (link.desktop !== desktop) return
+      release(link)
       link.access.retarget()
       link.jobs = new Map()
       link.lastJob = link.lastError = link.lastDiagnostic = undefined
@@ -643,6 +689,22 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       await serialize(() => change(key, action === 'save' ? body.host : null, body.createOnly, id))
     } else if (action === 'trust' || action === 'login' || action === 'adminLogin' || action === 'repairKeys' || action === 'cancelTrust') {
       Object.assign(result, await decide(id, body, signal))
+    } else if (action === 'forgetApp') {
+      const link=links.get(id)
+      const desktop=link?.desktop
+      const caller=sessions?.get(sessionId)
+      const check=()=>{
+        signal.throwIfAborted()
+        const current=link?.access.describe(caller,true)
+        if (!id || id!==body.expectedWorkspaceId || !caller || caller!==sessions.get(sessionId) ||
+          link!==links.get(id) || !current?.canWorkspace || current.revision!==body.revision || body.scope!=='workspace' ||
+          !desktop?.permissions || desktop.signal.aborted || link.desktop!==desktop ||
+          !desktop.permissions.list().some(item=>item.id===body.app))
+          throw new Error('应用权限已变化，请刷新后重试。')
+      }
+      check()
+      await desktop.permissions.forget(body.app,check)
+      release(link)
     } else if (action === 'checkKit') {
       const link = links.get(id)
       const caller = sessions?.get(sessionId)
@@ -682,6 +744,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         }
         const review = link.access.change(sessionId, body)
         if (review) result.highReview = review
+        else release(link)
       }
     } else if (action === 'disconnect') {
       detach(id)
@@ -839,8 +902,10 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       (high ? '警告：本次操作使用高权限 SSH 令牌（' + context.integrity + '），请核对命令、文件和影响范围。\n' : '') + detail
     const { recheck, confined, canAsk, revision, callerVersion } = await l.access.authorize(session, approval, { agent: exec.agent, toolName,
       callId: exec.callId, signal, reason }, outside, high)
+    const appRevision=action && desktop.permissions?.version
     async function checkWorkspace() {
       signal.throwIfAborted()
+      if (action && desktop.permissions?.version!==appRevision) throw new Error('应用权限已变化，请重新选择应用。')
       if (l.desktop !== paired || modeOf(l) !== mode || l.pairing || l.replacing) throw new Error('执行环境已变化，请重新确认。')
       if (exec.agent.session !== session || (await workspaceOf(session.id, session))?.id !== id)
         throw new Error('dsh 工作区已变化，请重新确认主机。')
@@ -865,8 +930,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       return reply
     }
     if (action) return computerUse({desktop,revision,callerVersion,exec,signal,check:checkWorkspace,action,
-      host:t.name + ' · ' + desktop.machine.user,
-      send:a=>request({...meta,action:a})})
+      host:t.name + ' · ' + desktop.machine.user,permissions:desktop.permissions,
+      send:a=>request({...meta,action:a,...(a.windowId && desktop.cue && {cueOwner:cueOwner(l,session,desktop)})})})
     if (file) {
       const result = await file.perform((operation,payload) => request({...operation,project},payload))
       return {...result,...context}
@@ -926,10 +991,13 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   }
 
   function invalidateAccess(session) {
-    for (const link of links.values()) link.access.invalidate(session)
+    for (const link of links.values()) {
+      release(link,session)
+      link.access.invalidate(session)
+    }
   }
 
-  return { ui, tool, takeKit, invalidateAccess, dispose() {
+  return { ui, tool, takeKit, invalidateAccess, beginTurn:session=>turns.add(session), endTurn, dispose() {
     shutdown.abort()
     for (const id of links.keys()) detach(id)
     for (const id of pending.keys()) detach(id)

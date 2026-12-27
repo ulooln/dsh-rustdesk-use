@@ -878,6 +878,16 @@ window.__ModuleLoader__.load({
           : '首次运行命令会部署写入沙箱。文件传输可用本地 dsh 工作区，区外交换目录需审批。'),
         granted ? button('撤销授权', () => change('revoke'), { disabled: !!busy, className: 'warn' })
           : canGrant && button('授权本次连接', () => setReview(true), { disabled: !!busy, className: 'primary' }),
+        active.desktop?.connected && active.desktop.computerUse && h('details',{className:'setup kit'},
+          h('summary',null,'Computer Use 应用权限 · '+active.desktop.user),
+          box('sub',
+            hint('完全权限下选择「跟随会话」可直接在对话中授权应用。系统键鼠单独确认，不会授权命令或高权限 SSH。'),
+            active.appPermissions ? hint('记住的选择只用于本工作区、远程主机和桌面账户。移除后需重新选择应用。') :
+              hint('请升级助手并重新配对后使用「记住对此应用的选择」。'),
+            ...(active.appPermissions ?? []).map(item=>h('div',{key:item.id,className:'line'},
+              h('span',null,item.name),hint(item.allow?'允许':'拒绝'),
+              button('移除',()=>run('forgetApp',{scope,revision,app:item.id}),{disabled:!!busy || !canWorkspace}))),
+            active.appPermissions && button('刷新应用权限',()=>run('list',{}),{disabled:!!busy}))),
         active.channels?.ssh.enabled && active.channels.ssh.highPrivilege &&
           h(HighAccess,{active,workspace,busy,run}),
         review && h(GrantDialog, { host, active, workspace, cancel: () => setReview(false),

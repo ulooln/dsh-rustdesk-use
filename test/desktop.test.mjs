@@ -34,7 +34,7 @@ async function listen(t,options={}) {
     t.after(()=>stream.destroy())
     const client=await pairChannel(stream,secret,AbortSignal.timeout(4000))
     t.after(client.close)
-    return (op,extra={},data)=>client.request({op,project:'demo',...extra},data,signal)
+    return Object.assign((op,extra={},data)=>client.request({op,project:'demo',...extra},data,signal),{cue:client.cue})
   }
   return {enter,port:server.port}
 }
@@ -292,6 +292,26 @@ test('native desktop worker roundtrips a binary, PowerShell environment, exit co
     assert.equal((await request('status',{job})).meta.exitCode,7)
     assert.deepEqual((await request('pull',{remote:'output.bin'})).data,input)
   })
+test('animation lifecycle packets stay one-way and never reach the action dispatcher',async t=>{
+  const events=[]
+  const owner='a'.repeat(32)
+  const {enter}=await listen(t,{inspect:async()=>({...active,sid:'test-account'}),sandbox:async()=>null,
+    run:async()=>encode({state:'ready'}),computer:async()=>({state:'ok'}),
+    animator:{hold:async(id,a)=>events.push([id,a.method]),control:(id,method)=>events.push([id,method])}})
+  const request=await enter()
+  const {meta}=await request('open')
+  assert.equal(meta.cueProtocol,1)
+  assert.match(meta.desktopIdentity,/^[a-f0-9]{64}$/)
+  assert.ok(!JSON.stringify(meta).includes('test-account'))
+  const action={method:'activate',windowId:'111:202:303',appId:'a'.repeat(24)}
+  await request('computer_use',{action,cueOwner:owner})
+  request.cue('other',owner,'clear')
+  request.cue('demo',owner,'renew')
+  request.cue('demo',owner,'clear')
+  assert.equal((await request('computer_use',{action:{method:'getApps'}})).meta.state,'ok')
+  assert.deepEqual(events,[[owner,'activate'],[owner,'renew'],[owner,'clear']])
+})
+
 test('paired Computer Use sends PNG bytes once, rejects replay and locked or switched desktops',async t=>{
   const target={appId:'d'.repeat(24),windowId:'111:202:303'}
   let state=active

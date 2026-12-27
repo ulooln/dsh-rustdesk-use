@@ -1,3 +1,7 @@
+import { randomUUID } from 'node:crypto'
+import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { sha256 } from './wire.mjs'
 import { computerMethods, inputMethods, pointerMethods } from './desktop-channel.mjs'
 
 const str = description => ({type:'string',description})
@@ -25,39 +29,98 @@ export const computerOutput = {
   }
 }
 
-// Match the dsh-cua approval card contract. A remote executable is never a
-// persistent local grant. Pairing and workspace permissions remain prerequisites.
-async function consent(ctx, agent, signal, check, decisions, host, app) {
-  const id = app ? 'cua-app-access' : 'cua-mouse-control'
-  const key = app?.appId ?? id
-  const denied = app ? '此对话未获准访问该应用。' : '此对话未获准使用远程系统键鼠。'
-  if (decisions.has(key)) {
-    if (!decisions.get(key)) throw new Error(denied)
-    return 'reused'
+// Adapted from dsh-cua ApplicationAccess.select and SystemInputControl.approve
+// (MIT, Copyright (c) 2026 DeepSeek). Use the host's question lifetime and
+// approval renderer, but never put remote grants into the local app database.
+export async function appPermissions(home, scope) {
+  const file=join(home,'cua-'+sha256(JSON.stringify(scope))+'.json')
+  let entries=new Map(), version=0, queue=Promise.resolve()
+  try {
+    const rows=JSON.parse(await readFile(file,'utf8'))
+    if (!Array.isArray(rows) || rows.length>512) throw new Error('invalid')
+    for (const row of rows) {
+      if (!/^[a-f0-9]{64}$/.test(row.id) || typeof row.name!=='string' || typeof row.allow!=='boolean')
+        throw new Error('invalid')
+      entries.set(row.id,{id:row.id,name:row.name,allow:row.allow})
+    }
+  } catch(err) {
+    if (err.code!=='ENOENT') throw new Error('无法读取远程应用权限，请检查 dsh 插件目录。')
   }
+  function edit(id,row,check) {
+    const commit=queue.then(async()=>{
+      await check()
+      const next=new Map(entries)
+      if (row) next.set(id,row)
+      else next.delete(id)
+      if (next.size>512) throw new Error('已记住的应用过多，请先移除不再使用的授权。')
+      const tmp=file+'.'+randomUUID()+'.tmp'
+      try {
+        await writeFile(tmp,JSON.stringify([...next.values()]),{mode:0o600,flag:'wx'})
+        await check()
+        await rename(tmp,file)
+      } finally { await unlink(tmp).catch(()=>{}) }
+      entries=next
+      if (!row) version++
+    })
+    queue=commit.catch(()=>{})
+    return commit
+  }
+  return {
+    get version(){return version},
+    list:()=>[...entries.values()],
+    get:id=>entries.get(id)?.allow,
+    save:(id,name,allow,check)=>edit(id,{id,name,allow},check),
+    forget:(id,check)=>edit(id,null,check)
+  }
+}
+
+async function consent(ctx, agent, signal, check, decisions, host, app, permissions) {
+  const id = app ? 'cua-app-access' : permissions ? 'cua-system-input' : 'cua-mouse-control'
+  const key = app ? sha256(JSON.stringify([app.appId,app.path])) : id
+  const denied = app ? '此对话未获准访问该应用。' : '此对话未获准使用远程系统键鼠。'
+  const remember = !!app && !!permissions && !!app.path
+  const saved = remember ? permissions.get(key) : undefined
+  if (saved === false || decisions.get(key) === false) throw new Error(denied)
+  if (saved === true) return 'remembered'
+  if (decisions.get(key) === true) return 'reused'
   const questions = ctx.get?.('userQuestions',false)
   if (!questions?.ask) throw new Error('dsh 对话授权不可用，无法操作桌面。')
   const approve = 'Allow for this session', reject = 'Deny'
   const question = app
-    ? {en:'Allow Computer Use to read, capture and control ' + app.name + ' on ' + host + '?',
-       zh:'允许 Computer Use 查看、截图和操作 ' + host + ' 上的 ' + app.name + ' 吗？'}
+    ? {en:'Allow computer use to read, capture, and control ' + app.name + ' on ' + host + '?',
+       zh:'允许智能体自动操作此应用吗？'}
     : {en:'Allow Computer Use to use the system mouse and keyboard on ' + host + '?',
-       zh:'允许 Computer Use 使用 ' + host + ' 的系统鼠标和键盘吗？'}
-  const path = app ? app.path + '\n' : ''
-  const detail = {
+       zh:'允许智能体使用远程系统鼠标和键盘吗？'}
+  const path = host + (app ? ' · ' + app.path : '') + '\n'
+  const detail = remember ? {
+    en:path + 'Allows viewing and controlling this app. Remember only for this workspace, host, desktop account and executable path. Manage in RustDesk connection settings.',
+    zh:path + '允许后可查看、截图和操作此应用。记住的选择仅限本工作区、主机、桌面账户及应用路径，可在「RustDesk 连接」中移除。'
+  } : {
     en:path + 'Only this conversation and pairing. Window content may include data outside the workspace.',
     zh:path + '仅本次配对中的当前对话有效。窗口可能包含工作区外的数据。'
   }
-  const intent = {kind:'approval', approve, reject, ...(app && {subject:{name:app.name}}),
-    display:{question,detail,approve:{en:approve,zh:'本会话允许'}}}
-  const result = await questions.ask({agent,signal,questions:[{id,question:question.en,detail:detail.en,
-    options:[{label:approve},{label:reject}],intent}]})
+  const options = [{ label: 'Allow for this session' }, { label: 'Deny' }]
+  if (remember) options.push({ label: 'Always allow' }, { label: 'Always deny' })
+  const icon=typeof app?.icon==='string' && app.icon.length<=65536 && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(app.icon) ? app.icon : undefined
+  const intent = {kind:'approval',approve,reject,
+    ...(app && {subject:{name:app.name,...(icon && {icon})}}),
+    // Earlier DSH clients use always for the allow-only persistent choice.
+    ...(remember && {remember:{approve:'Always allow',reject:'Always deny'},always:'Always allow'}),
+    display:{question,detail,approve:{en:approve,zh:remember?'允许':'本会话允许'}}}
+  const result = await questions.ask({agent,signal,questions:[{id,question:question.en,detail:detail.en,options,intent}]})
+  signal.throwIfAborted()
   await check()
   const answer = result?.answers?.[0]
-  const allowed = result?.answers?.length===1 && answer?.id===id && !answer.custom?.trim() &&
-    Array.isArray(answer.selected) && answer.selected.length===1 && answer.selected[0]===approve
-  decisions.set(key,allowed)
-  if (!allowed) throw new Error(denied)
+  const chosen = result?.answers?.length===1 && answer?.id===id && !answer.custom?.trim() &&
+    Array.isArray(answer.selected) && answer.selected.length===1 ? answer.selected[0] : undefined
+  if (remember && (chosen==='Always allow' || chosen==='Always deny')) {
+    await permissions.save(key,app.name,chosen==='Always allow',check)
+    await check()
+    if (chosen==='Always deny') throw new Error(denied)
+    return 'saved_now'
+  }
+  decisions.set(key,chosen===approve)
+  if (chosen!==approve) throw new Error(denied)
   return 'approved_now'
 }
 
@@ -102,8 +165,9 @@ function convert(action, frame) {
 
 export function createComputerUse(ctx) {
   const pairs = new WeakMap()
-  return async ({desktop, revision, callerVersion, exec, signal, check, send, action, host}) => {
+  return async ({desktop, revision, callerVersion, exec, signal, check, send, action, host, permissions}) => {
     const {agent} = exec
+    if (agent.session.header?.origin==='subagent') throw new Error('请从主对话操作远程桌面。')
     const {method,appId,windowId} = action
     let pair = pairs.get(desktop)
     if (!pair || pair.revision!==revision) {
@@ -114,10 +178,10 @@ export function createComputerUse(ctx) {
     if (pair.busy) throw new Error('桌面有正在进行的操作或授权，请等待完成。')
     pair.busy = true
     try {
-      let state = pair.callers.get(agent)
-      if (!state || state.session!==agent.session || state.version!==callerVersion) {
-        state = {session:agent.session,apps:new Map(),decisions:new Map(),windows:new Map(),version:callerVersion}
-        pair.callers.set(agent,state)
+      let state = pair.callers.get(agent.session)
+      if (!state || state.version!==callerVersion || state.permissions!==permissions?.version) {
+        state = {apps:new Map(),decisions:new Map(),windows:new Map(),version:callerVersion,permissions:permissions?.version}
+        pair.callers.set(agent.session,state)
       }
       // Report only how this invocation was authorized. The host answer
       // cannot tell us whether a particular client actually rendered a card.
@@ -128,9 +192,9 @@ export function createComputerUse(ctx) {
         if (!app) throw new Error('请先通过 getApps 选择应用。')
         if (windowId && !state.windows.get(appId)?.has(windowId)) throw new Error('请先通过 getWindows 选择窗口。')
         if (pointerMethods.includes(method)) convert(action,state.frame)
-        authorization.application = await consent(ctx,agent,signal,check,state.decisions,host,app)
+        authorization.application = await consent(ctx,agent,signal,check,state.decisions,host,app,permissions)
         if (inputMethods.includes(method))
-          authorization.systemInput = await consent(ctx,agent,signal,check,state.decisions,host)
+          authorization.systemInput = await consent(ctx,agent,signal,check,state.decisions,host,undefined,permissions)
       }
       const save = method==='screenshot' && await screenshotStore(ctx,agent,signal)
       await check()

@@ -6,7 +6,11 @@ import { promisify } from 'node:util'
 import { join } from 'node:path'
 import { windowLoader } from '../desktop-helper.mjs'
 import { computerAction } from '../desktop-channel.mjs'
-import { createComputerUse, computerOutput, computerSpec } from '../computer-use.mjs'
+import { EventEmitter } from 'node:events'
+import { tmpdir } from 'node:os'
+import { mkdtemp } from 'node:fs/promises'
+import { animationWorker } from '../desktop-helper.mjs'
+import { appPermissions, createComputerUse, computerOutput, computerSpec } from '../computer-use.mjs'
 
 const appId='a'.repeat(24), windowId='123:456:789'
 const app={appId,name:'Test.exe',path:'C:\\Test.exe'}
@@ -189,6 +193,81 @@ test('screenshots use dsh image attachments and model pixels, reject stale and o
   services.llm.resolveModelInfo=()=>({inputModalities:['text']})
   await assert.rejects(call('screenshot'),/图片输入/)
   assert.equal(calls.at(-1).method,'drag')
+})
+
+test('DSH native remember choices are scoped, revocable and never grant system input',async()=>{
+  const dir=await mkdtemp(join(process.env.VM_TEST_DIR||tmpdir(),'app-permissions-'))
+  const scopeId=['workspace','host','account']
+  const h=harness()
+  h.scope.permissions=await appPermissions(dir,scopeId)
+  h.services.userQuestions.ask=async({questions:[q]})=>{
+    h.prompts.push(q)
+    assert.equal(q.id,appQuestion)
+    assert.deepEqual(q.intent.remember,{approve:'Always allow',reject:'Always deny'})
+    assert.equal(q.intent.always,q.intent.remember.approve)
+    return {answers:[{id:q.id,selected:[q.intent.remember.approve]}]}
+  }
+  await h.call('getApps')
+  assert.equal((await h.call('getWindows')).authorization.application,'saved_now')
+  const next=harness()
+  next.scope.permissions=await appPermissions(dir,scopeId)
+  await next.call('getApps')
+  assert.equal((await next.call('getWindows')).authorization.application,'remembered')
+  assert.equal(next.prompts.length,0)
+  await next.call('pressKey',{key:'tab'})
+  assert.equal(next.prompts.length,1)
+  assert.equal(next.prompts[0].id,'cua-system-input')
+  assert.equal(next.prompts[0].intent.remember,undefined)
+  for (const i of [0,1,2]) {
+    const other=[...scopeId]
+    other[i]='different'
+    assert.equal((await appPermissions(dir,other)).list().length,0)
+  }
+  await next.scope.permissions.forget(next.scope.permissions.list()[0].id,async()=>{})
+  assert.equal((await appPermissions(dir,scopeId)).list().length,0)
+  await assert.rejects(next.call('getWindows'),/getApps/)
+  next.services.userQuestions.ask=async({questions:[q]})=>({answers:[{id:q.id,selected:[q.intent.remember.reject]}]})
+  await next.call('getApps')
+  await assert.rejects(next.call('getWindows'),/未获准/)
+  const last=harness()
+  last.scope.permissions=await appPermissions(dir,scopeId)
+  await last.call('getApps')
+  await assert.rejects(last.call('getWindows'),/未获准/)
+  assert.equal(last.prompts.length,0)
+})
+
+test('one application and one input card survive agent wrapper changes in the same live chat',async()=>{
+  const h=harness()
+  await h.discover()
+  await h.call('pressKey',{key:'tab'})
+  h.scope.exec.agent={session:h.scope.exec.agent.session}
+  await h.call('pressKey',{key:'tab'})
+  assert.equal(h.prompts.length,2)
+  h.scope.exec.agent={session:{header:{origin:'subagent'}}}
+  await assert.rejects(h.call('getApps'),/主对话/)
+})
+
+test('the paired animator reuses one process without receiving input text and closes its pipe on abort',async()=>{
+  const signal=new AbortController()
+  const packets=[]
+  let started=0,closed=0
+  const painter=animationWorker(signal.signal,assert.fail,(_file,args)=>{
+    assert.match(args.at(-1),/::Animate/)
+    started++
+    const proc=new EventEmitter()
+    proc.stdin={on(){},write(data){packets.push(JSON.parse(data))},end(){closed++;setImmediate(()=>proc.emit('exit'))}}
+    return proc
+  },'C:\\Windows')
+  await painter.hold('session',{appId,method:'getWindows'})
+  await painter.hold('session',{...target,method:'typeText',text:'do not disclose'})
+  await painter.hold('session',{...target,method:'pressKey',key:'ctrl+x'})
+  painter.control('session','clear')
+  signal.abort()
+  await painter.hold('session',{...target,method:'activate'})
+  assert.equal(started,1)
+  assert.equal(closed,1)
+  assert.deepEqual(packets.slice(1).map(x=>x.method),['typeText','pressKey','clear'])
+  assert.doesNotMatch(JSON.stringify(packets),/do not disclose|ctrl\+x/)
 })
 
 test('only bounded single-window actions are allowed on either end',()=>{

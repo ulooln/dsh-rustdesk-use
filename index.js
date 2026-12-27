@@ -69,10 +69,13 @@ export function apply(ctx, config) {
     }
   })
   ctx.on?.('session/event', (session, event) => {
+    if (event.type==='turn/start') vm.beginTurn(session)
+    if (event.type==='turn/end') vm.endTurn(session)
     if (['approval/policy', 'permission/preset', 'sandbox/mode'].includes(event.type))
       vm.invalidateAccess(session)
   })
-  ctx.on?.('session/disposed', session => vm.invalidateAccess(session))
+  ctx.on?.('session/disposed', session => {vm.endTurn(session);vm.invalidateAccess(session)})
+  ctx.on?.('agent/disposed', ({agent}) => { if (agent?.session) vm.endTurn(agent.session) })
   ctx.effect(() => () => vm.dispose(), 'rustdesk-use: disconnect')
   ctx.effect(() => ctx.connection.fetch.register({
     path: '/api/rustdesk-use', methods: ['POST','GET'], requestBody: 'buffered',

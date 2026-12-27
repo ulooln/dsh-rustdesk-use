@@ -61,7 +61,7 @@ export function connectionAccess(sessions, policyOf, signal) {
     } else if (policy === 'never') {
       effect = 'blocked'
       message = never + (canGrant
-        ? '请在「RustDesk 连接 → 远程操作权限」中为工作区授权本次连接。'
+        ? '命令和文件操作需授权本次连接。已配对的 Computer Use 可在对话中按应用授权。'
         : mode === 'follow' ? '请从同一工作区的主对话设置远程操作权限。' : askHint)
     } else if (policy !== 'ask') {
       message = '无法确认会话权限。每次操作仍须由 dsh 批准。'
@@ -115,7 +115,10 @@ export function connectionAccess(sessions, policyOf, signal) {
     const selected = state
     const version = changes.get(session)
     const info = evaluate(session)
-    if (info.effect === 'blocked') throw new Error(info.message)
+    // DSH's application card is independent of shell approval policy. This
+    // exception only reaches the paired, application-gated Computer Use path.
+    const appConsent = request.toolName==='vm_computer_use' && !high && info.canGrant
+    if (info.effect === 'blocked' && !appConsent) throw new Error(info.message)
     const highApproval = high && !(info.highGranted && info.effect === 'authorized')
     if (highApproval && info.policy !== 'ask')
       throw new Error('高权限 SSH 通道未授权。请在主对话的「高权限通道」单独授权。未执行，禁止自动改用其他通道。')
