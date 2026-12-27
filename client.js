@@ -9,6 +9,10 @@ window.__ModuleLoader__.load({
   --vm-ok: #087b60; --vm-bad: #bb3434; color: var(--vm-fg); font: 14px/1.5 system-ui,sans-serif; }
 @media (prefers-color-scheme:dark){.rdvm{--vm-fg:var(--dsw-alias-label-primary,#edf2fa);--vm-surface:var(--dsw-alias-bg-layer-1,#20242d);--vm-muted:var(--dsw-alias-label-secondary,#a6b1c0);--vm-ok:#44c9a3;--vm-bad:#ff9191}}
 .rdvm * {box-sizing:border-box}
+.rdvm.remote-approval{display:grid;gap:12px;padding:16px 20px;border:1px solid #df9600;border-radius:18px;background:var(--vm-surface);overflow-wrap:anywhere}
+.rdvm.remote-approval>.line:first-child{color:#df9600}
+.rdvm.remote-approval .description{white-space:pre-wrap;color:var(--vm-muted)}
+.rdvm.remote-approval input[type=checkbox]{width:18px;height:18px;min-height:0;accent-color:var(--vm-accent)}
 .rdvm button,.rdvm input,.rdvm select{font:inherit;line-height:1.35;color:inherit;border:1px solid var(--vm-line);background:transparent;border-radius:8px;padding:8px 11px;min-height:34px}
 .rdvm button{cursor:pointer;font-size:13px;white-space:nowrap;display:inline-flex;align-items:center;gap:6px;justify-content:center}
 .rdvm button:hover:not(:disabled){background:var(--vm-soft)}
@@ -1147,6 +1151,91 @@ window.__ModuleLoader__.load({
               failed && h(ErrorNotice, { message: failedMessage, diagnostic: failedDiagnostic })))))
     }
 
+    // Adapted from dsh-cua's ApplicationApproval (MIT, see THIRD_PARTY.md).
+    // Elect only our remote prompts, independently of the local CUA provider.
+    function selectRemoteApproval({ pendingInteraction: pending }) {
+      if (pending?.kind !== 'question' || pending.questions?.length !== 1) return null
+      const item = pending.questions[0]
+      const app = item?.id === 'rustdesk-cua-app-access'
+      if (!app && item?.id !== 'rustdesk-cua-system-input') return null
+      const intent = item.intent
+      if (intent?.kind !== 'approval' || intent.approve !== 'Allow for this session' || intent.reject !== 'Deny') return null
+      const labels = [intent.approve,intent.reject]
+      if (intent.remember) {
+        if (!app || intent.always !== undefined || intent.remember.approve !== 'Always allow' ||
+            intent.remember.reject !== 'Always deny') return null
+        labels.push(intent.remember.approve,intent.remember.reject)
+      } else if (intent.always !== undefined) {
+        if (!app || intent.always !== 'Always allow') return null
+        labels.push(intent.always)
+      }
+      if (item.multiSelect || item.options?.length !== labels.length ||
+          labels.some((label,i)=>item.options[i]?.label !== label)) return null
+      return {pending,item,intent,app}
+    }
+
+    // Some Web distributions omit the approval factory along with local CUA.
+    // Answer on the same pending request, never create another prompt.
+    function RemoteApprovalFallback({card}) {
+      const [save,setSave] = useState(false)
+      const [busy,setBusy] = useState(false)
+      const [error,setError] = useState(false)
+      const sending = useRef(false)
+      async function answer(action) {
+        if (sending.current || !card.canAnswer()) return
+        sending.current = true
+        setBusy(true)
+        setError(false)
+        try { await action() }
+        catch { sending.current = false; setBusy(false); setError(true) }
+      }
+      const actions = save && card.remember ? card.remember : card
+      const disabled = busy || !card.canAnswer()
+      return box('rdvm remote-approval',
+        box('line', h('strong',null,'等待审批'), h('small',{className:'push'},'RustDesk · Computer Use')),
+        card.subject && box('line',card.subject.icon && h('img',{src:card.subject.icon,width:40,height:40,alt:''}),
+          h('strong',null,card.subject.name)),
+        box('line',h('strong',null,card.title),card.warning && h('details',null,
+          h('summary',null,card.warning.label),h('small',null,card.warning.detail))),
+        h('div',{className:'description'},card.description),
+        card.remember && h('label',{className:'line'},
+          h('input',{type:'checkbox',checked:save,disabled,onChange:e=>setSave(e.target.checked)}),'记住对此应用的选择'),
+        error && h('small',{role:'alert'},'未能提交，请检查当前对话后重试。'),
+        box('line',button('拒绝',()=>answer(actions.onReject),{className:'push',disabled}),
+          button(card.allowLabel,()=>answer(actions.onAllow),{className:'primary',disabled}),
+          card.onAlways && button('始终允许',()=>answer(card.onAlways),{disabled})))
+    }
+
+    function RemoteApproval({matched:{pending,item,intent,app},renderFactorySlot,useQuestionCard,resolveText}) {
+      const countdown = useQuestionCard?.(pending.key,snapshot=>snapshot?.autoReject)
+      const local = text => resolveText?.(text) || text.zh || text.en
+      const canAnswer = () => {
+        const state = pending.snapshot()
+        return !!state && state.channel !== 'none' && !state.closed
+      }
+      const answer = label => () => {
+        if (canAnswer()) return pending.answer({answers:[{id:item.id,selected:[label]}]})
+      }
+      const subject = app && intent.subject
+      const icon = subject?.icon
+      const card = {
+        requestKey:pending.key, canAnswer,
+        title:intent.display?.question ? local(intent.display.question) : item.question,
+        description:intent.display?.detail ? local(intent.display.detail) : item.detail,
+        allowLabel:intent.display?.approve ? local(intent.display.approve) : '允许',
+        ...(app && {warning:{label:'风险提示',title:'远程应用权限',
+          detail:'智能体可以查看和操作该应用的窗口，包括工作区外的内容。请核对远程主机和程序路径。'}}),
+        ...(subject && {subject:{name:subject.name,
+          ...(typeof icon==='string' && icon.length<=65536 && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(icon) && {icon})}}),
+        onAllow:answer(intent.approve), onReject:answer(intent.reject),
+        ...(app && intent.remember && {remember:{onAllow:answer(intent.remember.approve),onReject:answer(intent.remember.reject)}}),
+        ...(app && intent.always && {onAlways:answer(intent.always)}),
+        ...(countdown && {rejectCountdown:{remainingMs:countdown.remainingMs,onClear:countdown.hold}})
+      }
+      const fallback = h(RemoteApprovalFallback,{key:pending.key,card})
+      return renderFactorySlot?.('conversation.approval.card',card,{fallback}) ?? fallback
+    }
+
     function apply(ctx) {
       let link = null
       const listeners = new Set()
@@ -1170,6 +1259,16 @@ window.__ModuleLoader__.load({
         document.head.appendChild(style)
         return () => style.remove()
       }, id + ': styles')
+      ctx.slots.inject('conversation.composer', () => ctx.slots.register({
+        name:'conversation.composer',priority:-1,select:selectRemoteApproval,
+        inject:sessionId=>({
+          keyedHooks:{questionCard:key=>{
+            const pending = ctx.get?.('uiSession',false)?.pendingInteractions?.getSnapshot()?.get(sessionId)
+            return pending?.kind==='question' && pending.key===key ? pending : undefined
+          }},
+          resolveText:text=>ctx.get?.('locale',false)?.resolveText?.(text)
+        })
+      },RemoteApproval))
       // The navigation entry and its destination only require the two native slots.
       ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: id }, HostPanel))
       // Automation is order 10, Context Insights is order 20.

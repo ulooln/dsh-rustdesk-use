@@ -139,7 +139,8 @@ export function newerHelper(candidate, current) {
 }
 
 // Shared validation. Only these fields can reach the fixed Windows adapter.
-export const computerMethods = ['getApps','getWindows','activate','screenshot','mouseMove','click','scroll','drag','pressKey','typeText']
+export const legacyComputerMethods = ['getApps','getWindows','activate','screenshot','mouseMove','click','scroll','drag','pressKey','typeText']
+export const computerMethods = ['getCapabilities',...legacyComputerMethods,'show']
 export const pointerMethods = ['mouseMove','click','scroll','drag']
 export const inputMethods = [...pointerMethods,'pressKey','typeText']
 
@@ -148,7 +149,7 @@ export function computerAction(args) {
   function need(ok, name) { if (!ok) throw new Error('Computer Use 参数无效或缺少 ' + name) }
   need(computerMethods.includes(method),'method')
   const action = {method}
-  if (method === 'getApps') return action
+  if (method === 'getApps' || method === 'getCapabilities') return action
   function token(key,pattern) {
     need(typeof args[key] === 'string' && pattern.test(args[key]),key)
     action[key] = args[key]

@@ -29,6 +29,7 @@ public static class DshWindow {
     [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr param);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd, int command);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder buf, int n);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
@@ -212,13 +213,35 @@ public static class DshWindow {
         return new { state="ok", windows };
     }
 
-    static void Verify(Action a, IntPtr hwnd) {
+    static Target Verify(Action a, IntPtr hwnd, bool allowMinimized=false) {
         Unlocked();
         bool failed;
         var target = Identify(hwnd,out failed);
         Check(!failed,"无法核对目标窗口的所属账户或权限。");
         Check(target!=null && target.appId==a.appId && target.windowId==a.windowId, "目标窗口已变化，请重新选择。");
-        Check(!IsIconic(hwnd), "请先还原目标窗口。");
+        Check(allowMinimized || !IsIconic(hwnd), "请先使用 show 还原目标窗口。");
+        return target;
+    }
+    // Only show accepts minimized windows. Never relax the normal input checks.
+    static object Show(Action a, IntPtr hwnd) {
+        Target target = Verify(a,hwnd,true);
+        IntPtr before = GetForegroundWindow();
+        bool minimized = IsIconic(hwnd);
+        if (a.method=="prepareShow" && minimized)
+            return new { state="ok", path=target.path, minimized=true };
+        if (a.method=="show" && minimized) {
+            // SW_SHOWNOACTIVATE restores the prior position without requesting focus.
+            Check(ShowWindowAsync(hwnd,4), "Windows 未接受窗口还原请求。");
+        }
+        for (int i=0; i<60 && IsIconic(hwnd); ++i) {
+            Thread.Sleep(25);
+            Verify(a,hwnd,true);
+        }
+        Check(!IsIconic(hwnd), "还原后窗口仍处于最小化状态。请重新 getWindows 检查。");
+        Verify(a,hwnd);
+        IntPtr after = GetForegroundWindow();
+        return new { state="ok", windowId=a.windowId, restored=minimized, minimized=false,
+            foreground=after==hwnd, foregroundChanged=before!=after, provider="win32" };
     }
     static void Focus(IntPtr hwnd, Rectangle bounds) {
         Unlocked();
@@ -288,6 +311,7 @@ public static class DshWindow {
         public static string Label(Action a) {
             switch (a.method) {
                 case "screenshot": return "窗口截图";
+                case "show": return "还原窗口";
                 case "activate": return "激活窗口";
                 case "pressKey": return "按键";
                 case "typeText": return "输入文字";
@@ -1157,6 +1181,7 @@ public static class DshWindow {
         Unlocked();
         if (a.method=="getApps" || a.method=="getWindows") return Discover(a);
         IntPtr h = new IntPtr(Int64.Parse(a.windowId.Split(':')[2]));
+        if (a.method=="show" || a.method=="prepareShow" || a.method=="confirmShow") return Show(a,h);
         Verify(a,h);
         if (a.method=="screenshot") return Capture(a,h,Bounds(h));
         if (a.method=="activate" && GetForegroundWindow()!=h) {

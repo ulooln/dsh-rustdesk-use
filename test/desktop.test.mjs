@@ -3,13 +3,18 @@ import assert from 'node:assert/strict'
 import { connect } from 'node:net'
 import { once } from 'node:events'
 import { setTimeout as wait } from 'node:timers/promises'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, cp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { desktopBlock, desktopState, serveDesktop } from '../desktop-helper.mjs'
-import { pairingCode, listenForPair, pairChannel } from '../desktop-channel.mjs'
+import { desktopBlock, desktopState, serveDesktop, desktopComputer, prepareNativeCua } from '../desktop-helper.mjs'
+import { execFile, spawn } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
+import { createComputerUse } from '../computer-use.mjs'
+import { pairingCode, listenForPair, pairChannel, computerAction } from '../desktop-channel.mjs'
 import { pairDesktop } from '../desktop-host.mjs'
-import { encode, receive } from '../wire.mjs'
+import { encode, receive, sha256 } from '../wire.mjs'
 import { handle } from '../runner.mjs'
 import { createWorkspace } from '../workspace.mjs'
 import { registry } from './registry.mjs'
@@ -311,6 +316,81 @@ test('animation lifecycle packets stay one-way and never reach the action dispat
   assert.equal((await request('computer_use',{action:{method:'getApps'}})).meta.state,'ok')
   assert.deepEqual(events,[[owner,'activate'],[owner,'renew'],[owner,'clear']])
 })
+
+test('invalid native downloads are rejected and missing components leave the built-in adapter available',
+  {skip:process.platform!=='win32'||process.arch!=='x64'},async()=>{
+    const dir=await home()
+    await assert.rejects(prepareNativeCua(signal,join(dir,'cua'),async()=>new Response('bad archive')),/校验失败/)
+    const caps=await desktopComputer({method:'getCapabilities'},signal,[join(dir,'absent')])
+    assert.equal(caps.native.reason,'not_installed')
+    assert.ok(caps.methods.includes('show'))
+    const abort=new AbortController()
+    abort.abort()
+    await assert.rejects(desktopComputer({method:'getCapabilities'},abort.signal,[]),/abort/i)
+  })
+
+// Opt-in real Windows test. Two minimized windows from the same executable,
+// one paired transport, no keystrokes, desktop capture, or foreground request.
+test('paired Windows CUA verifies native identity and restores only the selected fixture on both providers',
+  {skip:process.platform!=='win32'||!process.env.VM_TEST_NATIVE_CUA,timeout:90000},async t=>{
+    const dir=await home()
+    const exe=join(dir,'CuaShowSample.exe')
+    await promisify(execFile)(join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),[
+      '/nologo','/target:exe','/out:'+exe,'/reference:System.Windows.Forms.dll',
+      fileURLToPath(new URL('./show-window.cs',import.meta.url))],{windowsHide:true})
+    async function fixture() {
+      const child=spawn(exe,[],{windowsHide:true})
+      t.after(()=>child.stdin.end())
+      const {value}=await createInterface({input:child.stdout})[Symbol.asyncIterator]().next()
+      assert.match(value,/^\d+$/)
+      return value
+    }
+    const handles=[await fixture(),await fixture()]
+    const source=resolve(process.env.VM_TEST_NATIVE_CUA)
+    const unpacked=join(dir,'unpacked')
+    await cp(source,unpacked,{recursive:true,filter:file=>!file.endsWith('cua-helper.json') && !file.endsWith('.log')})
+    let locations=[unpacked]
+    const {enter}=await listen(t,{run:async()=>encode({state:'ready'}),sandbox:async()=>null,
+      computer:(action,signal)=>desktopComputer(action,signal,locations)})
+    const request=await enter()
+    const {meta:machine}=await request('open')
+    assert.equal(machine.computerProtocol,2)
+    const asked=[]
+    const perform=createComputerUse({get:()=>({ask:async({questions:[q]})=>{
+      asked.push(q.id)
+      return {answers:[{id:q.id,selected:[q.intent.approve]}]}
+    }})})
+    const scope={desktop:{machine},revision:'1',exec:{agent:{session:{id:'test'}}},signal,
+      host:'test',check:async()=>{},send:action=>request('computer_use',{action})}
+    const call=(method,extra={})=>perform({...scope,action:computerAction({method,...extra})})
+    const caps=await call('getCapabilities')
+    assert.equal(caps.native.available,true,caps.native.reason)
+    assert.equal(caps.native.version,'0.3.0-rc.5')
+    await writeFile(join(unpacked,'CuaProtocol.dll'),'corrupt test copy')
+    assert.equal((await call('getCapabilities')).native.reason,'verification_failed')
+    locations=[source]
+    const appId=sha256(Buffer.from(exe)).slice(0,24)
+    const apps=await call('getApps')
+    assert.ok(apps.apps.some(app=>app.appId===appId))
+    const list=async()=> (await call('getWindows',{appId})).windows
+    const ids=(await list()).filter(w=>w.minimized).map(w=>w.windowId)
+    assert.equal(ids.length,2)
+    for (const [i,provider] of ['dsh-cua-windows','win32'].entries()) {
+      if (i===1) locations=[]
+      const windowId=ids.find(id=>id.endsWith(':'+handles[i]))
+      assert.ok(windowId)
+      const shown=await call('show',{appId,windowId})
+      assert.equal(shown.provider,provider,shown.message)
+      assert.equal(shown.restored,true)
+      assert.equal(shown.foreground,false)
+      assert.equal(shown.foregroundChanged,false)
+      const windows=await list()
+      assert.equal(windows.find(w=>w.windowId===windowId).minimized,false)
+      assert.equal(windows.filter(w=>w.minimized).length,1-i)
+      assert.equal((await call('show',{appId,windowId})).restored,false)
+    }
+    assert.deepEqual(asked,['rustdesk-cua-app-access'])
+  })
 
 test('paired Computer Use sends PNG bytes once, rejects replay and locked or switched desktops',async t=>{
   const target={appId:'d'.repeat(24),windowId:'111:202:303'}

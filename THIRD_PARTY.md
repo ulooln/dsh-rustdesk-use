@@ -11,6 +11,8 @@
 
 ## DeepSeek Harness Computer Use
 
+Windows 助手可复用 [@deepseek-ai/dsh-cua-windows 0.3.0-rc.5](https://www.npmjs.com/package/@deepseek-ai/dsh-cua-windows/v/0.3.0-rc.5) 的原生组件（MIT）。本插件根据其 `native-runtime.ts` 和 `native-transport.ts` 实现了限定操作的协议适配。组件及依赖由桌面用户选择从 npm 获取或使用已有安装，未打入插件与助手安装包。
+
 本插件复用并改编 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/tree/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/computer-use) 的 MIT 许可源码，基准提交为 `a27af8b2726eccfcbdbffc1c79b5100248bb81bc`。
 
 - [cua](https://github.com/deepseek-ai/deepseek-harness/tree/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/computer-use/cua/src) 的 `application-access.ts`、`system-input.ts`、`locales.ts` 和 `client/ApplicationApproval.tsx` 提供授权问题、记住选择及系统输入的交互约定。插件使用宿主现有的审批卡，远程应用权限独立保存。

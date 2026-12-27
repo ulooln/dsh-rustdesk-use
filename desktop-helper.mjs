@@ -1,11 +1,12 @@
-import { randomUUID } from 'node:crypto'
-import { execFile } from 'node:child_process'
-import { readFile, readdir, lstat, realpath, mkdir } from 'node:fs/promises'
+import { randomUUID, createHash } from 'node:crypto'
+import { createConnection } from 'node:net'
+import { execFile, spawn } from 'node:child_process'
+import { readFile, readdir, lstat, realpath, mkdir, mkdtemp, rename, rm } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
-import { computerAction, pointerMethods, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
+import { computerAction, computerMethods, pointerMethods, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
 import { handle } from './runner.mjs'
 import { desktopSandbox, prepareDesktopSandbox } from './sandbox.mjs'
@@ -127,6 +128,202 @@ export async function nativeWindow(action,signal) {
   }
 }
 
+// Windows provider 0.3.0-rc.5, protocol 1. Keep this adapter inside the
+// existing helper so beta.7's pinned source updater can assemble the same kit.
+// No executable, selector, pipe, or provider method comes from the model.
+const cuaVersion = '0.3.0-rc.5'
+const cuaArchiveSHA512 = 'x08rOciUT+FUd97VdKh3YSow7jQZ99c3ygdV/82xq6ONgP3qmsx3zBXUQ9cwa5oClZJ4S+41pc6ZGKs1kjH1Vg=='
+const cuaManifestSHA256 = '4709c995ccc31be863cea2a170247e79d2d5b741ff2d52ef64e99c721fe3d393'
+const cuaCache = join(helperDir,'cua-'+cuaVersion)
+const cuaLocations = [cuaCache,...(process.env.LOCALAPPDATA ? [join(process.env.LOCALAPPDATA,
+  'Programs/DeepSeek Harness/resources/app.asar.unpacked/dsh/node_modules/@deepseek-ai/dsh-cua-windows/native/bin/win-x64')] : [])]
+
+async function checkedCua(dir) {
+  if (relative(dir,await realpath(dir)) || !(await lstat(dir)).isDirectory()) throw Error('CUA_DIRECTORY')
+  // Electron keeps cua-helper.json in app.asar and unpacks the binaries.
+  // Pin the sorted paths and hashes of all 39 payload files independently.
+  const exe=join(dir,'dsh-cua-windows.exe')
+  const runtimeKey='10d1c1000d30c966babbbdd17a48cd0b96bfe57439c271ab24b08e2ad931e1ca'
+  const payload='d8bf6fd9815c5152f0d4f8c894c7c1ef835302a51f77725c04ff5e2072d261ae'
+  const files=[]
+  let bytes=0, entries=0
+  async function verify(folder='') {
+    for (const name of await readdir(join(dir,folder))) {
+      const rel=folder+name
+      const file=join(dir,rel)
+      const info=await lstat(file)
+      if (++entries>72) throw Error('CUA_ENTRIES')
+      if (info.isDirectory() && !folder && /^[a-z]{2}(?:-[A-Za-z]+)?$/.test(name)) {
+        await verify(name+'/')
+        continue
+      }
+      if (!info.isFile()) throw Error('CUA_ENTRY')
+      if (/^dsh-cua-windows\.log(?:\.\d+)?$/.test(rel)) continue
+      bytes+=info.size
+      if (bytes>8*1024*1024) throw Error('CUA_SIZE')
+      const hash=sha256(await readFile(file))
+      if (rel==='cua-helper.json' && hash===cuaManifestSHA256) continue
+      files.push(rel+':'+hash)
+    }
+  }
+  await verify()
+  if (sha256(JSON.stringify(files.sort()))!==payload || !files.includes('dsh-cua-windows.exe:'+runtimeKey))
+    throw Error('CUA_VERIFICATION')
+  return {dir,exe,runtimeKey}
+}
+
+async function findCua(locations) {
+  if (process.platform!=='win32' || process.arch!=='x64') return {reason:'unsupported_arch'}
+  let reason='not_installed'
+  for (const dir of locations) {
+    try { return await checkedCua(dir) }
+    catch (err) { if (err.code!=='ENOENT') reason='verification_failed' }
+  }
+  return {reason}
+}
+
+// Invoked only by the desktop user, never by pairing or a tool request.
+export async function prepareNativeCua(signal, dest=cuaCache, download=fetch) {
+  if (process.platform!=='win32' || process.arch!=='x64') throw Error('仅支持 Windows x64。')
+  if ((await findCua([dest])).exe) return
+  const limit=AbortSignal.any([signal,AbortSignal.timeout(45000)])
+  const response=await download('https://registry.npmjs.org/@deepseek-ai/dsh-cua-windows/-/dsh-cua-windows-'+cuaVersion+'.tgz',
+    {signal:limit,redirect:'error'})
+  if (!response.ok || !response.body) throw Error('下载失败。')
+  const chunks=[]
+  let size=0
+  for await (const chunk of response.body) {
+    size+=chunk.byteLength
+    if (size>8*1024*1024) throw Error('组件超过大小限制。')
+    chunks.push(chunk)
+  }
+  const archive=Buffer.concat(chunks)
+  if (createHash('sha512').update(archive).digest('base64')!==cuaArchiveSHA512) throw Error('组件包校验失败。')
+  const temp=await mkdtemp(dest+'.tmp-')
+  try {
+    const unpack=promisify(execFile)(join(process.env.SystemRoot,'System32/tar.exe'),
+      ['-xzf','-','-C',temp,'--strip-components','4','package/native/bin/win-x64'],
+      {windowsHide:true,timeout:15000,signal:limit})
+    unpack.child.stdin.on('error',()=>{})
+    unpack.child.stdin.end(archive)
+    await unpack
+    await checkedCua(temp)
+    limit.throwIfAborted()
+    await rename(temp,dest)
+  } finally { await rm(temp,{recursive:true,force:true}).catch(()=>{}) }
+}
+
+function frames(stream) {
+  const input=createInterface({input:stream,crlfDelay:Infinity})
+  // A cancelled pipe can close without 'end'. Settle any pending read too.
+  stream.once('close',()=>input.close())
+  const lines=input[Symbol.asyncIterator]()
+  return async ()=>{
+    const {value,done}=await lines.next()
+    if (done || value.length>4194304) throw Error('CUA_FRAME')
+    return JSON.parse(value)
+  }
+}
+
+// Hold a separate service lease and agent pipe for each probe/restore. Release
+// both on disconnect, timeout or validation failure. Never stop another host.
+async function withCua({dir,exe,runtimeKey},signal,run) {
+  signal.throwIfAborted()
+  const launcherId=randomUUID().replaceAll('-','')
+  const child=spawn(exe,['--serve','--instance-id',launcherId,'--runtime-key',runtimeKey,
+    '--connect-timeout-ms','8000','--grace-ms','3000','--host-pid',String(process.pid)],
+    {cwd:dir,windowsHide:true,stdio:['pipe','pipe','ignore']})
+  const limit=AbortSignal.any([signal,AbortSignal.timeout(15000)])
+  let socket
+  const close=()=>{ socket?.destroy(); child.stdin.end() }
+  const exited=new Promise(resolve=>child.once('close',resolve))
+  child.on('error',close)
+  child.stdin.on('error',()=>{})
+  child.stdout.on('error',close)
+  const abort=()=>{close();child.kill()}
+  limit.addEventListener('abort',abort,{once:true})
+  try {
+    const started=await frames(child.stdout)()
+    if (started.type!=='ready'||started.protocol!==1||started.runtimeKey!==runtimeKey||
+        started.launcherId!==launcherId||!started.instanceId||!started.endpoint?.startsWith('\\\\.\\pipe\\dsh'))
+      throw Error('CUA_LEASE')
+    limit.throwIfAborted()
+    socket=createConnection(started.endpoint)
+    socket.on('error',()=>socket.destroy())
+    const read=frames(socket)
+    const exchange=async frame=>{
+      limit.throwIfAborted()
+      if (socket.destroyed) throw Error('CUA_CLOSED')
+      socket.write(JSON.stringify(frame)+'\n')
+      return read()
+    }
+    const config={maxRequestBytes:1048576,maxResponseBytes:4194304,axTimeoutMs:3000,textEventIntervalMs:0.25,
+      screenshotTimeoutMs:5000,timeoutMs:8000,graceMs:3000,pollIntervalMs:25,maxClickHoldMs:5000,
+      recentActivityWindowMs:'off',inputGap:{show:'off',activate:{quietForMs:1000,maxWaitMs:4000,events:'keyboard'},
+        useSystemInput:{quietForMs:500,maxWaitMs:1000,events:'all'}}}
+    const ready=await exchange({type:'hello',protocol:1,runtimeKey,config})
+    if (ready.type!=='ready'||ready.protocol!==1||ready.runtimeKey!==runtimeKey||ready.instanceId!==started.instanceId)
+      throw Error('CUA_INSTANCE')
+    const result=await run(async (method,params={})=>{
+      const id=randomUUID()
+      const reply=await exchange({id,method,params})
+      if (reply.id!==id||reply.error||!reply.result) throw Error('CUA_REPLY')
+      return reply.result
+    })
+    if ((await exchange({type:'close'})).type!=='closed') throw Error('CUA_CLEANUP')
+    return result
+  } finally {
+    close()
+    const grace=setTimeout(()=>child.kill(),3000)
+    await exited
+    clearTimeout(grace)
+    limit.removeEventListener('abort',abort)
+  }
+}
+
+export async function desktopComputer(action,signal,locations=cuaLocations) {
+  const {method,windowId}=action
+  if (method!=='getCapabilities' && method!=='show') return nativeWindow(action,signal)
+  const provider=await findCua(locations)
+  signal.throwIfAborted()
+  let sent=false, checking=false, locked=false
+  if (provider.exe) {
+    try {
+      return await withCua(provider,signal,async call=>{
+        const caps=await call('getCapabilities')
+        if (caps.sessionLocked!==false) { locked=true; throw Error('CUA_LOCKED') }
+        if (typeof caps.permissions?.accessibility!=='boolean' ||
+            typeof caps.permissions?.screenRecording!=='boolean') throw Error('CUA_STATE')
+        if (method==='getCapabilities') return {state:'ok',methods:computerMethods,native:{
+          available:true,version:cuaVersion,accessibility:caps.permissions.accessibility,screenRecording:caps.permissions.screenRecording}}
+        checking=true
+        const before=await nativeWindow({...action,method:'prepareShow'},signal)
+        if (before.state!=='ok' || !before.minimized) return before
+        // Bind the helper's opaque app handle to the verified path and exact HWND.
+        const app=await call('getApp',{selector:before.path})
+        if (!app.running || !app.appHandle) throw Error('CUA_APP')
+        const hwnd=windowId.split(':')[2]
+        const windows=await call('listWindows',{appHandle:app.appHandle})
+        if (!windows.some(w=>w.windowId===hwnd)) throw Error('CUA_WINDOW')
+        sent=true
+        const reply=await call('show',{appHandle:app.appHandle,windowId:hwnd})
+        if (reply.windowId!==hwnd || reply.dispatched!==true) throw Error('CUA_DISPATCH')
+        const after=await nativeWindow({...action,method:'confirmShow'},signal)
+        if (after.state!=='ok') return after
+        return {...after,provider:'dsh-cua-windows',restored:true,foregroundChanged:reply.foregroundChanged??null}
+      })
+    } catch {
+      signal.throwIfAborted()
+      if (locked) throw Error('原生组件未能确认桌面已解锁。请检查桌面状态后重试。')
+      if (sent) throw Error('原生窗口还原结果未确认，未重复执行。请重新 getWindows。')
+      if (checking) throw Error('原生组件无法验证目标窗口，未执行还原。请重新 getWindows。')
+      provider.reason='unavailable'
+    }
+  }
+  if (method==='getCapabilities') return {state:'ok',methods:computerMethods,native:{available:false,reason:provider.reason}}
+  return nativeWindow(action,signal)
+}
+
 // Same ownership and clear protocol as dsh-cua-animations, transported over
 // the existing pairing. The renderer receives no keystrokes, text or pixels.
 export function animationWorker(signal,log,launch=execFile,systemRoot=process.env.SystemRoot) {
@@ -195,11 +392,11 @@ function windowSession(computer,signal,animation) {
 }
 
 export async function serveDesktop(socket, { inspect = desktopState, run = handle, sandbox = localSandbox,
-  computer = nativeWindow, sandboxIssue, log = () => {}, animator } = {}) {
+  computer = desktopComputer, sandboxIssue, log = () => {}, animator } = {}) {
   const stop = new AbortController()
   socket.once('close',()=>stop.abort())
   socket.once('end',()=>stop.abort())
-  const animation=animator ?? (computer===nativeWindow ? animationWorker(stop.signal,log) : undefined)
+  const animation=animator ?? (computer===desktopComputer ? animationWorker(stop.signal,log) : undefined)
   const windows = windowSession(computer,stop.signal,animation)
   let project, paired
   for await (const {meta, data} of packets(socket)) {
@@ -248,7 +445,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           paired = {sessionId,user,integrity:status.integrity}
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
-            cueProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
+            cueProtocol:1,computerProtocol:2,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
             computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
@@ -488,7 +685,7 @@ async function main() {
     current = null
   }
   function menu() {
-    console.log('\n  P  生成配对码     D  断开     U  检查更新（本机及 GitHub）     Q  退出\n')
+    console.log('\n  P  生成配对码     D  断开     U  检查更新（本机及 GitHub）     Q  退出\n  N  安装可选原生 CUA 0.3.0-rc.5（Windows x64，从 registry.npmjs.org 下载并校验）\n')
   }
   console.log('\n  DSH · Windows 桌面测试助手 ' + pkg.version + '\n')
   console.log('  配对将允许 dsh 工作区在当前账户下运行 PowerShell、操作桌面和传输文件。')
@@ -530,6 +727,25 @@ async function main() {
     for await (const input of cli) {
       const cmd = input.trim().toLowerCase()
       if (updates.reviewing) { log('请先完成或取消桌面更新确认。'); continue }
+      if (cmd === 'n') {
+        if (!installed || preparing || pairing || current || pending) {
+          log('请在已安装的助手中断开配对，等待准备完成后再按 N。')
+          continue
+        }
+        preparing=true
+        try {
+          const state=await desktopState()
+          if (desktopBlock(state)) { log(desktopBlock(state)); continue }
+          if (!(await findCua(cuaLocations)).exe) {
+            log('正在下载并校验原生 CUA 组件。')
+            await prepareNativeCua(controller.signal)
+          }
+          log('原生 CUA 文件校验通过。配对后可使用 getCapabilities 检查运行状态。')
+        } catch {
+          log('未能安装原生 CUA。请核对 Windows x64、网络、tar.exe 和组件目录。仍可使用内置窗口还原。')
+        } finally { preparing=false }
+        continue
+      }
       if (cmd === 'u') { void updates.check(true); continue }
       if (cmd === 'q') break
       if (cmd === 'd') { stop(); log('已断开。'); menu(); continue }

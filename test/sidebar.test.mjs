@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
+import { createComputerUse } from '../computer-use.mjs'
 
 // Exercise the packaged client entry without a browser or a running DSH host.
 const code = await readFile(new URL('../client.js', import.meta.url), 'utf8')
@@ -36,6 +37,69 @@ function register(layout, overlay = true, react) {
   })
   return entries
 }
+
+test('remote Computer Use wins before generic questions and answers the same dsh request', async () => {
+  const entry = register(undefined,false).get('conversation.composer')
+  assert.ok(entry.options.priority < 0)
+  const appId='a'.repeat(24), windowId='123:456:789', saved=[], sent=[]
+  const app={appId,name:'Word',path:'C:\\Word.exe',icon:'data:image/png;base64,AAAA'}
+  const scope={desktop:{},revision:1,signal:new AbortController().signal,host:'win · test',
+    exec:{agent:{session:{id:'chat'}}},check:async()=>{},
+    permissions:{version:0,get(){},save:async(_,name,allow)=>saved.push([name,allow])},
+    send:async ({method})=>{
+      sent.push(method)
+      return {meta:{state:'ok',apps:[app],windows:[{windowId}]}}
+    }}
+  const perform=createComputerUse({get:()=>({async ask({questions}){
+    const key='req-'+sent.length
+    let closed=false
+    const pending={kind:'question',key,questions:structuredClone(questions),
+      snapshot:()=>({channel:'server',closed}),answer:reply=>reply}
+    const select=pendingInteraction=>entry.options.select({pendingInteraction})
+    const matched=select(pending)
+    assert.ok(matched)
+    for (const id of ['cua-app-access','cua-system-input','cua-mouse-control','ordinary']) {
+      assert.equal(select({...pending,questions:[{...questions[0],id}]}),null)
+    }
+    assert.equal(select({...pending,questions:[{...questions[0],options:[]}]}),null)
+    assert.equal(select({...pending,questions:[...questions,...questions]}),null)
+    const props={matched,...entry.options.inject('chat'),
+      useQuestionCard:(request,fn)=>{
+        assert.equal(request,key)
+        return fn({autoReject:{remainingMs:123,hold(){}}})
+      }}
+    const card=entry.render({...props,renderFactorySlot:(name,card,{fallback})=>{
+      assert.equal(name,'conversation.approval.card')
+      assert.equal(fallback.props.card,card)
+      return card
+    }})
+    assert.equal(card.requestKey,key)
+    assert.equal(card.rejectCountdown.remainingMs,123)
+    assert.match(card.description,/win · test/)
+    closed=true
+    assert.equal(card.onAllow(),undefined)
+    closed=false
+    if (matched.app) {
+      assert.equal(card.subject.name,'Word')
+      assert.equal(card.subject.icon,app.icon)
+      assert.equal(card.warning.label,'风险提示')
+      assert.equal(card.allowLabel,'允许')
+      assert.equal(card.remember.onReject().answers[0].selected[0],'Always deny')
+      return card.remember.onAllow()
+    }
+    assert.match(card.title,/鼠标和键盘/)
+    assert.equal(card.remember,undefined)
+    assert.equal(card.onAlways,undefined)
+    return card.onReject()
+  }})})
+  const call=action=>perform({...scope,action})
+  await call({method:'getApps'})
+  const result=await call({method:'getWindows',appId})
+  assert.equal(result.authorization.application,'saved_now')
+  assert.deepEqual(saved,[['Word',true]])
+  await assert.rejects(call({method:'pressKey',appId,windowId,key:'Enter'}),/系统键鼠/)
+  assert.deepEqual(sent,['getApps','getWindows'])
+})
 
 const layout = { panelInfo: { subscribe() {}, getSnapshot() {} }, selectPanel() {} }
 for (const [label, service, overlay] of [

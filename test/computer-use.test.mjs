@@ -15,7 +15,7 @@ import { appPermissions, createComputerUse, computerOutput, computerSpec } from 
 const appId='a'.repeat(24), windowId='123:456:789'
 const app={appId,name:'Test.exe',path:'C:\\Test.exe'}
 const target={appId,windowId}
-const appQuestion='cua-app-access', inputQuestion='cua-mouse-control'
+const appQuestion='rustdesk-cua-app-access', inputQuestion='rustdesk-cua-system-input'
 const caller=()=>({session:{id:'chat',requestHeader:()=>({config:{provider:'test',model:'vision'}})}})
 function harness() {
   const prompts=[],calls=[],images=[]
@@ -84,6 +84,52 @@ test('dsh approvals separate app discovery, content and input by caller and link
   scope.desktop={}
   await discover()
   assert.equal(prompts.length,6)
+})
+
+test('capabilities are scoped to the plugin and older pairings never receive unsupported methods',async()=>{
+  const {scope,call,calls,prompts}=harness()
+  scope.desktop.machine={computerProtocol:1,helperVersion:'0.2.2-beta.7'}
+  const old=await call('getCapabilities')
+  assert.equal(old.native.reason,'helper_update_required')
+  assert.ok(!old.methods.includes('show'))
+  assert.equal((await call('show')).reason,'helper_update_required')
+  assert.equal(calls.length,0)
+  scope.desktop.machine.computerProtocol=2
+  scope.send=async action=>{
+    assert.deepEqual(action,{method:'getCapabilities'})
+    return {meta:{state:'ok',methods:['getCapabilities','show','getState','shell'],
+      native:{version:'0.3.0-rc.5',available:true,accessibility:true,screenRecording:true,secret:'private'}}}
+  }
+  const result=await call('getCapabilities')
+  assert.deepEqual(result.methods,['getCapabilities','show'])
+  assert.equal(result.native.permissions.accessibility,true)
+  assert.equal(result.native.secret,undefined)
+  assert.equal(prompts.length,0)
+  scope.send=async()=>({meta:{state:'ok'}})
+  await assert.rejects(call('getCapabilities'),/能力响应无效/)
+})
+
+test('show is app-scoped, refuses a different window and invalidates any previous frame',async()=>{
+  const {scope,call,prompts}=harness()
+  await assert.rejects(call('show'),/getApps/)
+  await call('getApps')
+  await assert.rejects(call('show'),/getWindows/)
+  await call('getWindows')
+  await assert.rejects(call('show',{windowId:'1:2:3'}),/getWindows/)
+  const {snapshotId}=await call('screenshot')
+  scope.send=async action=>{
+    assert.deepEqual(action,{...target,method:'show'})
+    return {meta:{state:'ok',windowId,provider:'win32',restored:true,minimized:false,foreground:false,foregroundChanged:false}}
+  }
+  const result=await call('show',{path:'ignored',methodName:'invoke'})
+  assert.equal(result.restored,true)
+  assert.equal(result.foregroundChanged,false)
+  assert.deepEqual(result.authorization,{application:'reused',systemInput:'not_required'})
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion])
+  await assert.rejects(call('click',{snapshotId,x:1,y:1}),/重新/)
+  scope.send=async()=>({meta:{state:'ok',windowId:'1:2:3',provider:'win32',restored:true,minimized:false}})
+  await assert.rejects(call('show'),/无法确认/)
+  for(const method of ['confirmShow','prepareShow','invoke','launchApp'])assert.throws(()=>computerAction({...target,method}),/method/)
 })
 
 test('scroll requires a snapshot, both pixel coordinates and a nonzero line count',async()=>{
@@ -195,6 +241,33 @@ test('screenshots use dsh image attachments and model pixels, reject stale and o
   assert.equal(calls.at(-1).method,'drag')
 })
 
+test('only pre-dispatch BAD_INTENT can downgrade app choices on older dsh hosts',async()=>{
+  for (const outcome of ['Always allow','Always deny','timeout','cancel']) {
+    const {call,services,scope}=harness()
+    const saved=[], controller=new AbortController()
+    scope.signal=controller.signal
+    scope.permissions={version:0,get(){},save:async(_,name,allow)=>saved.push(allow)}
+    let count=0
+    services.userQuestions.ask=async({questions:[q]})=>{
+      if (++count===1) {
+        assert.ok(q.intent.remember)
+        if (outcome==='timeout') throw new Error('timeout')
+        if (outcome==='cancel') controller.abort()
+        throw Object.assign(new Error('unsupported approval options'),{code:'BAD_INTENT'})
+      }
+      assert.equal(q.intent.remember,undefined)
+      assert.equal(q.intent.always,'Always allow')
+      assert.deepEqual(q.options.map(o=>o.label),[q.intent.approve,q.intent.reject,q.intent.always])
+      return {answers:[{id:q.id,selected:[outcome]}]}
+    }
+    await call('getApps')
+    if (outcome==='Always allow') assert.equal((await call('getWindows')).authorization.application,'saved_now')
+    else await assert.rejects(call('getWindows'),outcome==='cancel'?/abort/i:outcome==='timeout'?/timeout/:/未获准/)
+    assert.equal(count,outcome.startsWith('Always')?2:1)
+    assert.deepEqual(saved,outcome==='Always allow'?[true]:[])
+  }
+})
+
 test('DSH native remember choices are scoped, revocable and never grant system input',async()=>{
   const dir=await mkdtemp(join(process.env.VM_TEST_DIR||tmpdir(),'app-permissions-'))
   const scopeId=['workspace','host','account']
@@ -204,7 +277,7 @@ test('DSH native remember choices are scoped, revocable and never grant system i
     h.prompts.push(q)
     assert.equal(q.id,appQuestion)
     assert.deepEqual(q.intent.remember,{approve:'Always allow',reject:'Always deny'})
-    assert.equal(q.intent.always,q.intent.remember.approve)
+    assert.equal(q.intent.always,undefined)
     return {answers:[{id:q.id,selected:[q.intent.remember.approve]}]}
   }
   await h.call('getApps')
@@ -216,7 +289,7 @@ test('DSH native remember choices are scoped, revocable and never grant system i
   assert.equal(next.prompts.length,0)
   await next.call('pressKey',{key:'tab'})
   assert.equal(next.prompts.length,1)
-  assert.equal(next.prompts[0].id,'cua-system-input')
+  assert.equal(next.prompts[0].id,inputQuestion)
   assert.equal(next.prompts[0].intent.remember,undefined)
   for (const i of [0,1,2]) {
     const other=[...scopeId]

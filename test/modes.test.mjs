@@ -234,7 +234,7 @@ test('paired turns keep one window owner until turn/end and sidebar revocation r
   await assert.rejects(activate(),/getApps/)
   await tool('computer_use',{method:'getApps'})
   await app()
-  assert.deepEqual(prompts,['cua-app-access','cua-app-access'])
+  assert.deepEqual(prompts,['rustdesk-cua-app-access','rustdesk-cua-app-access'])
   assert.equal(approvals.length,0)
   vm.endTurn(session)
 })

@@ -6,7 +6,7 @@
 
 在 Linux 上用 DeepSeek Harness 开发，把构建、程序运行和兼容性测试交给原生 Windows。连接一次后，主聊可以上传程序，侧聊可以运行测试，任一有权限的同工作区对话都能取回报告。
 
-**当前源码版本 `0.2.2-beta.7`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
+**当前源码版本 `0.2.3-beta.1`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
 
 ## 选择运行模式
 
@@ -71,9 +71,13 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## 在对话中操作 Windows 窗口
 
-要使用新的桌面特效，请先断开旧配对。更新插件后用 SSH 连接，等待 Windows 端的助手提示更新，确认后用新助手重新配对。确认 `vm_status` 中的 `desktop.helperVersion` 为 `0.2.2-beta.3` 或更新版本，且 `capabilities.computerUse` 为 `true`。用支持图片输入的模型，在测试账户中打开一个空白记事本，然后试试这条指令。
+更新插件并刷新 dsh Web。断开旧配对，在 Windows 助手按 **U** 检查更新，或通过 SSH 重连并确认助手更新。重新配对后核对 `vm_status` 中的 `desktop.helperVersion` 为 `0.2.3-beta.1` 或更新版本，且 `capabilities.computerUse=true`。
 
-> 用 vm_computer_use 查看远程记事本，在空白页输入「测试通过」，再截图核对。不要保存。
+用 `vm_computer_use` 的 `getCapabilities` 查看当前支持的动作。最小化窗口可用 `show` 还原，需要前台操作时再用 `activate`。助手默认支持 Win32 还原。Windows x64 可复用已校验的原生 CUA `0.3.0-rc.5`，也可以断开配对后在助手中按 **N** 安装。[安装与校验](docs/windows.md#computer-use)
+
+在测试账户中打开一个空白记事本并最小化，使用支持图片输入的模型试试这条指令。
+
+> 用 vm_computer_use 查询能力，找到并还原远程记事本，激活后在空白页输入「测试通过」，再截图核对。不要保存。
 
 在 **完全权限 → 跟随会话** 下，配对后可直接通过 dsh 对话授权应用，无需先开放远程命令。默认授权限当前对话和配对。勾选 **记住对此应用的选择** 后，允许或拒绝仅在同一工作区、主机、桌面账户和程序路径生效。可在 **RustDesk 连接 → 远程操作权限 → Computer Use 应用权限** 移除。系统键鼠仍需单独确认。只读和工作区限制继续生效。
 
@@ -93,7 +97,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 | `vm_status` | 查看模式、账户、工作目录、能力和实际权限。传入任务 ID 可查询远端记录 |
 | `vm_exec` | 启动独立 PowerShell，返回任务 ID、退出码和输出。默认 120 秒，最多 900 秒 |
 | `vm_ssh_exec` | 仅双通道，使用已验证的 SSH 登录令牌执行非交互命令 |
-| `vm_computer_use` | 桌面配对后选择应用和窗口、激活、截图、点击、拖动、滚动、按键和输入文字 |
+| `vm_computer_use` | 桌面配对后查询能力、选择应用和窗口、还原、激活、截图、点击、拖动、滚动、按键和输入文字 |
 | `vm_process` | 列出本次连接当前账户最近 50 个插件任务，或按 ID 查结果 |
 | `vm_read`、`vm_search` | 分页读取或在一个 UTF-8 文件内按字面搜索，最大 1 MiB |
 | `vm_write`、`vm_apply_patch` | 新建、按摘要覆盖或替换唯一匹配的原文 |
