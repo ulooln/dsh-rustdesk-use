@@ -363,11 +363,15 @@ test('paired Windows CUA verifies native identity and restores only the selected
     const scope={desktop:{machine},revision:'1',exec:{agent:{session:{id:'test'}}},signal,
       host:'test',check:async()=>{},send:action=>request('computer_use',{action})}
     const call=(method,extra={})=>perform({...scope,action:computerAction({method,...extra})})
+    // Test rejection before the runtime maps any DLL from this private copy.
+    const library=join(unpacked,'CuaProtocol.dll')
+    const intact=await readFile(library)
+    await writeFile(library,'corrupt test copy')
+    assert.equal((await call('getCapabilities')).native.reason,'verification_failed')
+    await writeFile(library,intact)
     const caps=await call('getCapabilities')
     assert.equal(caps.native.available,true,caps.native.reason)
     assert.equal(caps.native.version,'0.3.0-rc.5')
-    await writeFile(join(unpacked,'CuaProtocol.dll'),'corrupt test copy')
-    assert.equal((await call('getCapabilities')).native.reason,'verification_failed')
     locations=[source]
     const appId=sha256(Buffer.from(exe)).slice(0,24)
     const apps=await call('getApps')
