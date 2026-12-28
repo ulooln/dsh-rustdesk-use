@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.2.3-beta.7
+
+- 复用原生 CUA 的输入间隙和窗口活动监视。启动或激活前等待键盘空闲，系统输入前等待键盘和鼠标空闲。Win32 系统输入也会检查会话空闲时间。
+- 同一窗口出现外部输入或其他智能体操作时提示重新观察。松开键鼠和断连清理不等待空闲。
+- `getCapabilities` 新增 `inputGap`、`recentActivityWindowMs`。请更新 Windows 助手并重新配对，原生 CUA 0.3.0-rc.5 可继续使用。
+
 ## v0.2.3-beta.6
 
 - 新增 `paste`、`sendKeyEvent` 和 `toggleMouse`。粘贴需要显式系统输入授权，会覆盖 Windows 剪贴板。

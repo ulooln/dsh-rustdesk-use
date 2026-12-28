@@ -6,7 +6,7 @@
 
 在 Linux 上用 DeepSeek Harness 开发，把构建、程序运行和兼容性测试交给原生 Windows。连接一次后，主聊可以上传程序，侧聊可以运行测试，任一有权限的同工作区对话都能取回报告。
 
-**当前源码版本 `0.2.3-beta.6`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
+**当前源码版本 `0.2.3-beta.7`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
 
 ## 选择运行模式
 
@@ -71,7 +71,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## 在对话中操作 Windows 窗口
 
-更新插件并刷新 dsh Web。断开旧配对，在 Windows 助手按 **U** 检查更新，或通过 SSH 重连并确认助手更新。重新配对后核对 `vm_status` 中的 `desktop.helperVersion` 为 `0.2.3-beta.6` 或更新版本，且 `capabilities.computerUse=true`。
+更新插件并刷新 dsh Web。断开旧配对，在 Windows 助手按 **U** 检查更新，或通过 SSH 重连并确认助手更新。重新配对后核对 `vm_status` 中的 `desktop.helperVersion` 为 `0.2.3-beta.7` 或更新版本，且 `capabilities.computerUse=true`。
 
 用 `vm_computer_use` 的 `getCapabilities` 查看当前支持的动作。最小化窗口可用 `show` 还原，需要前台操作时再用 `activate`。助手默认支持 Win32 还原。Windows x64 可复用已校验的原生 CUA `0.3.0-rc.5`，也可以断开配对后在助手中按 **N** 安装。[安装与校验](docs/windows.md#computer-use)
 
@@ -80,6 +80,8 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 当 `methods` 包含 `getAccessibilityTree` 时，可以直接读取已授权窗口的控件树，再通过 `invoke`、`setValue`、`selectText`、`performAction` 操作元素。无需截图或系统键鼠授权。使用对应窗口的最新树快照，最长有效两分钟。控件内容会进入对话，部分操作可能改变焦点。[参数和示例](docs/setup.md#uia)
 
 **后台输入** 适用于 `windowMessageMethods` 中的动作。默认通过窗口消息发送 `mouseMove`、`click`、`drag`、`pressKey`、`sendKeyEvent` 和 `toggleMouse`，无需激活窗口或授予系统键鼠权限。只有显式传入 `useSystemInput: true` 才请求系统键鼠授权，要求窗口已在前台。`scroll`、`typeText` 和 `paste` 必须传入该选项。旧助手或后台消息不可用时，插件会停止并提示。
+
+**与用户协作** 激活窗口、启动应用或使用系统键鼠前，助手会等待用户暂停输入。原生 CUA 开启窗口活动监视后，用户或其他智能体刚操作过目标窗口时，助手会拦下旧操作并要求重新截图或读取控件树。用 `getCapabilities` 核对 `recentActivityWindowMs=30000`。[等待时间和处理方式](docs/setup.md#用户输入和窗口活动)
 
 **长按和相对坐标** 调用 `click` 时用 `holdMs` 指定时长，用 `normalized: true` 按窗口千分比定位。可分别按下、释放按键和鼠标按钮。按住后请在 15 秒内释放。`paste` 支持多行文本和 HTML，会覆盖 Windows 剪贴板。[调用示例](docs/setup.md#相对坐标长按和粘贴)
 

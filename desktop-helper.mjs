@@ -7,7 +7,7 @@ import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
 import { computerAction, computerMethods, basicComputerMethods, appMethods, discoveryMethods, accessibilityMethods, pointerMethods,
-  maxTreeBytes, treeLifetime, nativeInputMethods, eventMethods, holdTimeoutMs, maxClickHoldMs, inputMethods, inputBlock, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
+  inputGap, recentActivityWindowMs, maxTreeBytes, treeLifetime, nativeInputMethods, eventMethods, holdTimeoutMs, maxClickHoldMs, inputMethods, inputBlock, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
 import { handle } from './runner.mjs'
 import { desktopSandbox, prepareDesktopSandbox } from './sandbox.mjs'
@@ -104,7 +104,11 @@ export async function nativeWindow(action,signal) {
     work.child.stdin.on('error',()=>{})
     return work
   }
-  const work = start(windowCommand)
+  const check=(action.method==='windowKey' || action.method==='activate' || action.useSystemInput===true)
+    && action[checkActivity]
+  // Compilation may take seconds. Hold the action back until the worker is
+  // ready and recheck the watch immediately before writing it to stdin.
+  const work = start(check ? windowLoader+"[Console]::Error.WriteLine('ready')\n"+windowCommand.slice(windowLoader.length) : windowCommand)
   // Run in parallel with the input worker's compilation. The guard receives
   // no action or key data. Closing its pipe requests restoration.
   const guard = cursor && start(cursorCommand)
@@ -115,8 +119,16 @@ export async function nativeWindow(action,signal) {
   }
   signal.addEventListener('abort',cancel,{once:true})
   if (guard) guard.child.stdin.write(source)
-  work.child.stdin.write(source+JSON.stringify(action)+'\n')
   try {
+    if (check) {
+      const ready=new Promise(resolve=>work.child.stderr.once('data',resolve))
+      work.child.stdin.write(source)
+      const line=await Promise.race([ready,work.then(()=>null)])
+      if (!line || line.toString().trim()!=='ready') throw Error('WINDOW_START')
+      await check()
+      signal.throwIfAborted()
+      work.child.stdin.write(JSON.stringify(action)+'\n')
+    } else work.child.stdin.write(source+JSON.stringify(action)+'\n')
     const {stdout,stderr} = await work
     if (stderr.includes('DSH_CURSOR_RESTORE_FAILED'))
       console.error('Windows 未确认光标已恢复。请停止桌面操作并检查光标是否可见。')
@@ -125,6 +137,7 @@ export async function nativeWindow(action,signal) {
     throw new Error('Windows 窗口组件运行失败或超时，请检查 PowerShell、.NET 和桌面状态。请先核对操作结果。')
   } finally {
     signal.removeEventListener('abort',cancel)
+    work.catch(()=>{})
     cancel()
     await stopped
   }
@@ -274,8 +287,7 @@ async function openCua({dir,exe,runtimeKey},signal) {
     }
     const config={maxRequestBytes:1048576,maxResponseBytes:4194304,axTimeoutMs:3000,textEventIntervalMs:0.25,
       screenshotTimeoutMs:5000,timeoutMs:8000,graceMs:3000,pollIntervalMs:25,maxClickHoldMs,
-      recentActivityWindowMs:'off',inputGap:{show:'off',activate:{quietForMs:1000,maxWaitMs:4000,events:'keyboard'},
-        useSystemInput:{quietForMs:500,maxWaitMs:1000,events:'all'}}}
+      recentActivityWindowMs,inputGap}
     const ready=await exchange({type:'hello',protocol:1,runtimeKey,config})
     if (ready.type!=='ready'||ready.protocol!==1||ready.runtimeKey!==runtimeKey||ready.instanceId!==started.instanceId)
       throw Error('CUA_INSTANCE')
@@ -288,7 +300,7 @@ async function openCua({dir,exe,runtimeKey},signal) {
         const code=reply.error.code
         const known=['STALE_SNAPSHOT','WINDOW_NOT_FOUND','ELEMENT_NOT_FOUND','UNSUPPORTED',
           'INVALID_ARGUMENT','INVALID_PARAMS','ACCESS_DENIED','TIMEOUT','ELEMENT_NOT_AVAILABLE','APP_NOT_FOUND','AMBIGUOUS_APP','APP_DISCOVERY_FAILED',
-          'CLIPBOARD_BUSY','CLIPBOARD_UNAVAILABLE','WINDOW_NOT_FOREGROUND','INPUT_GAP_TIMEOUT']
+          'CLIPBOARD_BUSY','CLIPBOARD_UNAVAILABLE','WINDOW_NOT_FOREGROUND',...Object.keys(gapErrors)]
         throw Error(known.includes(code)?code:'CUA_REPLY')
       }
       if (!reply.result) throw Error('CUA_REPLY')
@@ -304,6 +316,19 @@ async function openCua({dir,exe,runtimeKey},signal) {
     await dispose()
     throw err
   }
+}
+
+const gapErrors={
+  USER_ACTIVE:'用户正在操作，请等待用户暂停后重新观察窗口。',
+  INPUT_GAP_TIMEOUT:'未能及时确认用户已暂停输入，请稍后重新观察窗口。',
+  DESKTOP_QUEUE_TIMEOUT:'桌面操作队列繁忙，已停止等待，请稍后重新观察窗口。',
+  INPUT_UNAVAILABLE:'无法读取桌面输入状态，请检查桌面会话和原生组件。'
+}
+export function gapBlock(error) {
+  const code=error.message
+  if (Object.hasOwn(gapErrors,code)) return {state:'blocked',reason:code.toLowerCase(),
+    // INPUT_UNAVAILABLE may also occur while dispatching a multi-event action.
+    ...(code!=='INPUT_UNAVAILABLE' && {executed:false}),message:gapErrors[code]}
 }
 
 async function withCua(provider,signal,run) {
@@ -515,6 +540,7 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
         assertLive()
         session.keys??=await keys(signal)
         if (current!==session) await session.keys.close()
+        if (!releasing) await action[checkActivity]?.()
         assertLive()
         submitted=true
         reply=await session.keys.post(action,session.aumid)
@@ -528,6 +554,7 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
         } else {
           params={...await inputPosition(call,target,action,before),useSystemInput:system}
         }
+        if (!releasing) await action[checkActivity]?.()
         assertLive()
         if (event && down) session.nativeHeld=true
         submitted=true
@@ -572,11 +599,13 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
     } catch (error) {
       await clear()
       signal.throwIfAborted()
+      const blockedInput=gapBlock(error)
+      if (blockedInput) return blockedInput
       const reasons={not_installed:'未安装原生 CUA，请在助手断开后按 N 安装。',verification_failed:'原生组件校验失败。',
         unsupported_arch:'原生输入需要 Windows x64。',INPUT_TIMEOUT:'按住已超时。',CUA_FRAME:'窗口尺寸或位置已变化，请重新观察。',
         CLIPBOARD_BUSY:'剪贴板正被其他程序使用。',CLIPBOARD_UNAVAILABLE:'无法写入剪贴板。',
         ACCESS_DENIED:'请检查桌面解锁状态和窗口权限。',UNSUPPORTED:'此窗口不支持该输入方式。',
-        WINDOW_NOT_FOREGROUND:'请核对前台窗口。',INPUT_GAP_TIMEOUT:'用户正在操作键鼠，请稍后重试。'}
+        WINDOW_NOT_FOREGROUND:'请核对前台窗口。'}
       return {state:'error',reason:'native_input',...(!submitted && {executed:false}),
         message:(Object.hasOwn(reasons,error.message)?reasons[error.message]:'无法确认原生输入状态。')+
           (submitted?'请先核对窗口及键鼠状态，勿直接重发。':'未派发输入。')}
@@ -606,12 +635,13 @@ async function windowMessage(action,signal,locations) {
         // the verified identity and the focus-preserving port of Input.cs.
         signal.throwIfAborted()
         submitted=true
-        reply=await nativeWindow({method:'windowKey',appId,windowId,key:action.key,expectedAumid:before.aumid},signal)
+        reply=await nativeWindow({method:'windowKey',appId,windowId,key:action.key,expectedAumid:before.aumid,[checkActivity]:action[checkActivity]},signal)
         if (reply.state!=='ok') return {...reply,message:reply.message+' 未改用系统键鼠。请先核对窗口结果。'}
       } else {
         // The provider requires an observation on this pipe before using
         // coordinates. Read the root only. No tree content leaves the helper.
         const params=await inputPosition(call,target,action,before)
+        await action[checkActivity]?.()
         signal.throwIfAborted()
         submitted=true
         reply=await call(method,{...target,...params})
@@ -623,6 +653,8 @@ async function windowMessage(action,signal,locations) {
     })
   } catch (err) {
     signal.throwIfAborted()
+    const blocked=gapBlock(err)
+    if (blocked) return blocked
     const reasons={CUA_APP:appMismatch,CUA_FRAME:'窗口大小、应用标识或截图坐标已变化，请重新截图并选择可见边框内的点',
       CUA_WINDOW:'窗口不属于已授权的应用',WINDOW_NOT_FOUND:'目标窗口已关闭',ACCESS_DENIED:'请核对桌面解锁状态及辅助功能权限',
       UNSUPPORTED:'目标不支持该后台消息',INVALID_ARGUMENT:'原生组件不支持此输入参数',TIMEOUT:'原生组件响应超时'}
@@ -737,6 +769,8 @@ async function applicationAction(action,signal,locations,catalog) {
     },action,catalog,signal))
   } catch (err) {
     signal.throwIfAborted()
+    const blocked=gapBlock(err)
+    if (blocked) return blocked
     const reasons={APP_DISCOVERY_FAILED:'无法读取 Windows 应用目录，请检查资源管理器是否可用。',
       APP_NOT_FOUND:'应用条目已变化或失效，请重新 findApps。',AMBIGUOUS_APP:'匹配过多，请缩小搜索范围。',
       ACCESS_DENIED:'无法核验当前桌面，请检查桌面解锁状态和账户。',TIMEOUT:'原生应用查询超时。'}
@@ -768,7 +802,7 @@ export async function desktopComputer(action,signal,locations=cuaLocations,catal
   if (!basicComputerMethods.includes(method)) throw Error('元素操作需要配对的原生 CUA 会话。')
   if (inputMethods.includes(method) && action.useSystemInput!==true)
     return inputBlock(action,true) ?? windowMessage(action,signal,locations)
-  if (method!=='getCapabilities' && method!=='show') return nativeWindow(action,signal)
+  if (method!=='getCapabilities' && method!=='show' && method!=='activate') return nativeWindow(action,signal)
   const provider=await findCua(locations)
   signal.throwIfAborted()
   let sent=false, checking=false, locked=false
@@ -782,6 +816,16 @@ export async function desktopComputer(action,signal,locations=cuaLocations,catal
         if (method==='getCapabilities') return {state:'ok',methods:caps.permissions.accessibility?computerMethods:[...basicComputerMethods,...appMethods],native:{
           available:true,version:cuaVersion,accessibility:caps.permissions.accessibility,screenRecording:caps.permissions.screenRecording}}
         checking=true
+        if (method==='activate') {
+          const before=await nativeWindow({...action,method:'inspectTreeTarget'},signal)
+          if (before.state!=='ok') return before
+          const target=await selectWindow(call,before,windowId)
+          await action[checkActivity]?.()
+          sent=true
+          const reply=await call('activate',target)
+          if (reply.windowId!==target.windowId) throw Error('CUA_DISPATCH')
+          return nativeWindow({...action,method:'confirmActivation'},signal)
+        }
         const before=await nativeWindow({...action,method:'prepareShow'},signal)
         if (before.state!=='ok' || !before.minimized) return before
         const target=await selectWindow(call,before,windowId)
@@ -799,6 +843,10 @@ export async function desktopComputer(action,signal,locations=cuaLocations,catal
     } catch (err) {
       signal.throwIfAborted()
       if (locked) throw Error('原生组件未能确认桌面已解锁。请检查桌面状态后重试。')
+      const blocked=gapBlock(err)
+      if (blocked) return blocked
+      if (method==='activate') return {state:'error',reason:'native_activation',...(!sent && {executed:false}),
+        message:sent?'原生窗口激活结果未确认，请先核对前台窗口。':'原生组件无法验证目标窗口，请重新 getWindows。'}
       if (sent) throw Error('原生窗口还原结果未确认，未重复执行。请重新 getWindows。')
       if (checking && err.message==='CUA_APP') throw Error(appMismatch+' (CUA_APP)，未执行还原。请重新 getWindows。')
       if (checking) throw Error('原生组件无法验证目标窗口，未执行还原。请重新 getWindows。')
@@ -949,6 +997,7 @@ function accessibilitySession(signal,locations) {
       if (method==='selectText') {
         for (const key of ['text','prefix','suffix','selectionType']) if (action[key]!==undefined) params[key]=action[key]
       }
+      await action[checkActivity]?.()
       if (Date.now()>=session.expires) { await clear(); return stale() }
       signal.throwIfAborted()
       submitted=true
@@ -993,12 +1042,150 @@ export function scalePosition(action,frame) {
   Object.assign(action,{width,height,frameAumid:frame.aumid})
 }
 
-function windowSession(computer,signal,animation,trees,locations,inputs) {
+// The provider owns the raw-input monitor. One observation pipe per pairing
+// survives short-lived action pipes. Keep native handles and watch results
+// local; never return activity for a different window or conversation.
+const checkActivity=Symbol('before dispatch')
+const observed=method=>method==='screenshot'||method==='getAccessibilityTree'
+export function activitySession(signal,locations,{connect=connectInput,inspect=nativeWindow,now=Date.now}={}) {
+  const watches=new Map()
+  let connection,timer,closing
+  function disconnect() {
+    // A failed RPC must not erase confirmed notices on unrelated windows.
+    for (const watch of watches.values()) watch.since=-Infinity
+    const old=connection
+    connection=undefined
+    if (old) closing=old.close().catch(()=>{})
+  }
+  function reset() {
+    clearTimeout(timer)
+    watches.clear()
+    disconnect()
+  }
+  signal.addEventListener('abort',reset,{once:true})
+
+  async function collect(own) {
+    const rows=await connection.call('takeWindowActivity')
+    if (!Array.isArray(rows)) throw Error('CUA_ACTIVITY')
+    for (const hit of rows) {
+      if (!['agent','external-input'].includes(hit?.source)) throw Error('CUA_ACTIVITY')
+      for (const watch of watches.values()) {
+        if (watch.since===-Infinity || watch.target.windowId!==hit.windowId || watch.target.appHandle!==hit.appHandle) continue
+        // Our other native pipe is also an agent to this observer. Exclude
+        // only that dispatch, never suppress physical user activity.
+        if (hit.source==='agent' && watch===own) continue
+        watch.pending??=hit.source
+      }
+    }
+  }
+  async function arm(watch) {
+    const {appHandle,windowId}=watch.target
+    const root=await connection.call('getState',{appHandle,windowId,maxDepth:1,maxElements:1,details:false})
+    if (root.appHandle!==appHandle || root.windowId!==windowId) throw Error('CUA_ACTIVITY')
+    watch.since=now()
+  }
+  function conflict(source) {
+    return {state:'blocked',reason:'window_activity',executed:false,recentActivity:source,
+      message:(source==='agent'?'其他智能体':'用户或其他输入设备')+'刚操作了此窗口。请暂停并重新截图或读取控件树，核对后再操作。'}
+  }
+  const lost=()=>({state:'blocked',executed:false,reason:'activity_unavailable',
+    message:'无法核对近期窗口活动，已停止本次操作。请重新截图或读取控件树。'})
+
+  async function run(action,owner,dispatch) {
+    const {method,windowId,appId}=action
+    if (!windowId || !owner) return dispatch()
+    const reading=observed(method), release=eventMethods.includes(method) && action.direction==='up'
+    const key=windowId+'|'+owner
+    const restore=method==='show'
+    if (restore && !watches.has(key)) return dispatch()
+    clearTimeout(timer)
+    let watch=watches.get(key), notice, stopped
+    try {
+      if (!release && !restore) {
+        try {
+          await closing
+          connection??=await connect(locations,signal)
+          signal.throwIfAborted()
+          await collect()
+          if (watch?.pending && !reading) return conflict(watch.pending)
+          notice=watch?.pending
+          if (!watch || watch.appId!==appId || now()-watch.since>=recentActivityWindowMs) {
+            const identity=await inspect({method:'inspectTreeTarget',appId,windowId},signal)
+            if (identity.state!=='ok') return {...identity,executed:false}
+            const target=await selectWindow(connection.call,identity,windowId)
+            watch={appId,target,pending:notice}
+            watches.delete(key)
+            if (watches.size>=16) watches.delete(watches.keys().next().value)
+            watches.set(key,watch)
+            await arm(watch)
+          } else if (reading) await arm(watch)
+          // A fresh read must succeed before clearing a conflict.
+          if (reading) watch.pending=undefined
+        } catch (err) {
+          signal.throwIfAborted()
+          disconnect()
+          if (!watch && ['not_installed','unsupported_arch','verification_failed'].includes(err.message)) return dispatch()
+          if (reading) return {...await dispatch(),activityUnavailable:true}
+          return lost()
+        }
+        if (!reading) action[checkActivity]=async()=>{
+          try { await collect() }
+          catch { disconnect();stopped=lost() }
+          if (watch.pending) stopped=conflict(watch.pending)
+          if (stopped) throw Error('CUA_ACTIVITY')
+          signal.throwIfAborted()
+        }
+      }
+      // Never wait for monitoring before releasing a key or button.
+      let result
+      try { result=await dispatch() }
+      catch (err) {
+        if (reading && notice && watch) watch.pending??=notice
+        if (stopped) return stopped
+        throw err
+      }
+      if (stopped) return stopped
+      if (!connection || !watch) return result
+      const dispatchedAt=now()
+      const acted=result.state==='ok' && !reading && result.dispatched!==false && (!restore || result.restored)
+      try {
+        await collect(acted ? watch : undefined)
+        if (acted) {
+          for (const peer of watches.values())
+            if (peer!==watch && peer.target.windowId===watch.target.windowId && now()-peer.since<recentActivityWindowMs)
+              peer.pending??='agent'
+          // Watches are single-hit. Renew after our own action without
+          // overwriting the input/AX pipe's current element snapshot.
+          if (!watch.pending) await arm(watch)
+        }
+      } catch {
+        signal.throwIfAborted()
+        disconnect()
+        // A dispatched action must never be reported as safe to replay.
+        return {...result,activityUnavailable:true}
+      }
+      if (result.heldInputs) result.releaseWithinMs=Math.max(0,result.releaseWithinMs-(now()-dispatchedAt))
+      if (reading && result.state!=='ok' && notice) watch.pending??=notice
+      if (reading && result.state==='ok' && watch.pending) return conflict(watch.pending)
+      return notice || watch.pending ? {...result,recentActivity:notice??watch.pending} : result
+    } finally {
+      delete action[checkActivity]
+      if (connection || watches.size) {
+        timer=setTimeout(reset,treeLifetime)
+        timer.unref()
+      }
+    }
+  }
+  return {run,reset}
+}
+
+function windowSession(computer,signal,animation,trees,locations,inputs,activity) {
   const catalog=new Map()
   let frame
   return async (args,owner,treeOwner,inputOwner)=>{
     const action = computerAction(args)
     const {method,appId,windowId} = action
+    if (typeof inputOwner!=='string' || !/^[a-f0-9-]{36}$/.test(inputOwner)) inputOwner=undefined
     if (pointerMethods.includes(method)) {
       if (!frame || frame.snapshotId!==action.snapshotId || appId!==frame.appId || windowId!==frame.windowId ||
           Date.now()>frame.expires)
@@ -1011,23 +1198,28 @@ function windowSession(computer,signal,animation,trees,locations,inputs) {
     if (owner && (windowId || method==='getWindows')) await animation?.hold(owner,action).catch(()=>{})
     const block=inputBlock(action,true)
     if (block) await inputs.clear()
-    const result = block ?? await inputs.dispatch(action,inputOwner,owner) ??
-      (accessibility ? await trees.run(action,treeOwner) : await computer(action,signal,locations,catalog))
+    const result = block ?? await activity.run(action,inputOwner,async()=>await inputs.dispatch(action,inputOwner,owner) ??
+      (accessibility ? await trees.run(action,treeOwner) : await computer(action,signal,locations,catalog)))
     signal.throwIfAborted()
+    const notices={...(result.recentActivity && {recentActivity:result.recentActivity}),
+      ...(result.activityUnavailable && {activityUnavailable:true})}
+    if (result.state!=='ok') {
+      await inputs.clear()
+      if (result.reason==='window_activity' || result.reason==='activity_unavailable') await trees.clear()
+    }
     if (accessibility) {
       const {treeData,geometry,...meta}=result
       if (geometry) frame={...geometry,appId,windowId,tree:true,snapshotId:meta.snapshotId,expires:Date.now()+treeLifetime}
       return encode(meta,treeData)
     }
-    if (result.state!=='ok') await inputs.clear()
-    if (result.state!=='ok') return encode({state:result.state==='blocked'?'blocked':'error',
+    if (result.state!=='ok') return encode({...notices,state:result.state==='blocked'?'blocked':'error',
       ...(result.reason && {reason:result.reason}),...(result.executed===false && {executed:false}),
       message:result.message || '无法完成窗口操作。'})
     if (method!=='screenshot') return encode(result)
     const {width,height,png} = result
     const snapshotId = randomUUID()
     frame = {width,height,appId,windowId,snapshotId,aumid:result.aumid,expires:Date.now()+120000}
-    return encode({state:'ok',snapshotId,width,height},Buffer.from(png,'base64'))
+    return encode({state:'ok',snapshotId,width,height,...notices},Buffer.from(png,'base64'))
   }
 }
 
@@ -1039,7 +1231,8 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
   const animation=animator ?? (computer===desktopComputer ? animationWorker(stop.signal,log) : undefined)
   const trees=accessibilitySession(stop.signal,nativeLocations)
   const inputs=inputSession(stop.signal,nativeLocations,log)
-  const windows = windowSession(computer,stop.signal,animation,trees,nativeLocations,inputs)
+  const activity=activitySession(stop.signal,nativeLocations)
+  const windows = windowSession(computer,stop.signal,animation,trees,nativeLocations,inputs,activity)
   let project, paired
   for await (const {meta, data} of packets(socket)) {
     if (socket.destroyed) break
@@ -1074,6 +1267,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
         if (message) {
           await inputs.clear()
           await trees.clear()
+          activity.reset()
           log(message)
           writePacket(socket, encode({state:'blocked',reason:'desktop_unavailable',message,executed:false}))
           if (op === 'open' || changed) {
@@ -1091,7 +1285,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           paired = {sessionId,user,integrity:status.integrity}
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
-            cueProtocol:1,computerProtocol:3,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
+            cueProtocol:1,computerProtocol:3,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
             computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)

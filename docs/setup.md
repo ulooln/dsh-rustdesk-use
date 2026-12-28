@@ -200,7 +200,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## Computer Use
 
-要使用分步键鼠输入、长按和粘贴，请将插件和 Windows 助手都更新到 `0.2.3-beta.6` 或更新版本。断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
+要使用用户输入间隙检查和窗口活动监视，请将插件和 Windows 助手都更新到 `0.2.3-beta.7` 或更新版本。断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
 
 1. 更新插件和桌面助手，重新加载 dsh Web，配对后确认 `vm_status` 返回 `mode=full` 或 `mode=dual`，且 `capabilities.computerUse=true`。请使用已解锁的普通测试账户。窗口组件依赖 Windows PowerShell 5.1、.NET Framework 和支持每显示器 DPI 的 Windows 10/11。
 2. 在 **完全权限 → 跟随会话** 下，配对后可直接通过 dsh 对话授权应用，无需先开放远程命令。默认授权限当前对话和配对。勾选 **记住对此应用的选择** 后，允许或拒绝仅在同一工作区、主机、桌面账户和程序路径生效。可在 **RustDesk 连接 → 远程操作权限 → Computer Use 应用权限** 移除。系统键鼠仍需单独确认。只读和工作区限制继续生效。工作区模式下需要区外审批，`never` 无法逐次批准。
@@ -274,6 +274,24 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ```
 
 <a id="uia"></a>
+### 用户输入和窗口活动
+
+先用 `getCapabilities` 核对 `inputGap`。等待超时后本次输入停止，不会自动重发或切换通道。
+
+| 操作 | 要求的连续空闲时间 | 最长等待 |
+| --- | --- | --- |
+| 原生 `activate`、实际启动应用的 `app.launch` | 键盘 1 秒 | 4 秒 |
+| Win32 激活窗口 | 键盘和鼠标 1 秒 | 4 秒 |
+| 系统键鼠，含粘贴、滚动和输入文字 | 键盘和鼠标 500 毫秒 | 1 秒 |
+| 截图、读树、后台消息、还原、释放按键或按钮 | 无全局等待 | — |
+
+`recentActivityWindowMs=30000` 表示支持原生窗口监视。助手在已选窗口上建立短期观察，操作后续期。用户按键、按下鼠标、滚轮输入或另一智能体操作同一窗口时，下一次操作前会检查活动。返回的 `recentActivity` 只含 `external-input` 或 `agent`。若另一个窗口发生变化，助手不会把它的活动发给当前窗口。
+
+- `window_activity` 表示已停止本次动作。等用户操作完成，重新 `screenshot` 或 `getAccessibilityTree`，再依据新结果决定下一步。释放已按住的键鼠无需等待。
+- `user_active`、`input_gap_timeout` 或 `desktop_queue_timeout` 表示未获准派发。暂停后重新观察，不要循环重试。
+- `activity_unavailable` 表示无法核对监视状态。若成功结果附带 `activityUnavailable: true` 或 `recentActivity`，请先检查窗口现状，已派发的动作可能已生效。
+- 活动监视有时间范围，无法阻止已开始的输入，也无法覆盖所有程序自行改变的界面。重要操作前仍应核对目标和内容。
+
 ### 按控件操作 Windows 窗口
 
 先用 `getCapabilities` 确认 `methods` 包含 `getAccessibilityTree`。元素操作需要 Windows x64 的原生 CUA 0.3.0-rc.5。若未安装，按[助手说明](windows.md#computer-use)在 Windows 端按 D 断开、按 N 安装，再按 P 重新配对。使用 `getApps` 和 `getWindows` 选定窗口，先用 `show` 还原最小化窗口。

@@ -148,6 +148,13 @@ export const appMethods = [...discoveryMethods,'app.launch','app.show']
 export const eventMethods = ['sendKeyEvent','toggleMouse']
 export const nativeInputMethods = [...eventMethods,'paste']
 export const holdTimeoutMs = 15000
+// dsh-cua-windows defaults. These are helper policy, never model arguments.
+export const recentActivityWindowMs = 30000
+export const inputGap = Object.freeze({
+  show:'off',
+  activate:Object.freeze({quietForMs:1000,maxWaitMs:4000,events:'keyboard'}),
+  useSystemInput:Object.freeze({quietForMs:500,maxWaitMs:1000,events:'all'})
+})
 export const maxClickHoldMs = 5000
 export const computerMethods = [...basicComputerMethods,...accessibilityMethods,...appMethods,...nativeInputMethods]
 export const maxTreeBytes = 256*1024

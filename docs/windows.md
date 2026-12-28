@@ -52,7 +52,9 @@ RustDesk TCP 隧道的目标仍为 `127.0.0.1:22`。用普通测试账户配置 
 
 ## Computer Use
 
-助手 `0.2.3-beta.6` 内置 Win32 窗口还原。使用 `show` 时指定先前选定的应用和窗口，助手核对桌面、账户、进程启动时间和窗口句柄，只请求还原，不请求激活。重新截图后再做指针操作。需要前台时单独使用 `activate`。
+助手 `0.2.3-beta.7` 内置 Win32 窗口还原。使用 `show` 时指定先前选定的应用和窗口，助手核对桌面、账户、进程启动时间和窗口句柄，只请求还原，不请求激活。重新截图后再做指针操作。需要前台时单独使用 `activate`。
+
+升级后用 `getCapabilities` 核对 `inputGap` 和 `recentActivityWindowMs`。后者为 30000 表示支持原生窗口活动监视，为 0 表示当前缺少该能力。旧助手不会上报这两个字段。Win32 通道通过 Windows 会话上次输入时间检查空闲间隙，无法区分输入设备。它在激活前也会等待鼠标静止。
 
 **可选的原生 CUA** 适用于 Windows x64。助手会检查专用缓存和当前用户安装的 DeepSeek Harness 中的 `@deepseek-ai/dsh-cua-windows`。当前适配版本为 `0.3.0-rc.5`。在没有匹配版本的测试机上，可在已安装的助手中按 **D** 断开，再按 **N** 并回车。助手从 `registry.npmjs.org` 下载固定版本，核对 SHA-512 后用 Windows 自带的 tar.exe 解压到临时目录，验证清单与文件 SHA-256 后安装到 `%LOCALAPPDATA%\DshDesktop\cua-0.3.0-rc.5`。不会改写本机 dsh 的文件。
 

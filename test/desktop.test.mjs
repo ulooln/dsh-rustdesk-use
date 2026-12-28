@@ -667,6 +667,10 @@ test('paired native background input delivers exact positions, holds and split e
     const caps=await call('getCapabilities')
     assert.equal(caps.inputDelivery,'window-message')
     assert.deepEqual(caps.windowMessageMethods,['mouseMove','click','drag','pressKey','sendKeyEvent','toggleMouse'])
+    assert.equal(machine.activityProtocol,1)
+    assert.equal(caps.recentActivityWindowMs,30000)
+    assert.deepEqual(caps.inputGap.activate,{events:'keyboard',quietForMs:1000,maxWaitMs:4000})
+    assert.deepEqual(caps.inputGap.useSystemInput,{events:'all',quietForMs:500,maxWaitMs:1000})
     assert.equal(caps.maxClickHoldMs,5000)
     assert.equal(caps.holdTimeoutMs,15000)
     assert.equal(caps.pasteReplacesClipboard,true)
@@ -718,9 +722,24 @@ test('paired native background input delivers exact positions, holds and split e
     request.cue('demo',cueOwner,'clear')
     assert.equal((await call('getCapabilities')).state,'ok')
     assert.deepEqual((await probe('events')).split(',').map(Number).slice(3),[2,2,0])
+    // A separate native client posts only to the isolated fixture. Verify
+    // the paired observation pipe catches it and rejects even a plain key.
+    const observed=await call('screenshot')
+    assert.equal(observed.activityUnavailable,undefined)
+    const locations=[resolve(process.env.VM_TEST_NATIVE_CUA)]
+    const frame=await desktopComputer({method:'screenshot',appId,windowId},signal,locations)
+    const other=await desktopComputer({method:'click',appId,windowId,button:'left',count:1,
+      ...position(64,40),width:frame.width,height:frame.height,frameAumid:frame.aumid},signal,locations)
+    assert.equal(other.dispatched,true,other.message)
+    const blocked=await call('pressKey',{key:'f9'})
+    assert.equal(blocked.reason,'window_activity',JSON.stringify(blocked))
+    assert.equal(blocked.recentActivity,'agent')
+    assert.equal(blocked.executed,false)
+    assert.equal((await call('pressKey',{key:'f9'})).executed,false)
     // The provider owns the pressed mouse. Dropping the authenticated pipe
     // must release it at its last virtual position, with no further requests.
     const last=await call('screenshot')
+    assert.equal(last.recentActivity,'agent')
     await advanced('mouseMove',{snapshotId:last.snapshotId,...position(105,72)})
     await advanced('toggleMouse',button)
     request.close()

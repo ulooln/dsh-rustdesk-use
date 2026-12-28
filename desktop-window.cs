@@ -1393,6 +1393,35 @@ public static class DshWindow {
         } else Check(a.method=="mouseMove","不支持的鼠标操作。");
     }
 
+    // Native CUA gates its own requests. The indicator's direct Win32 path
+    // cannot classify keyboard-only idle time, so use all session input here.
+    [StructLayout(LayoutKind.Sequential)]
+    struct LastInput { public uint size, time; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput info);
+
+    public static string GapDecision(uint now, uint last, long elapsed, int quiet, int limit) {
+        uint idle=unchecked(now-last);
+        if (idle>Int32.MaxValue) idle=0; // future timestamp: do not infer an idle session
+        if (idle<quiet) return elapsed>=limit ? "user_active" : "wait";
+        return elapsed-limit>idle-quiet ? "input_gap_timeout" : "ok";
+    }
+
+    static object WaitForInputGap(bool activate) {
+        int quiet=activate?1000:500, limit=activate?4000:1000;
+        var clock=Stopwatch.StartNew();
+        var info=new LastInput { size=(uint)Marshal.SizeOf(typeof(LastInput)) };
+        while (true) {
+            if (!GetLastInputInfo(ref info))
+                return new { state="blocked",reason="input_unavailable",executed=false,message="无法核对桌面输入状态，已停止操作。" };
+            long elapsed=clock.ElapsedMilliseconds;
+            string decision=GapDecision(unchecked((uint)Environment.TickCount),info.time,elapsed,quiet,limit);
+            if (decision=="ok") return null;
+            if (decision!="wait")
+                return new { state="blocked",reason=decision,executed=false,message="未确认用户已暂停输入，请稍后重新观察窗口。" };
+            Thread.Sleep((int)Math.Min(50,limit-elapsed));
+        }
+    }
+
     static object Execute(Action a, string cursorToken) {
         Unlocked();
         if (a.method=="getApps" || a.method=="getWindows" || a.method=="appBindings") return Discover(a);
@@ -1416,7 +1445,15 @@ public static class DshWindow {
                 outer=new { x=outer.Left,y=outer.Top,width=outer.Width,height=outer.Height },
                 visible=new { x=visible.Left,y=visible.Top,width=visible.Width,height=visible.Height } };
         }
+        if (a.method=="confirmActivation") {
+            Focus(h,Bounds(h));
+            return new { state="ok" };
+        }
         Check(a.method=="activate" || a.useSystemInput,"未明确请求系统键鼠，已停止输入。");
+        var blocked=WaitForInputGap(a.method=="activate");
+        if (blocked!=null) return blocked;
+        Unlocked();
+        Verify(a,h);
         if (a.method=="activate" && GetForegroundWindow()!=h) {
             SetForegroundWindow(h);
             Thread.Sleep(120);

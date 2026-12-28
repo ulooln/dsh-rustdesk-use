@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
-import { windowLoader, messageParams, inputSession, scalePosition } from '../desktop-helper.mjs'
+import { windowLoader, messageParams, inputSession, scalePosition, activitySession, gapBlock } from '../desktop-helper.mjs'
 import { computerAction } from '../desktop-channel.mjs'
 import { sha256 } from '../wire.mjs'
 import { EventEmitter } from 'node:events'
@@ -502,9 +502,149 @@ test('paste and held system events require consent, strip secrets and reuse the 
   assert.equal(other.calls.length,before)
 })
 
+test('only a negotiated activity monitor exposes per-window notices and legacy helpers keep their capabilities',async()=>{
+  const {scope,discover,call}=harness()
+  const machine=scope.desktop.machine={computerProtocol:3,windowMessageProtocol:1,inputProtocol:1}
+  await discover()
+  scope.send=async()=>({meta:{state:'ok',methods:['getCapabilities','activate'],native:{available:false}}})
+  assert.equal((await call('getCapabilities')).inputGap,undefined)
+  machine.activityProtocol=1
+  const fallback=await call('getCapabilities')
+  assert.equal(fallback.recentActivityWindowMs,0)
+  assert.equal(fallback.inputGap.activate.events,'all')
+  scope.send=async()=>({meta:{state:'blocked',reason:'window_activity',recentActivity:'private',executed:false}})
+  assert.equal((await call('activate')).recentActivity,undefined)
+  scope.send=async()=>({meta:{state:'blocked',reason:'window_activity',recentActivity:'external-input',executed:false}})
+  assert.equal((await call('activate')).recentActivity,'external-input')
+})
+
+function monitorRig() {
+  const abort=new AbortController()
+  const queue=[],calls=[]
+  let time=0,closed=0,fail=false
+  const connection={
+    async call(method,params){
+      calls.push(method)
+      if (method==='getApp') return {running:true,appHandle:'local'}
+      if (method==='listWindows') return [{windowId:'789'},{windowId:'790'}]
+      if (method==='getState') {
+        assert.equal(params.maxElements,1)
+        return {...params,tree:'private'}
+      }
+      assert.equal(method,'takeWindowActivity')
+      if (fail) throw Error('private')
+      return queue.splice(0)
+    },
+    async close(){closed++}
+  }
+  const monitor=activitySession(abort.signal,[],{
+    connect:async()=>connection,now:()=>time,
+    inspect:async()=>({state:'ok',path:app.path})
+  })
+  const hit=(source='external-input',hwnd='789',handle='local')=>queue.push({appHandle:handle,windowId:hwnd,source})
+  const run=(method,options={},dispatch=()=>({state:'ok'}))=>{
+    const {owner='one',...params}=options
+    const action={...target,method,...params}
+    return monitor.run(action,owner,()=>dispatch(action,Object.getOwnPropertySymbols(action).map(s=>action[s])[0]))
+  }
+  return {run,hit,calls,abort,closed:()=>closed,advance:ms=>time+=ms,fail:()=>fail=true}
+}
+
+test('CUA window notices stay on target, invalidate stale actions and require a fresh observation',async()=>{
+  const {run,hit,abort,closed,calls,advance}=monitorRig()
+  const second={windowId:'123:456:790'}
+  await run('screenshot')
+  await run('getAccessibilityTree',second)
+  hit('external-input','789','unbound')
+  hit('external-input','790')
+  assert.equal((await run('pressKey')).state,'ok')
+  advance(31000) // a confirmed hit survives expiry of the native watch
+  for (const method of ['invoke','pressKey','click']) {
+    const blocked=await run(method,second,()=>assert.fail('stale dispatch'))
+    assert.equal(blocked.reason,'window_activity')
+    assert.equal(blocked.executed,false)
+    assert.equal(blocked.recentActivity,'external-input')
+    assert.doesNotMatch(JSON.stringify(blocked),/local|private|790/)
+  }
+  const failed=await run('screenshot',second,()=>({state:'error'}))
+  assert.equal(failed.state,'error')
+  assert.equal((await run('pressKey',second)).reason,'window_activity')
+  const refreshed=await run('getAccessibilityTree',second)
+  assert.equal(refreshed.recentActivity,'external-input')
+  assert.equal((await run('invoke',second)).state,'ok')
+  const count=calls.filter(s=>s==='getApp').length
+  advance(30000)
+  await run('screenshot',second)
+  assert.equal(calls.filter(s=>s==='getApp').length,count+1)
+  abort.abort()
+  assert.equal(closed(),1)
+})
+
+test('activity from our own pipe is not a conflict, other callers and in-flight user input are',async()=>{
+  const {run,hit,abort}=monitorRig()
+  await run('screenshot')
+  await run('screenshot',{owner:'two'})
+  const click=await run('click',{},()=>{hit('agent');return {state:'ok',dispatched:true}})
+  assert.equal(click.recentActivity,undefined)
+  assert.equal((await run('click',{owner:'two'})).recentActivity,'agent')
+  assert.equal((await run('click')).state,'ok')
+  const interrupted=await run('pressKey',{},async(_,check)=>{
+    hit()
+    await check()
+    assert.fail('dispatch after concurrent input')
+  })
+  assert.equal(interrupted.reason,'window_activity')
+  const raced=await run('screenshot',{},()=>{hit();return {state:'ok',png:'private'}})
+  assert.equal(raced.reason,'window_activity')
+  assert.equal(raced.png,undefined)
+  const fresh=await run('screenshot')
+  assert.equal(fresh.recentActivity,'external-input')
+  const sent=await run('click',{},()=>{hit();return {state:'ok',dispatched:true}})
+  assert.equal(sent.dispatched,true)
+  assert.equal(sent.recentActivity,'external-input')
+  assert.equal((await run('click')).executed,false)
+  abort.abort()
+})
+
+test('activity and monitor errors never block release or replay a dispatched action',async()=>{
+  const {run,hit,fail,abort,calls}=monitorRig()
+  await run('screenshot')
+  hit()
+  const before=calls.length
+  const up=await run('sendKeyEvent',{direction:'up'},()=>{
+    assert.equal(calls.length,before)
+    return {state:'ok',dispatched:true}
+  })
+  assert.equal(up.dispatched,true)
+  assert.equal((await run('paste')).reason,'window_activity')
+  await run('screenshot')
+  let count=0
+  const result=await run('click',{},()=>{count++;fail();return {state:'ok',dispatched:true}})
+  assert.equal(count,1)
+  assert.equal(result.activityUnavailable,true)
+  assert.equal(result.dispatched,true)
+  assert.equal((await run('click',{},()=>assert.fail())).reason,'activity_unavailable')
+  abort.abort()
+})
+
+test('native input-gap denials are sanitized and do not fall through to another route',async()=>{
+  for(const reason of ['USER_ACTIVE','DESKTOP_QUEUE_TIMEOUT','INPUT_GAP_TIMEOUT']) {
+    const rig=gestureRig()
+    rig.fail('paste',reason)
+    const result=await rig.act({method:'paste',text:'sensitive',format:'text',useSystemInput:true})
+    assert.equal(result.reason,reason.toLowerCase())
+    assert.equal(result.state,'blocked')
+    assert.equal(result.executed,false)
+    assert.doesNotMatch(JSON.stringify(result),/sensitive/)
+    assert.equal(rig.calls.filter(c=>c.method==='paste').length,1)
+  }
+  assert.equal(gapBlock(Error('INPUT_UNAVAILABLE')).executed,undefined)
+  assert.equal(gapBlock(Error('STALE_SNAPSHOT')),undefined)
+})
+
 function gestureRig(timeout=15000) {
   const abort=new AbortController(), calls=[], closed=[], held=[]
-  let fail, deny=false
+  let fail,error,deny=false
   const owner=randomUUID(),cue='a'.repeat(32)
   const responses={
     getCapabilities:{sessionLocked:false,permissions:{accessibility:true}},
@@ -514,7 +654,7 @@ function gestureRig(timeout=15000) {
   async function call(method,args={}) {
     calls.push({method,...args})
     if (Object.hasOwn(responses,method)) return responses[method]
-    if (method===fail) throw Error('sensitive user value')
+    if (method===fail) throw Error(error??'sensitive user value')
     if (method==='getHeldInputs') return held
     if (method==='releaseHeldInputs') return held.splice(0)
     if (method==='sendKeyEvent' || method==='toggleMouse') {
@@ -529,7 +669,7 @@ function gestureRig(timeout=15000) {
     inspect:async()=>deny?{state:'error',message:'foreground'}:{state:'ok',path:app.path,outer:{x:0,y:0,width:500,height:300}},
   })
   const act=(action,who=owner)=>session.dispatch({...target,...action},who,cue)
-  return {act,session,cue,calls,closed,held,abort,fail:method=>fail=method,deny:()=>deny=true}
+  return {act,session,cue,calls,closed,held,abort,fail:(method,code)=>{fail=method;error=code},deny:()=>deny=true}
 }
 
 test('native event lifetime is scoped to the caller, target, route and turn, including timeout and abort',async()=>{
@@ -819,6 +959,12 @@ $codec=[Web.Script.Serialization.JavaScriptSerializer]::new()
 $action=$codec.DeserializeObject([Console]::ReadLine())
 if ($action.text -cne '测试文字') {throw 'Input encoding mismatch'}
 if (![DshWindow]::Connected()) {throw 'Peer absent'}
+if ([DshWindow]::GapDecision(500,1,999,500,1000) -ne 'wait') {throw 'Short gap'}
+if ([DshWindow]::GapDecision(500,1,1000,500,1000) -ne 'user_active') {throw 'Activity at deadline'}
+if ([DshWindow]::GapDecision(501,1,1000,500,1000) -ne 'ok') {throw 'Quiet at deadline'}
+if ([DshWindow]::GapDecision(501,1,1010,500,1000) -ne 'input_gap_timeout') {throw 'Late gap'}
+if ([DshWindow]::GapDecision(20,4294966296,15,1000,4000) -ne 'ok') {throw 'Tick wrap'}
+if ([DshWindow]::GapDecision(20,30,4000,1000,4000) -ne 'user_active') {throw 'Future timestamp'}
 # Exercise the exact token query against our own process without accessing the desktop.
 $me=[Security.Principal.WindowsIdentity]::GetCurrent()
 $p=[Diagnostics.Process]::GetCurrentProcess()
