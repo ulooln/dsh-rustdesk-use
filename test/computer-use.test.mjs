@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
-import { windowLoader, messageParams } from '../desktop-helper.mjs'
+import { windowLoader, messageParams, inputSession, scalePosition } from '../desktop-helper.mjs'
 import { computerAction } from '../desktop-channel.mjs'
 import { sha256 } from '../wire.mjs'
 import { EventEmitter } from 'node:events'
@@ -427,6 +427,165 @@ test('show is app-scoped, refuses a different window and invalidates any previou
   await assert.rejects(call('show'),/无法确认/)
   assert.throws(()=>computerAction({...target,method:'invoke'}),/snapshotId/)
   for(const method of ['confirmShow','prepareShow','inspectTreeTarget','getState','launchApp'])assert.throws(()=>computerAction({...target,method}),/method/)
+})
+
+test('advanced inputs reject ambiguous routes and scale both endpoints from the observed window',()=>{
+  const snapshotId=randomUUID()
+  const point={...target,snapshotId,x:500,y:0,toX:999,toY:750,method:'drag',relative:true}
+  const action=computerAction(point)
+  assert.equal(action.normalized,true)
+  assert.deepEqual(computerAction(action),action)
+  scalePosition(action,{width:1251,height:841,tree:true})
+  assert.deepEqual([action.x,action.y,action.toX,action.toY],[625,0,1249,630])
+  assert.throws(()=>scalePosition({...point},{width:10,height:20,tree:true}),/千分比/)
+  for (const extra of [{x:1000},{y:-1},{toX:1.25},{toY:1000},{normalized:false},{relative:'true'}])
+    assert.throws(()=>computerAction({...point,...extra}),/Computer Use/)
+  for (const invalid of [
+    {method:'sendKeyEvent',key:'ctrl+a',direction:'down'},{method:'sendKeyEvent',key:'win',direction:'down'},
+    {method:'toggleMouse',direction:'up'},{method:'toggleMouse',button:'middle',direction:'toggle'},
+    {method:'toggleMouse',button:'left',direction:'down',x:1,y:2},{method:'pressKey',key:'a',holdMs:1},
+    {method:'click',snapshotId,x:1,y:2,holdMs:5001},{method:'click',snapshotId,x:1,y:2,holdMs:2501,count:2},
+    {method:'paste',text:'\0'},{method:'paste',text:'a'.repeat(16385)},{method:'paste',text:'ok',format:'rtf'},
+    {method:'releaseHeldInputs'},{method:'getHeldInputs'}])
+    assert.throws(()=>computerAction({...target,...invalid}),/Computer Use/)
+  for (const method of ['sendKeyEvent','toggleMouse','paste']) assert.ok(computerSpec[2].method.enum.includes(method))
+})
+
+test('old helpers cannot silently downgrade a hold, a split event or normalized coordinates',async()=>{
+  const {scope,call,calls,prompts}=harness()
+  scope.desktop.machine={computerProtocol:3,windowMessageProtocol:1,applicationProtocol:1}
+  const point={snapshotId:randomUUID(),x:20,y:30}
+  for(const [method,args] of [['click',{...point,holdMs:0}],['mouseMove',{...point,normalized:true}],
+    ['toggleMouse',{button:'left',direction:'down'}],['sendKeyEvent',{key:'a',direction:'down'}],['paste',{text:'abc'}]]) {
+    assert.equal((await call(method,{...args,useSystemInput:true})).reason,'helper_update_required')
+  }
+  assert.equal(calls.length,0)
+  assert.equal(prompts.length,0)
+  scope.send=async()=>({meta:{state:'ok',methods:['getCapabilities','paste','sendKeyEvent','toggleMouse'],
+    native:{available:true,version:'0.3.0-rc.5',accessibility:true}}})
+  assert.deepEqual((await call('getCapabilities')).methods,['getCapabilities'])
+})
+
+test('paste and held system events require consent, strip secrets and reuse the selected release route',async()=>{
+  const {scope,discover,call,prompts}=harness()
+  scope.desktop.machine={computerProtocol:3,windowMessageProtocol:1,inputProtocol:1}
+  await discover()
+  const calls=[]
+  scope.send=async action=>{
+    calls.push(action)
+    return {meta:{...target,state:'ok',method:action.method,inputDelivery:action.useSystemInput?'system':'window-message',
+      direction:action.direction,control:action.key,dispatched:true,text:'private',appHandle:'native-only',
+      heldInputs:action.direction==='down'?[{method:action.method,control:action.key,useSystemInput:true}]:[]}}
+  }
+  const paste={text:'private\n文',format:'html'}
+  assert.equal((await call('paste',paste)).reason,'system_input_required')
+  assert.equal(calls.length,0)
+  const result=await call('paste',{...paste,useSystemInput:true})
+  assert.equal(result.clipboardReplaced,true)
+  assert.equal(result.authorization.systemInput,'approved_now')
+  assert.match(prompts.at(-1).intent.display.detail.zh,/剪贴板/)
+  assert.doesNotMatch(JSON.stringify([result,prompts]),/private|native-only|inputOwner/)
+  const down=await call('sendKeyEvent',{key:'F8',direction:'down',useSystemInput:true})
+  assert.equal(down.heldInputs[0].control,'f8')
+  const up=await call('sendKeyEvent',{key:'f8',direction:'up'})
+  assert.equal(up.inputDelivery,'system')
+  assert.equal(up.authorization.systemInput,'reused')
+  assert.equal(calls.at(-1).useSystemInput,true)
+  assert.equal(calls.at(-1).inputOwner,calls.at(-2).inputOwner)
+  assert.deepEqual(prompts.map(p=>p.id),[appQuestion,inputQuestion])
+  const other=harness()
+  other.scope.desktop.machine=scope.desktop.machine
+  await other.discover()
+  other.services.userQuestions.ask=async()=>({answers:[{id:inputQuestion,selected:['Deny']}]})
+  const before=other.calls.length
+  await assert.rejects(other.call('paste',{...paste,useSystemInput:true}),/系统键鼠/)
+  assert.equal(other.calls.length,before)
+})
+
+function gestureRig(timeout=15000) {
+  const abort=new AbortController(), calls=[], closed=[], held=[]
+  let fail, deny=false
+  const owner=randomUUID(),cue='a'.repeat(32)
+  const responses={
+    getCapabilities:{sessionLocked:false,permissions:{accessibility:true}},
+    getApp:{appHandle:'bound',running:true},listWindows:[{windowId:'789'}],
+    getState:{appHandle:'bound',windowId:'789',windows:[{windowId:'789',bounds:{x:0,y:0,width:500,height:300}}]}
+  }
+  async function call(method,args={}) {
+    calls.push({method,...args})
+    if (Object.hasOwn(responses,method)) return responses[method]
+    if (method===fail) throw Error('sensitive user value')
+    if (method==='getHeldInputs') return held
+    if (method==='releaseHeldInputs') return held.splice(0)
+    if (method==='sendKeyEvent' || method==='toggleMouse') {
+      if (args.direction==='down') held.push({appHandle:args.appHandle,windowId:args.windowId,
+        kind:args.key?'key':'mouse',mode:args.useSystemInput?'system':'window',button:args.mouseButton,key:args.key})
+      else held.splice(0)
+    }
+    return {dispatched:true,hoverRoute:'window-message',systemPointerMoved:false}
+  }
+  const session=inputSession(abort.signal,[],()=>{},{
+    timeout,connect:async()=>({call,close:async()=>{closed.push(true);held.length=0}}),
+    inspect:async()=>deny?{state:'error',message:'foreground'}:{state:'ok',path:app.path,outer:{x:0,y:0,width:500,height:300}},
+  })
+  const act=(action,who=owner)=>session.dispatch({...target,...action},who,cue)
+  return {act,session,cue,calls,closed,held,abort,fail:method=>fail=method,deny:()=>deny=true}
+}
+
+test('native event lifetime is scoped to the caller, target, route and turn, including timeout and abort',async()=>{
+  const down={method:'toggleMouse',button:'left',direction:'down',useSystemInput:true}
+  const empty=gestureRig()
+  assert.equal((await empty.act({...down,useSystemInput:false})).executed,false)
+  assert.equal((await empty.act({method:'paste',text:'test'})).reason,'system_input_required')
+  assert.equal(empty.calls.length,0)
+  for(const path of ['turn','timeout','abort','caller','window','route','duplicate','error']) {
+    const rig=gestureRig(path==='timeout'?20:15000)
+    assert.equal((await rig.act(down)).dispatched,true,path)
+    await rig.session.clear('b'.repeat(32))
+    assert.equal(rig.closed.length,0)
+    if(path==='turn') await rig.session.clear(rig.cue)
+    if(path==='timeout') await new Promise(resolve=>setTimeout(resolve,70))
+    if(path==='abort'){rig.abort.abort();await rig.session.clear()}
+    if(path==='caller') assert.equal((await rig.act(down,randomUUID())).executed,false)
+    if(path==='window') assert.equal((await rig.act({...down,windowId:'999:1:2'})).executed,false)
+    if(path==='route') assert.equal((await rig.act({...down,useSystemInput:false,direction:'up'})).executed,false)
+    if(path==='duplicate') assert.equal((await rig.act(down)).executed,false)
+    if(path==='error'){
+      rig.fail('toggleMouse')
+      const result=await rig.act({...down,direction:'up'})
+      assert.equal(result.state,'error')
+      assert.doesNotMatch(JSON.stringify(result),/sensitive/)
+    }
+    assert.equal(rig.held.length,0,path)
+    assert.equal(rig.closed.length,1,path)
+    if (path!=='abort') assert.ok(rig.calls.some(c=>c.method==='releaseHeldInputs'),path)
+    assert.equal(rig.calls.filter(c=>c.direction==='down').length,1)
+  }
+})
+
+test('native system key and click receipts use one verified target and never resend a paste',async()=>{
+  const rig=gestureRig()
+  const key={method:'sendKeyEvent',key:'shift',useSystemInput:true}
+  const down=await rig.act({...key,direction:'down'})
+  assert.equal(down.heldInputs[0].control,'shift')
+  assert.equal((await rig.act({...key,direction:'up'})).dispatched,true)
+  assert.equal(rig.closed.length,1)
+  const click={method:'click',x:22,y:33,width:500,height:300,button:'right',count:1,holdMs:150,useSystemInput:true}
+  await rig.act(click)
+  assert.deepEqual(rig.calls.find(c=>c.method==='click'),{method:'click',appHandle:'bound',windowId:'789',
+    x:22,y:33,mouseButton:'right',clickCount:1,holdMs:150,useSystemInput:true})
+  const paste={method:'paste',text:'<p>hello</p>',format:'html',useSystemInput:true}
+  rig.fail('paste')
+  const failed=await rig.act(paste)
+  assert.equal(failed.state,'error')
+  assert.equal(failed.executed,undefined)
+  assert.doesNotMatch(JSON.stringify(failed),/hello|sensitive/)
+  rig.deny()
+  assert.equal((await rig.act(paste)).executed,false)
+  const attempts=rig.calls.filter(c=>c.method==='paste')
+  assert.equal(attempts.length,1)
+  assert.deepEqual(attempts[0],{method:'paste',text:paste.text,format:'html',appHandle:'bound',windowId:'789',
+    maxElements:2000,maxDepth:25,maxClipboardBytes:32*1024*1024,pasteReadTimeoutMs:1000})
 })
 
 test('scroll requires a snapshot, both pixel coordinates and a nonzero line count',async()=>{

@@ -21,7 +21,7 @@ public static class DshWindow {
         public string method, appId, windowId, snapshotId, key, text, button, owner;
         public int width, height, x, y, toX, toY, lines, count;
         public bool useSystemInput;
-        public string expectedAumid;
+        public string expectedAumid, direction;
     }
 
     [StructLayout(LayoutKind.Sequential)] struct Rect {
@@ -375,6 +375,9 @@ public static class DshWindow {
                 case "show": return "还原窗口";
                 case "activate": return "激活窗口";
                 case "pressKey": return "按键";
+                case "paste": return "粘贴";
+                case "sendKeyEvent": return a.direction=="down" ? "按下按键" : "释放按键";
+                case "toggleMouse": return a.direction=="down" ? "按下鼠标" : "释放鼠标";
                 case "typeText": return "输入文字";
                 case "mouseMove": return "移动指针";
                 case "click": return a.count==2 ? "双击" : a.button=="right" ? "右键单击" :
@@ -1213,6 +1216,73 @@ public static class DshWindow {
         if (!down) data|=0xc0000000;
         return PostMessageW(recipient,down?0x100u:0x101u,new IntPtr(key),new IntPtr(unchecked((int)data)));
     }
+    // The provider attaches input queues and calls SetFocus in sendKeyEvent.
+    // Keep its posted event order but pin the existing recipient until key-up.
+    // This dedicated pipe outlives a tool call, never the pairing or deadline.
+    public static void KeyEvents() {
+        var codec=new JavaScriptSerializer();
+        var keys=new List<ushort>();
+        IntPtr h=IntPtr.Zero, to=IntPtr.Zero, layout=IntPtr.Zero;
+        uint thread=0;
+        int pid=0;
+        var clock=Stopwatch.StartNew();
+        try {
+            for (;;) {
+                int remaining=18000-(int)clock.ElapsedMilliseconds;
+                var read=System.Threading.Tasks.Task.Factory.StartNew<string>(()=>Console.ReadLine());
+                if (remaining<=0 || !read.Wait(remaining) || read.Result==null) break;
+                var a=codec.Deserialize<Action>(read.Result);
+                Check(a.method=="windowKey" && !a.useSystemInput,"route");
+                IntPtr hwnd=new IntPtr(Int64.Parse(a.windowId.Split(':')[2]));
+                var target=Verify(a,hwnd);
+                Check(target.aumid==a.expectedAumid,"identity");
+                if (h==IntPtr.Zero) {
+                    h=hwnd;
+                    thread=GetWindowThreadProcessId(h,out pid);
+                    var info=new GuiInfo { size=Marshal.SizeOf(typeof(GuiInfo)) };
+                    Check(thread!=0 && GetGUIThreadInfo(thread,ref info),"recipient");
+                    to=info.focus==IntPtr.Zero ? h : info.focus;
+                    layout=GetKeyboardLayout(thread);
+                }
+                Check(h==hwnd && SameRecipient(h,to,thread,pid),"changed");
+                var code=KeySequence(a.key);
+                Check(code.Count==1 && (a.direction=="down" || a.direction=="up"),"key");
+                ushort key=code[0];
+                bool down=a.direction=="down";
+                Check(keys.Contains(key)!=down,"held");
+                var before=GetForegroundWindow();
+                bool chord=keys.Contains(16) || keys.Contains(17) || keys.Contains(18) || (key>=16 && key<=18);
+                bool attached=false;
+                var worker=GetCurrentThreadId();
+                byte[] saved=null;
+                try {
+                    if (chord) {
+                        attached=AttachThreadInput(worker,thread,true);
+                        Check(attached,"attach");
+                        var state=new byte[256];
+                        Check(GetKeyboardState(state),"state");
+                        saved=(byte[])state.Clone();
+                        foreach (ushort held in keys) state[held]|=128;
+                        if (down) state[key]|=128; else state[key]&=127;
+                        Check(SetKeyboardState(state),"modifiers");
+                    }
+                    Check(PostKey(to,key,down,layout),"post");
+                    if (down) keys.Add(key); else keys.Remove(key);
+                    if (chord) Thread.Sleep(25);
+                } finally {
+                    if (saved!=null) SetKeyboardState(saved);
+                    if (attached) AttachThreadInput(worker,thread,false);
+                }
+                Console.WriteLine(codec.Serialize(new { dispatched=true,foregroundChanged=before!=GetForegroundWindow() }));
+                if (keys.Count==0) return;
+            }
+        } catch { /* The host treats EOF as an unconfirmed event. */ }
+        finally {
+            for (int i=keys.Count-1;i>=0;i--)
+                if (SameRecipient(h,to,thread,pid)) PostKey(to,keys[i],false,layout);
+        }
+    }
+
     static object WindowKey(Action a, IntPtr h, Target target) {
         Check(!a.useSystemInput && target.aumid==a.expectedAumid,"目标应用已变化，请重新选择窗口。");
         var keys=KeySequence(a.key);
@@ -1335,6 +1405,11 @@ public static class DshWindow {
         if (a.method=="inspectMessageTarget") {
             // PrintWindow uses the outer rectangle. Native CUA can omit the
             // invisible DWM resize border. Return both in physical pixels.
+            if (a.useSystemInput) {
+                Focus(h,Bounds(h));
+                foreach (int key in new [] {1,2,4,16,17,18,91,92})
+                    Check(GetAsyncKeyState(key)>=0,"请先松开键盘修饰键和鼠标按键。");
+            }
             var outer=Bounds(h);
             var visible=VisibleFrame(h);
             return new { state="ok",verified.path,verified.aumid,

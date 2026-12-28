@@ -33,9 +33,10 @@ public class CuaShowSample : Form {
         try { store.SetValue(ref key,ref val); }
         finally { Marshal.FreeCoTaskMem(val.text); Marshal.ReleaseComObject(store); }
     }
-    // This test surface only recognizes four predefined messages addressed
+    // This test surface only recognizes predefined messages addressed
     // to its own HWND. Consume them before WinForms tries to focus a control.
     bool probe, activated, moved, clicked, pressed, dragged, chord;
+    int startHold, duration, buttonDown, buttonUp, keyDown, keyUp;
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     protected override void WndProc(ref Message m) {
         if (probe) {
@@ -43,6 +44,18 @@ public class CuaShowSample : Form {
             if (m.Msg==0x200 && xy==(53 | (44<<16))) moved=true;
             if (m.Msg==0x202 && xy==(64 | (40<<16))) clicked=true;
             if (m.Msg==0x202 && xy==(97 | (66<<16))) dragged=true;
+            if (m.Msg==0x201) {
+                startHold=Environment.TickCount;
+                if (xy==(72 | (50<<16))) buttonDown++;
+            }
+            if (m.Msg==0x202) {
+                duration=Math.Max(duration,Environment.TickCount-startHold);
+                if (xy==(105 | (72<<16))) buttonUp++;
+            }
+            if (m.WParam.ToInt64()==0x78) {
+                if (m.Msg==0x100) keyDown++;
+                if (m.Msg==0x101) keyUp++;
+            }
             if (m.Msg==0x100 && m.WParam.ToInt64()==0x77) { // F8
                 if (ModifierKeys==Keys.Control) chord=true;
                 if (ModifierKeys==Keys.None) pressed=true;
@@ -79,7 +92,14 @@ public class CuaShowSample : Form {
                 var command=Console.ReadLine();
                 if (command=="probe") {
                     form.Invoke(new System.Action(form.StartProbe));
-                    while (Console.ReadLine()=="report") form.Invoke(new System.Action(form.ReportProbe));
+                    while ((command=Console.ReadLine())!=null) {
+                        if (command=="report") form.Invoke(new System.Action(form.ReportProbe));
+                        else if (command=="events") form.Invoke(new System.Action(delegate {
+                            Console.WriteLine(String.Join(",",form.duration,form.buttonDown,form.buttonUp,
+                                form.keyDown,form.keyUp,form.activated ? 1 : 0));
+                        }));
+                        else break;
+                    }
                 } else if (command=="controls") {
                     form.Invoke(new System.Action(delegate {
                         form.Controls.AddRange(new Control[] {box, button, check, label});

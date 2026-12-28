@@ -39,7 +39,7 @@ async function listen(t,options={}) {
     t.after(()=>stream.destroy())
     const client=await pairChannel(stream,secret,AbortSignal.timeout(4000))
     t.after(client.close)
-    return Object.assign((op,extra={},data)=>client.request({op,project:'demo',...extra},data,signal),{cue:client.cue})
+    return Object.assign((op,extra={},data)=>client.request({op,project:'demo',...extra},data,signal),{cue:client.cue,close:client.close})
   }
   return {enter,port:server.port}
 }
@@ -626,8 +626,8 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     assert.deepEqual(asked,['rustdesk-cua-app-access'])
   })
 
-test('paired native background input delivers exact client points and F8 without activating the test window',
-  {skip:process.platform!=='win32'||!process.env.VM_TEST_NATIVE_CUA,timeout:120000},async t=>{
+test('paired native background input delivers exact positions, holds and split events without activating the test window',
+  {skip:process.platform!=='win32'||!process.env.VM_TEST_NATIVE_CUA,timeout:180000},async t=>{
     const exe=join(await home(),'CuaMessageSample.exe')
     await promisify(execFile)(join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),[
       '/nologo','/target:exe','/out:'+exe,'/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll',
@@ -658,15 +658,19 @@ test('paired native background input delivers exact client points and F8 without
     }
     const perform=createComputerUse({get:name=>services[name]})
     const agent={session:{id:'probe'},options:{model:'test',provider:'test'}}
+    const cueOwner='c'.repeat(32)
     const scope={desktop:{machine},revision:'1',exec:{agent},signal,host:'test',check:async()=>{},
-      send:action=>request('computer_use',{action})}
+      send:action=>request('computer_use',{action,cueOwner})}
     const appId=sha256(Buffer.from(exe)).slice(0,24)
     let windowId
     const call=(method,args={})=>perform({...scope,action:computerAction({appId,windowId,method,...args})})
     const caps=await call('getCapabilities')
     assert.equal(caps.inputDelivery,'window-message')
-    assert.deepEqual(caps.windowMessageMethods,['mouseMove','click','drag','pressKey'])
-    assert.deepEqual(caps.requiresSystemInput,['scroll','typeText'])
+    assert.deepEqual(caps.windowMessageMethods,['mouseMove','click','drag','pressKey','sendKeyEvent','toggleMouse'])
+    assert.equal(caps.maxClickHoldMs,5000)
+    assert.equal(caps.holdTimeoutMs,15000)
+    assert.equal(caps.pasteReplacesClipboard,true)
+    assert.deepEqual(caps.requiresSystemInput,['scroll','typeText','paste'])
     await call('getApps')
     windowId=(await call('getWindows')).windows.find(w=>w.windowId.endsWith(':'+handle)).windowId
     assert.equal((await call('show')).foreground,false)
@@ -684,6 +688,49 @@ test('paired native background input delivers exact client points and F8 without
     }
     assert.equal((await call('getWindows')).windows.find(w=>w.windowId===windowId).foreground,false)
     assert.equal(await probe('report'),'True,True,True,True,True,False')
+    const advanced=async(method,args)=>{
+      const result=await call(method,args)
+      assert.equal(result.dispatched,true,method+' '+(result.message||''))
+      assert.equal(result.authorization.systemInput,'not_required')
+      return result
+    }
+    const tree=await call('getAccessibilityTree')
+    assert.equal(tree.state,'ok',tree.message)
+    await advanced('click',{snapshotId:tree.snapshotId,normalized:true,x:500,y:500,holdMs:180})
+    const snap=await call('screenshot')
+    await advanced('mouseMove',{snapshotId:snap.snapshotId,...position(72,50)})
+    const button={button:'left',direction:'down'}
+    const down=await advanced('toggleMouse',button)
+    assert.equal(down.heldInputs[0].control,'left')
+    const dragFrame=await call('screenshot')
+    const move=await advanced('mouseMove',{snapshotId:dragFrame.snapshotId,...position(105,72)})
+    assert.equal(move.heldInputs[0].control,'left')
+    const released=await advanced('toggleMouse',{...button,direction:'up'})
+    assert.equal(released.heldInputs,undefined)
+    const keyDown=await advanced('sendKeyEvent',{key:'f9',direction:'down'})
+    assert.equal(keyDown.heldInputs[0].control,'f9')
+    const keyUp=await advanced('sendKeyEvent',{key:'f9',direction:'up'})
+    assert.equal(keyUp.heldInputs,undefined)
+    const counts=(await probe('events')).split(',').map(Number)
+    assert.ok(counts[0]>=120,'held click duration '+counts)
+    assert.deepEqual(counts.slice(1),[1,1,1,1,0])
+    await advanced('sendKeyEvent',{key:'f9',direction:'down'})
+    request.cue('demo',cueOwner,'clear')
+    assert.equal((await call('getCapabilities')).state,'ok')
+    assert.deepEqual((await probe('events')).split(',').map(Number).slice(3),[2,2,0])
+    // The provider owns the pressed mouse. Dropping the authenticated pipe
+    // must release it at its last virtual position, with no further requests.
+    const last=await call('screenshot')
+    await advanced('mouseMove',{snapshotId:last.snapshotId,...position(105,72)})
+    await advanced('toggleMouse',button)
+    request.close()
+    let after
+    for (let i=0;i<50;i++) {
+      await wait(100)
+      after=(await probe('events')).split(',').map(Number)
+      if (after[2]===2) break
+    }
+    assert.deepEqual(after.slice(2),[2,2,2,0])
     assert.deepEqual(asked,['rustdesk-cua-app-access'])
   })
 

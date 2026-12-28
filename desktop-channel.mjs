@@ -145,12 +145,16 @@ export const elementMethods = ['invoke','setValue','selectText','performAction']
 export const accessibilityMethods = ['getAccessibilityTree',...elementMethods]
 export const discoveryMethods = ['listApps','findApps']
 export const appMethods = [...discoveryMethods,'app.launch','app.show']
-export const computerMethods = [...basicComputerMethods,...accessibilityMethods,...appMethods]
+export const eventMethods = ['sendKeyEvent','toggleMouse']
+export const nativeInputMethods = [...eventMethods,'paste']
+export const holdTimeoutMs = 15000
+export const maxClickHoldMs = 5000
+export const computerMethods = [...basicComputerMethods,...accessibilityMethods,...appMethods,...nativeInputMethods]
 export const maxTreeBytes = 256*1024
 export const treeLifetime = 120000
 export const pointerMethods = ['mouseMove','click','scroll','drag']
-export const inputMethods = [...pointerMethods,'pressKey','typeText']
-export const windowMessageMethods = ['mouseMove','click','drag','pressKey']
+export const inputMethods = [...pointerMethods,'pressKey','typeText',...nativeInputMethods]
+export const windowMessageMethods = ['mouseMove','click','drag','pressKey',...eventMethods]
 
 // Older helpers ignore unknown fields and always use foreground input.
 // Reject the default route before sending anything to those helpers.
@@ -184,6 +188,38 @@ export function computerAction(args) {
   if (args.useSystemInput!==undefined)
     need(inputMethods.includes(method) && typeof args.useSystemInput==='boolean','useSystemInput')
   if (inputMethods.includes(method)) action.useSystemInput=Object.hasOwn(args,'useSystemInput') && args.useSystemInput===true
+  if (args.direction!==undefined) need(eventMethods.includes(method),'direction')
+  if (args.format!==undefined) need(method==='paste','format')
+  if (args.holdMs!==undefined) {
+    need(method==='click' && Number.isInteger(args.holdMs) && args.holdMs>=0 && args.holdMs<=maxClickHoldMs,'holdMs')
+    action.holdMs=args.holdMs
+  }
+  if (args.normalized!==undefined || args.relative!==undefined) {
+    need(pointerMethods.includes(method) && (args.normalized===undefined || typeof args.normalized==='boolean') &&
+      (args.relative===undefined || typeof args.relative==='boolean') &&
+      (args.normalized===undefined || args.relative===undefined || args.normalized===args.relative),'normalized / relative')
+    if (args.normalized===true || args.relative===true) action.normalized=true
+  }
+  if (eventMethods.includes(method)) {
+    need(['down','up'].includes(args.direction),'direction')
+    action.direction=args.direction
+    if (args.direction==='up' && !Object.hasOwn(args,'useSystemInput')) delete action.useSystemInput
+    if (method==='toggleMouse') {
+      need(['left','right','middle'].includes(args.button),'button')
+      need(args.x===undefined && args.y===undefined && args.snapshotId===undefined,'toggleMouse 请先 mouseMove，再传 button 和 direction')
+      action.button=args.button
+    } else {
+      need(typeof args.key==='string' && /^(?:ctrl|shift|alt|[a-z0-9]|f(?:[1-9]|1[012])|enter|tab|space|escape|backspace|delete|home|end|left|right|up|down|pageup|pagedown)$/i.test(args.key),'key')
+      action.key=args.key.toLowerCase()
+    }
+  }
+  if (method==='paste') {
+    need(typeof args.text==='string' && args.text.length>0 && args.text.length<=16384 &&
+      args.text.isWellFormed() && !args.text.includes('\0'),'text')
+    action.text=args.text
+    action.format=args.format??'text'
+    need(['text','html'].includes(action.format),'format')
+  }
   if (appMethods.includes(method)) {
     for (const k of ['selector','path','executable','file','args','arguments','command','url','appHandle','windowId','launchTarget','workingDirectory','newInstance'])
       need(args[k]===undefined,k)
@@ -252,12 +288,13 @@ export function computerAction(args) {
   if (pointerMethods.includes(method)) {
     token('snapshotId',/^[a-f0-9-]{36}$/)
     for (const k of method === 'drag' ? ['x','y','toX','toY'] : ['x','y']) {
-      need(Number.isInteger(args[k]) && args[k]>=0 && args[k]<32768,k)
+      need(Number.isInteger(args[k]) && args[k]>=0 && args[k]<(action.normalized?1000:32768),k)
       action[k] = args[k]
     }
     if (method === 'click') {
       action.button = args.button ?? 'left'
       action.count = args.count ?? 1
+      if (action.holdMs) need(action.count===1 || action.holdMs<=maxClickHoldMs/2,'holdMs × count')
       need(['left','right','middle'].includes(action.button) && [1,2].includes(action.count),'button / count')
     } else if (method === 'scroll') {
       need(Number.isInteger(args.lines) && args.lines && Math.abs(args.lines)<=20,'lines')

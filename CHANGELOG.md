@@ -1,5 +1,12 @@
 # 更新记录
 
+## v0.2.3-beta.6
+
+- 新增 `paste`、`sendKeyEvent` 和 `toggleMouse`。粘贴需要显式系统输入授权，会覆盖 Windows 剪贴板。
+- `click` 支持 `holdMs`。指针操作支持 `normalized: true` 和兼容别名 `relative: true`，可使用最近一次截图或控件树定位。
+- 记录按住的键鼠，按对话、窗口和输入方式隔离，在轮次结束、超时或断开时请求释放。后台按键保留目标窗口原有焦点。
+- 请更新插件和桌面助手并重新配对，原生 CUA 0.3.0-rc.5 可继续复用。
+
 ## v0.2.3-beta.5
 
 - `vm_computer_use` 增加 `listApps`、`findApps`、`app.launch` 和 `app.show`。可分页查找运行中或已安装的应用，在 dsh 确认后无参数启动。
