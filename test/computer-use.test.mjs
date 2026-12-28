@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { join } from 'node:path'
 import { windowLoader, messageParams } from '../desktop-helper.mjs'
 import { computerAction } from '../desktop-channel.mjs'
+import { sha256 } from '../wire.mjs'
 import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { mkdtemp } from 'node:fs/promises'
@@ -291,6 +292,115 @@ test('older helpers, absent components and malformed tree replies do not yield e
   scope.send=async()=>({meta,data:Buffer.alloc(256*1024+1)})
   await assert.rejects(call('getAccessibilityTree'),/响应无效/)
   await assert.rejects(call('invoke',{snapshotId:meta.snapshotId,elementId:'42/123'}),/快照/)
+})
+
+test('application methods are version gated and exclude paths, arguments and raw native handles',async()=>{
+  const {scope,call,calls}=harness()
+  scope.desktop.machine={computerProtocol:3,windowMessageProtocol:1}
+  for(const method of ['listApps','findApps','app.launch','app.show']) {
+    assert.ok(computerSpec[2].method.enum.includes(method))
+    assert.equal((await call(method,{windowId:undefined})).reason,'helper_update_required')
+  }
+  assert.equal(calls.length,0)
+  assert.deepEqual(computerAction({method:'findApps'}),{method:'findApps',query:null,offset:0,limit:50})
+  for(const query of [[],false,'   ','x'.repeat(129),'cmd\n.exe','C:\\app.exe','file://x','\\\\share\\x'])
+    assert.throws(()=>computerAction({method:'findApps',query}),/query/)
+  for(const [k,v] of [['offset',-1],['offset',10001],['limit',0],['limit',1.2],['limit',101]])
+    assert.throws(()=>computerAction({method:'listApps',[k]:v}),new RegExp(k))
+  for(const k of ['selector','path','file','args','command','url','arguments','appHandle','useSystemInput','windowId'])
+    assert.throws(()=>computerAction({method:'app.launch',appId,[k]:'blocked'}),new RegExp(k))
+  assert.throws(()=>computerAction({method:'app.launch'}),/appId/)
+})
+
+test('discoveries stay scoped to the caller, launch is explicit and window access uses the verified app ID',async()=>{
+  const {scope,call,prompts,calls}=harness()
+  scope.desktop.machine={computerProtocol:3,applicationProtocol:1}
+  const installed={appId,name:'Memo',path:'shell:AppsFolder\\Test.Memo!App',isRunning:false,selector:'Test.Memo!App'}
+  const running={appId:'b'.repeat(24),name:'Memo',path:'C:\\Memo.exe',isRunning:true,appHandle:'secret'}
+  const args={windowId:undefined}
+  scope.send=async action=>{
+    calls.push(action)
+    const {method}=action
+    const response={
+      findApps:{apps:[installed],nextOffset:1,total:2},
+      listApps:{apps:[running],nextOffset:null,total:1},
+      'app.launch':{requestedAppId:appId,dispatched:true,alreadyRunning:false,app:running},
+      'app.show':{appId:running.appId,windowId,restored:true,minimized:false,provider:'dsh-cua-windows'}
+    }
+    return {meta:{state:'ok',method,...response[method]}}
+  }
+  const found=await call('findApps',{...args,query:' Memo ',limit:1})
+  assert.deepEqual(calls[0],{method:'findApps',query:'Memo',limit:1,offset:0})
+  assert.deepEqual(found.apps,[{appId,name:'Memo',isRunning:false}])
+  assert.equal(found.nextOffset,1)
+  assert.equal((await call('app.show',args)).reason,'not_running')
+  assert.equal(prompts.length,0)
+  const agent=scope.exec.agent
+  scope.exec.agent=caller()
+  await assert.rejects(call('app.launch',args),/findApps/)
+  scope.exec.agent=agent
+  const launched=await call('app.launch',args)
+  assert.equal(launched.windowReady,true)
+  assert.equal(launched.appId,running.appId)
+  assert.ok(!JSON.stringify(launched).includes('secret'))
+  assert.match(prompts[0].intent.display.question.zh,/启动/)
+  assert.equal(prompts[0].intent.remember,undefined)
+  await assert.rejects(call('app.launch',args),/findApps/)
+  const shown=await call('app.show',{...args,appId:launched.appId})
+  assert.equal(shown.windowId,windowId)
+  assert.equal(shown.restored,true)
+  assert.equal(shown.authorization.application,'approved_now')
+  assert.deepEqual((await call('listApps',args)).apps,[{appId:running.appId,name:'Memo',isRunning:true}])
+  const again=await call('app.show',{...args,appId:running.appId})
+  assert.equal(again.authorization.application,'reused')
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion,appQuestion])
+  assert.deepEqual(calls[1],{method:'app.launch',appId})
+})
+
+test('a running app cannot bypass an executable refusal by switching discovery methods',async()=>{
+  const {scope,call,services}=harness()
+  scope.desktop.machine={computerProtocol:3,applicationProtocol:1}
+  const scoped='d'.repeat(24)
+  const legacy=scope.send
+  const pathId=sha256(app.path).slice(0,24)
+  scope.send=async action=>{
+    if(action.method==='getApps') return {meta:{state:'ok',apps:[{...app,appId:pathId}]}}
+    if(action.method==='listApps') return {meta:{state:'ok',method:'listApps',apps:[{...app,appId:scoped,isRunning:true}],total:1,nextOffset:null}}
+    return legacy(action)
+  }
+  let prompts=0
+  services.userQuestions.ask=async()=>{prompts++;return {answers:[{id:appQuestion,selected:['Deny']}]}}
+  await call('getApps')
+  await assert.rejects(call('getWindows',{appId:pathId}),/未获准/)
+  await call('listApps',{windowId:undefined})
+  await assert.rejects(call('app.show',{appId:scoped,windowId:undefined}),/未获准/)
+  assert.equal(prompts,1)
+})
+
+test('denied launches never reach the helper and an unknown launch result is not replayed',async()=>{
+  const {scope,call,services,prompts}=harness()
+  const args={windowId:undefined}
+  scope.desktop.machine={computerProtocol:3,applicationProtocol:1}
+  const launched=[]
+  scope.send=async action=>{
+    if(action.method==='findApps') return {meta:{state:'ok',method:'findApps',apps:[{...app,isRunning:false}],total:1,nextOffset:null}}
+    launched.push(action)
+    return {meta:{state:'ok',method:'app.launch',requestedAppId:appId,alreadyRunning:false,dispatched:true}}
+  }
+  const allow=services.userQuestions.ask
+  services.userQuestions.ask=async()=>({answers:[{id:appQuestion,selected:['Deny']}]})
+  await call('findApps',args)
+  await assert.rejects(call('app.launch',args),/未获准/)
+  assert.equal(launched.length,0)
+  scope.revision='new'
+  services.userQuestions.ask=allow
+  await call('findApps',args)
+  const pending=await call('app.launch',args)
+  assert.equal(pending.windowReady,false)
+  assert.equal(pending.appId,undefined)
+  await assert.rejects(call('app.launch',args),/findApps/)
+  assert.equal(launched.length,1)
+  assert.equal(prompts.length,1)
 })
 
 test('show is app-scoped, refuses a different window and invalidates any previous frame',async()=>{

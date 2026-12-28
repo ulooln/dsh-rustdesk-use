@@ -192,7 +192,11 @@ public static class DshWindow {
     }
 
     // Never read titles, capture content or send input during discovery.
-    static Target Identify(IntPtr h, out bool failed, bool nativeIdentity=false) {
+    static string AppHash(string value) {
+        using (var hash=SHA256.Create())
+            return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(value)),0,12).Replace("-","").ToLowerInvariant();
+    }
+    static Target Identify(IntPtr h, out bool failed, bool nativeIdentity, string expected, bool binding=false) {
         failed = false;
         int pid, cloaked;
         if (!IsWindowVisible(h) || GetWindowThreadProcessId(h,out pid)==0 ||
@@ -204,13 +208,15 @@ public static class DshWindow {
                 if (p.SessionId!=self.SessionId || pid==self.Id || !StandardOwner(p.Handle,me.User)) return null;
                 string path = p.MainModule.FileName;
                 if (String.IsNullOrEmpty(path) || path.Length>512 || !Path.IsPathRooted(path)) return null;
-                string id;
-                using (var hash = SHA256.Create()) {
-                    id = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(path)),0,12).Replace("-","").ToLowerInvariant();
-                }
+                string id=AppHash(path);
+                // Native app IDs pin both selector and executable. Preserve
+                // path-only IDs for getApps and earlier paired clients.
+                bool scoped=binding || (expected!=null && expected!=id);
+                string aumid=nativeIdentity || scoped ? AppModelId(h,p.Handle) : null;
+                if (scoped) id=AppHash("native\0"+(aumid ?? path)+"\0"+path);
                 return new Target { hwnd=h, appId=id, path=path, name=Path.GetFileName(path),
                     windowId=pid+":"+p.StartTime.ToUniversalTime().Ticks+":"+h.ToInt64(),
-                    aumid=nativeIdentity ? AppModelId(h,p.Handle) : null };
+                    aumid=aumid };
             }
         } catch {
             failed = true;
@@ -236,14 +242,16 @@ public static class DshWindow {
         var apps = new List<object>();
         var windows = new List<object>();
         var seen = new HashSet<string>();
-        bool listing = a.method=="getApps";
+        bool listing = a.method=="getApps", binding=a.method=="appBindings";
         int failures = 0;
         bool enumerated = EnumWindows(delegate(IntPtr h, IntPtr unused) {
             bool failed;
-            var t = Identify(h,out failed);
+            var t = Identify(h,out failed,false,a.appId,binding);
             if (failed) failures++;
             if (t==null) return true;
-            if (listing) {
+            if (binding) {
+                apps.Add(new { t.appId, t.path, t.windowId, selector=t.aumid ?? t.path });
+            } else if (listing) {
                 if (seen.Add(t.appId)) apps.Add(new { t.appId, t.name, t.path,icon=AppIcon(t.path) });
             } else if (t.appId==a.appId) {
                 var title = new StringBuilder(256);
@@ -256,7 +264,7 @@ public static class DshWindow {
         Check(enumerated || apps.Count>=100 || windows.Count>=100,"Windows 未能枚举桌面窗口。");
         if (listing && apps.Count==0 && failures>0)
             throw new InvalidOperationException("没有可用的普通权限窗口。有 " + failures + " 个窗口无法核对所属账户或权限，请在同一账户打开普通应用后重试。");
-        if (listing) return new { state="ok", apps };
+        if (listing || binding) return new { state="ok", apps };
         return new { state="ok", windows };
     }
 
@@ -264,7 +272,7 @@ public static class DshWindow {
         Unlocked();
         bool failed;
         var target = Identify(hwnd,out failed,a.method=="inspectTreeTarget" || a.method=="prepareShow" ||
-            a.method=="inspectMessageTarget" || a.method=="windowKey" || a.method=="screenshot");
+            a.method=="inspectMessageTarget" || a.method=="windowKey" || a.method=="screenshot",a.appId);
         Check(!failed,"无法核对目标窗口的所属账户或权限。");
         Check(target!=null && target.appId==a.appId && target.windowId==a.windowId, "目标窗口已变化，请重新选择。");
         Check(allowMinimized || !IsIconic(hwnd), "请先使用 show 还原目标窗口。");
@@ -890,7 +898,7 @@ public static class DshWindow {
         public WindowFeedback(Action a) {
             hwnd=new IntPtr(Int64.Parse(a.windowId.Split(':')[2]));
             bool failed;
-            var target=Identify(hwnd,out failed);
+            var target=Identify(hwnd,out failed,false,a.appId);
             Check(target!=null && target.windowId==a.windowId && target.appId==a.appId,"窗口已变化。");
             Action=a;
         }
@@ -921,7 +929,7 @@ public static class DshWindow {
             if (frame.Size!=r.Size || scale!=s || radius!=corner || edges.Count==0) {
                 Dispose();
                 bool failed;
-                var target=Identify(hwnd,out failed);
+                var target=Identify(hwnd,out failed,false,Action.appId);
                 if (target==null || target.windowId!=Action.windowId || target.appId!=Action.appId) return false;
                 scale=s;
                 radius=corner;
@@ -1317,7 +1325,7 @@ public static class DshWindow {
 
     static object Execute(Action a, string cursorToken) {
         Unlocked();
-        if (a.method=="getApps" || a.method=="getWindows") return Discover(a);
+        if (a.method=="getApps" || a.method=="getWindows" || a.method=="appBindings") return Discover(a);
         IntPtr h = new IntPtr(Int64.Parse(a.windowId.Split(':')[2]));
         if (a.method=="show" || a.method=="prepareShow" || a.method=="confirmShow") return Show(a,h);
         var verified = Verify(a,h);

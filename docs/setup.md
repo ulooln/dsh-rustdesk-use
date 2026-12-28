@@ -200,13 +200,30 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## Computer Use
 
-要使用后台窗口输入，请将插件和 Windows 助手都更新到 `0.2.3-beta.4` 或更新版本。断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
+要使用应用发现和启动，请将插件和 Windows 助手都更新到 `0.2.3-beta.5` 或更新版本。断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
 
 1. 更新插件和桌面助手，重新加载 dsh Web，配对后确认 `vm_status` 返回 `mode=full` 或 `mode=dual`，且 `capabilities.computerUse=true`。请使用已解锁的普通测试账户。窗口组件依赖 Windows PowerShell 5.1、.NET Framework 和支持每显示器 DPI 的 Windows 10/11。
 2. 在 **完全权限 → 跟随会话** 下，配对后可直接通过 dsh 对话授权应用，无需先开放远程命令。默认授权限当前对话和配对。勾选 **记住对此应用的选择** 后，允许或拒绝仅在同一工作区、主机、桌面账户和程序路径生效。可在 **RustDesk 连接 → 远程操作权限 → Computer Use 应用权限** 移除。系统键鼠仍需单独确认。只读和工作区限制继续生效。工作区模式下需要区外审批，`never` 无法逐次批准。
-3. `getCapabilities` 不需要参数。`methods` 为插件实际动作，`native.available` 表示原生通道是否通过握手，`native.permissions` 仅反映组件报告的权限。旧助手返回原有动作并提示更新。`getApps` 列出运行中的普通应用和 `appId`。`getWindows` 带上选定的 `appId`，批准后返回标题和 `windowId`。之后的请求都带这两个 ID。窗口最小化时先用 `show` 还原，查看 `restored`、`foreground` 和实际使用的 `provider`。已还原的窗口返回 `restored=false`。若还需要前台操作，可尝试 `activate`。Windows 可能拒绝切换前台。
+3. `getCapabilities` 不需要参数。`methods` 为插件实际动作，`native.available` 表示原生通道是否通过握手，`native.permissions` 仅反映组件报告的权限。旧助手返回原有动作并提示更新。`getApps` 列出运行中的普通应用和 `appId`。`getWindows` 带上选定的 `appId`，批准后返回标题和 `windowId`。窗口级操作带这两个 ID。窗口最小化时先用 `show` 还原，查看 `restored`、`foreground` 和实际使用的 `provider`。已还原的窗口返回 `restored=false`。若还需要前台操作，可尝试 `activate`。Windows 可能拒绝切换前台。
 4. `screenshot` 只请求目标窗口的图像。从 `0.2.2-beta.5` 起，助手会沿前台目标窗口的可见边缘绘制蓝光。连续操作间保持高亮，状态条约 10 秒后消失，当前轮次结束后边框淡出。未收到轮次开始事件时，最后一次操作后最多保持 60 秒再淡出。图片作为 dsh 附件发送，模型需支持图片输入。硬件加速或受保护内容可能显示黑屏。窗口截图上限为 16777216 像素和 16 MiB。
 5. 使用返回图片的像素坐标，左上角为原点。`mouseMove`、`click`、`drag`、`scroll` 均需最近一次截图的 `snapshotId` 和 `x`、`y`。`drag` 还要指定 `toX`、`toY`。`scroll` 的 `lines` 正数向下。截图两分钟后失效，操作后重新截图。键盘使用 `pressKey`（如 `ctrl+a`）或 `typeText`（单次最多 1000 个字符）。焦点、窗口大小或遮挡变化时应重新观察，勿直接重放操作。
+
+### 查找、启动和还原应用
+
+先检查 `getCapabilities.methods`。Windows x64 的原生 CUA 可提供前三个动作。没有原生组件时，仍可使用 `getApps`、`getWindows`、`app.show` 和 `show`。
+
+| 目标 | 传给 `vm_computer_use` 的参数 | 如何判断结果 |
+| --- | --- | --- |
+| 查运行中的应用 | `{"method":"listApps"}` | 返回当前桌面可核验的普通权限应用 |
+| 搜索已安装应用 | `{"method":"findApps","query":"WindowsNotepad"}` | 查看名称、`appId` 和 `isRunning`。省略 `query` 可浏览目录 |
+| 启动所选应用 | `{"method":"app.launch","appId":"<发现结果中的 ID>"}` | `dispatched` 表示已发出启动请求。识别到应用已运行时返回 `alreadyRunning=true` |
+| 还原应用窗口 | `{"method":"app.show","appId":"<运行中的 ID>"}` | 查看 `windowId`、`restored` 和 `foreground`。已经可见时无需再次还原 |
+
+两个发现动作都支持 `limit`（默认 50，上限 100）和 `offset`。将响应的 `nextOffset` 用作下一次的 `offset`，返回 `null` 时结束。只使用当前配对和对话里发现的条目。页面只包含可用条目，网址、网络路径和无法核验的运行窗口会被过滤。
+
+启动未运行的应用时，请在 dsh 确认启动目标。助手仅按 Windows 的应用目录启动，不能附带参数。程序启动可能改变焦点。若 `windowReady=true`，后续使用回执里的 **新 `appId`**。若为 `false` 或启动结果不确定，稍后调用 `listApps` 核对，避免重发。访问窗口时会按实际程序检查已有授权。
+
+`app.show` 优先选择该应用的前台窗口，其次选择唯一未最小化的窗口或唯一窗口。若返回 `ambiguous_window`，请使用 `getWindows` 选中具体窗口，再通过 `show` 指定 `appId` 和 `windowId`。要恢复某个特定文档时，请直接使用此方式。还原后重新截图或读取控件树。
 
 ### 后台消息和系统键鼠
 

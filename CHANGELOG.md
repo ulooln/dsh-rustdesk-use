@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.2.3-beta.5
+
+- `vm_computer_use` 增加 `listApps`、`findApps`、`app.launch` 和 `app.show`。可分页查找运行中或已安装的应用，在 dsh 确认后无参数启动。
+- 启动回执区分已派发、已在运行和窗口可用。还原应用时若有多个候选窗口，会提示用 `getWindows` 和 `show` 选择目标。
+- 更新插件与桌面助手后重新配对。已校验的原生 CUA 0.3.0-rc.5 可继续使用。无原生组件时仍保留 Win32 还原。
+
 ## v0.2.3-beta.4
 
 - `vm_computer_use` 的 `mouseMove`、`click`、`drag` 和 `pressKey` 默认投递后台窗口消息。沿用应用授权，不请求激活窗口。按键保留原接收控件，指针坐标扣除 Windows 隐形边框。

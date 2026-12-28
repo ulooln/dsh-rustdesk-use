@@ -6,7 +6,7 @@
 
 在 Linux 上用 DeepSeek Harness 开发，把构建、程序运行和兼容性测试交给原生 Windows。连接一次后，主聊可以上传程序，侧聊可以运行测试，任一有权限的同工作区对话都能取回报告。
 
-**当前源码版本 `0.2.3-beta.4`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
+**当前源码版本 `0.2.3-beta.5`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
 
 ## 选择运行模式
 
@@ -71,9 +71,11 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## 在对话中操作 Windows 窗口
 
-更新插件并刷新 dsh Web。断开旧配对，在 Windows 助手按 **U** 检查更新，或通过 SSH 重连并确认助手更新。重新配对后核对 `vm_status` 中的 `desktop.helperVersion` 为 `0.2.3-beta.4` 或更新版本，且 `capabilities.computerUse=true`。
+更新插件并刷新 dsh Web。断开旧配对，在 Windows 助手按 **U** 检查更新，或通过 SSH 重连并确认助手更新。重新配对后核对 `vm_status` 中的 `desktop.helperVersion` 为 `0.2.3-beta.5` 或更新版本，且 `capabilities.computerUse=true`。
 
 用 `vm_computer_use` 的 `getCapabilities` 查看当前支持的动作。最小化窗口可用 `show` 还原，需要前台操作时再用 `activate`。助手默认支持 Win32 还原。Windows x64 可复用已校验的原生 CUA `0.3.0-rc.5`，也可以断开配对后在助手中按 **N** 安装。[安装与校验](docs/windows.md#computer-use)
+
+**应用发现和启动** 用 `listApps` 查看正在运行的应用，用 `findApps` 搜索已安装的应用。对未运行应用调用 `app.launch`，在 dsh 确认后启动。用回执里的新 `appId` 调用 `app.show` 还原窗口。若有多个候选窗口，用 `getWindows` 选择文档，再调用 `show`。[参数、返回值和示例](docs/setup.md#查找启动和还原应用)
 
 当 `methods` 包含 `getAccessibilityTree` 时，可以直接读取已授权窗口的控件树，再通过 `invoke`、`setValue`、`selectText`、`performAction` 操作元素。无需截图或系统键鼠授权。使用对应窗口的最新树快照，最长有效两分钟。控件内容会进入对话，部分操作可能改变焦点。[参数和示例](docs/setup.md#uia)
 

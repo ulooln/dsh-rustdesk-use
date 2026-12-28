@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
-import { computerAction, computerMethods, basicComputerMethods, accessibilityMethods, pointerMethods,
+import { computerAction, computerMethods, basicComputerMethods, appMethods, discoveryMethods, accessibilityMethods, pointerMethods,
   maxTreeBytes, treeLifetime, inputMethods, windowMessageMethods, inputBlock, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
 import { handle } from './runner.mjs'
@@ -285,7 +285,7 @@ async function openCua({dir,exe,runtimeKey},signal) {
         // Do not relay native error text, which may contain user values.
         const code=reply.error.code
         const known=['STALE_SNAPSHOT','WINDOW_NOT_FOUND','ELEMENT_NOT_FOUND','UNSUPPORTED',
-          'INVALID_ARGUMENT','INVALID_PARAMS','ACCESS_DENIED','TIMEOUT','ELEMENT_NOT_AVAILABLE']
+          'INVALID_ARGUMENT','INVALID_PARAMS','ACCESS_DENIED','TIMEOUT','ELEMENT_NOT_AVAILABLE','APP_NOT_FOUND','AMBIGUOUS_APP','APP_DISCOVERY_FAILED']
         throw Error(known.includes(code)?code:'CUA_REPLY')
       }
       if (!reply.result) throw Error('CUA_REPLY')
@@ -309,13 +309,22 @@ async function withCua(provider,signal,run) {
   finally { await connection.close() }
 }
 
+function validAumid(id) {
+  if (typeof id!=='string' || !id.trim() || id.length>512 ||
+      /[\/:\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(id)) return false
+  if (!id.includes('\\')) return true
+  // AppsFolder also uses known-folder GUIDs for classic desktop programs.
+  // Keep the entire ID opaque. Never expand a folder or resolve a user path.
+  return /^\{[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\}\\[^*?"<>|]+\.exe$/i.test(id) &&
+    id.split('\\').every(part=>part && !/[. ]$/.test(part))
+}
+
 // Only the verified Win32 adapter supplies identities. A window's AUMID
 // is not a path, an authorization grant or a substitute for the exact HWND.
 export async function selectWindow(call,{path,aumid},windowId) {
   let selector=path
   if (aumid!=null) {
-    if (typeof aumid!=='string' || !aumid || aumid.length>512 || /[\\/:\x00-\x1f]/.test(aumid))
-      throw Error('CUA_APP')
+    if (!validAumid(aumid)) throw Error('CUA_APP')
     const apps=await call('listApps')
     const match=apps.find(a=>a.isRunning===true && a.id===aumid)
     if (!match) throw Error('CUA_APP')
@@ -403,8 +412,138 @@ async function windowMessage(action,signal,locations) {
   }
 }
 
-export async function desktopComputer(action,signal,locations=cuaLocations) {
+// An installed entry is a launch target, not a window grant. Keep selectors
+// inside this pairing and re-resolve them after the host's approval prompt.
+function catalogEntry(row) {
+  const selector=row?.id, display=row?.displayName??row?.name
+  if (typeof selector!=='string' || !selector || selector.length>512 ||
+      typeof display!=='string' || !display.trim() || display.length>256 ||
+      typeof row.isRunning!=='boolean' || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(selector+display)) return
+  const exe=/^[a-z]:\\[^/:*?"<>|]+\.exe$/i.test(selector)
+  if (!exe && !validAumid(selector)) return
+  const name=display.split(/[\\/]/).at(-1)
+  if (!name) return
+  return {selector,name,path:exe?selector:'shell:AppsFolder\\'+selector,
+    appId:sha256('catalog\0'+selector+'\0'+name).slice(0,24),isRunning:row.isRunning}
+}
+
+function cacheApplication(catalog,entry) {
+  const {appId,name,path,isRunning}=entry
+  catalog.delete(appId)
+  catalog.set(appId,entry)
+  if (catalog.size>512) catalog.delete(catalog.keys().next().value)
+  return {appId,name,path,isRunning}
+}
+
+async function currentBindings(signal) {
+  const result=await nativeWindow({method:'appBindings'},signal)
+  if (result.state!=='ok') throw Error('ACCESS_DENIED')
+  return result.apps
+}
+
+export async function nativeApplication(call,action,catalog,signal,bindings=currentBindings) {
+  const {method,appId,offset,limit}=action
+  const caps=await call('getCapabilities')
+  if (caps.sessionLocked!==false) throw Error('ACCESS_DENIED')
+  const installed=query=>call('findApps',{query,maxAppMatches:1000})
+  if (discoveryMethods.includes(method)) {
+    const rows=method==='listApps'?await call('listApps'):await installed(action.query)
+    const running=rows.some(row=>row.isRunning)?await bindings(signal):[]
+    const entries=new Map()
+    for (const row of rows) {
+      const entry=catalogEntry(row)
+      if (!entry) continue
+      if (!entry.isRunning) {
+        if (method==='findApps') entries.set(entry.appId,entry)
+        continue
+      }
+      for (const binding of running) {
+        if (binding.selector===entry.selector)
+          entries.set(binding.appId,{...entry,path:binding.path,appId:binding.appId})
+      }
+    }
+    const page=[...entries.values()].sort((a,b)=>a.name.localeCompare(b.name)||a.appId.localeCompare(b.appId))
+    const apps=page.slice(offset,offset+limit).map(entry=>cacheApplication(catalog,entry))
+    return {state:'ok',method,apps,total:page.length,nextOffset:offset+limit<page.length?offset+limit:null}
+  }
+
+  const entry=catalog.get(appId)
+  if (!entry || method!=='app.launch') throw Error('APP_NOT_FOUND')
+  const {selector}=entry
+  let observedRunning=false
+  if (!entry.isRunning) {
+    const matches=(await installed(null)).filter(row=>row.id===selector)
+    if (matches.length!==1 || catalogEntry(matches[0])?.appId!==appId) throw Error('APP_NOT_FOUND')
+    observedRunning=matches[0].isRunning
+  }
+  const app=await call('getApp',{selector})
+  if (!app.appHandle || app.authorization?.id!==sha256('windows-aumid\0'+selector) ||
+      typeof app.running!=='boolean' || ((entry.isRunning || observedRunning) && !app.running)) throw Error('APP_NOT_FOUND')
+
+  // Skip launch if getApp now sees an existing instance. Consume a
+  // stopped entry before dispatch, including on an uncertain transport result.
+  const dispatched=!app.running
+  if (!entry.isRunning) catalog.delete(appId)
+  if (dispatched) {
+    signal.throwIfAborted()
+    const reply=await call('launchApp',{appHandle:app.appHandle})
+    if (reply.appHandle!==app.appHandle || reply.dispatched!==true) throw Error('CUA_DISPATCH')
+  }
+  const receipt={state:'ok',method,requestedAppId:appId,alreadyRunning:!dispatched,dispatched}
+  try {
+    const windows=await call('listWindows',{appHandle:app.appHandle})
+    const handles=new Set(windows.map(w=>w.windowId))
+    const matches=new Map()
+    for (const binding of await bindings(signal)) {
+      if (binding.selector!==selector || !handles.has(binding.windowId.split(':')[2])) continue
+      if (entry.isRunning && binding.appId!==entry.appId) continue
+      matches.set(binding.appId,{...entry,path:binding.path,appId:binding.appId,isRunning:true})
+    }
+    if (matches.size===1)
+      return {...receipt,app:cacheApplication(catalog,matches.values().next().value)}
+  } catch { signal.throwIfAborted() }
+  return receipt
+}
+
+async function applicationAction(action,signal,locations,catalog) {
+  const provider=await findCua(locations)
+  if (!provider.exe) return {state:'blocked',executed:false,reason:provider.reason,
+    message:'应用发现和启动需要校验通过的原生 CUA 0.3.0-rc.5。请在 Windows x64 助手按 D 断开、按 N 安装后重新配对。'}
+  let submitted=false
+  try {
+    return await withCua(provider,signal,call=>nativeApplication((method,params)=>{
+      if (method==='launchApp') submitted=true
+      return call(method,params)
+    },action,catalog,signal))
+  } catch (err) {
+    signal.throwIfAborted()
+    const reasons={APP_DISCOVERY_FAILED:'无法读取 Windows 应用目录，请检查资源管理器是否可用。',
+      APP_NOT_FOUND:'应用条目已变化或失效，请重新 findApps。',AMBIGUOUS_APP:'匹配过多，请缩小搜索范围。',
+      ACCESS_DENIED:'无法核验当前桌面，请检查桌面解锁状态和账户。',TIMEOUT:'原生应用查询超时。'}
+    const message=Object.hasOwn(reasons,err.message)?reasons[err.message]:'无法核验原生应用信息，请重新查询。'
+    return {state:'error',reason:'native_application',...(!submitted && {executed:false}),
+      message:submitted?'无法确认启动结果，请先用 listApps 检查，勿直接重试。':message}
+  }
+}
+
+async function showApplication(appId,signal,locations) {
+  const result=await nativeWindow({method:'getWindows',appId},signal)
+  if (result.state!=='ok') return result
+  const {windows}=result
+  if (!windows.length) return {state:'blocked',executed:false,reason:'window_not_found',
+    message:'该应用当前没有可恢复的窗口，请重新 listApps 或 findApps。'}
+  const visible=windows.filter(w=>!w.minimized)
+  const target=windows.find(w=>w.foreground) ?? (visible.length===1?visible[0]:windows.length===1?windows[0]:null)
+  if (!target) return {state:'blocked',executed:false,reason:'ambiguous_window',
+    message:'该应用有多个候选窗口，请用 getWindows 选择 windowId，再调用 show。'}
+  const shown=await desktopComputer({method:'show',appId,windowId:target.windowId},signal,locations)
+  return {...shown,method:'app.show',appId}
+}
+
+export async function desktopComputer(action,signal,locations=cuaLocations,catalog=new Map()) {
   const {method,windowId}=action
+  if (method==='app.show') return showApplication(action.appId,signal,locations)
+  if (appMethods.includes(method)) return applicationAction(action,signal,locations,catalog)
   if (!basicComputerMethods.includes(method)) throw Error('元素操作需要配对的原生 CUA 会话。')
   if (inputMethods.includes(method) && action.useSystemInput!==true)
     return inputBlock(action,true) ?? windowMessage(action,signal,locations)
@@ -419,7 +558,7 @@ export async function desktopComputer(action,signal,locations=cuaLocations) {
         if (caps.sessionLocked!==false) { locked=true; throw Error('CUA_LOCKED') }
         if (typeof caps.permissions?.accessibility!=='boolean' ||
             typeof caps.permissions?.screenRecording!=='boolean') throw Error('CUA_STATE')
-        if (method==='getCapabilities') return {state:'ok',methods:caps.permissions.accessibility?computerMethods:basicComputerMethods,native:{
+        if (method==='getCapabilities') return {state:'ok',methods:caps.permissions.accessibility?computerMethods:[...basicComputerMethods,...appMethods],native:{
           available:true,version:cuaVersion,accessibility:caps.permissions.accessibility,screenRecording:caps.permissions.screenRecording}}
         checking=true
         const before=await nativeWindow({...action,method:'prepareShow'},signal)
@@ -441,7 +580,7 @@ export async function desktopComputer(action,signal,locations=cuaLocations) {
       provider.reason='unavailable'
     }
   }
-  if (method==='getCapabilities') return {state:'ok',methods:basicComputerMethods,native:{available:false,reason:provider.reason}}
+  if (method==='getCapabilities') return {state:'ok',methods:[...basicComputerMethods,'app.show'],native:{available:false,reason:provider.reason}}
   return nativeWindow(action,signal)
 }
 
@@ -616,6 +755,7 @@ function accessibilitySession(signal,locations) {
 }
 
 function windowSession(computer,signal,animation,trees,locations) {
+  const catalog=new Map()
   let frame
   return async (args,owner,treeOwner)=>{
     const action = computerAction(args)
@@ -627,11 +767,11 @@ function windowSession(computer,signal,animation,trees,locations) {
       Object.assign(action,{width:frame.width,height:frame.height})
       if (!action.useSystemInput) action.frameAumid=frame.aumid
     }
-    if (windowId) frame = undefined
+    if (windowId || appMethods.includes(method)) frame = undefined
     const accessibility=accessibilityMethods.includes(method)
     if (!accessibility && method!=='getCapabilities') await trees.clear()
     if (owner && (windowId || method==='getWindows')) await animation?.hold(owner,action).catch(()=>{})
-    const result = accessibility ? await trees.run(action,treeOwner) : await computer(action,signal,locations)
+    const result = accessibility ? await trees.run(action,treeOwner) : await computer(action,signal,locations,catalog)
     signal.throwIfAborted()
     if (accessibility) {
       const {treeData,...meta}=result
@@ -704,7 +844,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           paired = {sessionId,user,integrity:status.integrity}
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
-            cueProtocol:1,computerProtocol:3,windowMessageProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
+            cueProtocol:1,computerProtocol:3,windowMessageProtocol:1,applicationProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
             computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)

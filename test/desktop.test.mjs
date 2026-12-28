@@ -6,7 +6,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { mkdtemp, readFile, cp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { desktopBlock, desktopState, serveDesktop, desktopComputer, prepareNativeCua, selectWindow } from '../desktop-helper.mjs'
+import { desktopBlock, desktopState, serveDesktop, desktopComputer, prepareNativeCua, selectWindow, nativeApplication } from '../desktop-helper.mjs'
 import { execFile, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
@@ -323,7 +323,9 @@ test('invalid native downloads are rejected and missing components leave the bui
     await assert.rejects(prepareNativeCua(signal,join(dir,'cua'),async()=>new Response('bad archive')),/校验失败/)
     const caps=await desktopComputer({method:'getCapabilities'},signal,[join(dir,'absent')])
     assert.equal(caps.native.reason,'not_installed')
-    assert.ok(caps.methods.includes('show'))
+    assert.ok(caps.methods.includes('show') && caps.methods.includes('app.show'))
+    assert.ok(!caps.methods.includes('app.launch') && !caps.methods.includes('findApps'))
+    assert.equal((await desktopComputer({method:'listApps'},signal,[])).executed,false)
     const abort=new AbortController()
     abort.abort()
     await assert.rejects(desktopComputer({method:'getCapabilities'},abort.signal,[]),/abort/i)
@@ -359,6 +361,82 @@ test('paired desktop rejects implicit system-only actions and missing native inp
     assert.ok(['not_installed','unsupported_arch'].includes(result.reason))
   }
   assert.equal((await use({method:'windowKey',key:'f8'})).state,'error')
+})
+
+test('native catalog pages pin exact IDs and confirm the same executable and window after dispatch',async()=>{
+  const catalog=new Map()
+  const selector='Test.Memo!App'
+  const path='C:\\Lab\\Memo.exe'
+  const appId=sha256('native\0'+selector+'\0'+path).slice(0,24)
+  let running=false,handles=['42'],launches=0
+  const bindings=async()=>[{selector,appId,path,windowId:'101:202:42'}]
+  const call=async(method,params)=>{
+    if(method==='getCapabilities')return {sessionLocked:false}
+    if(method==='findApps')return [
+      {id:selector,displayName:'A',isRunning:running},{id:'{12345678-9abc-4def-8765-123456789abc}\\Test\\Other.exe',displayName:'B',isRunning:false},
+      {id:'https://example.test',displayName:'URL',isRunning:false},
+      {id:'{12345678-9abc-4def-8765-123456789abc}\\..\\Test.exe',displayName:'Traverse',isRunning:false},
+      {id:'\\\\fileserver\\example.exe',displayName:'UNC',isRunning:false},
+      {id:'Elevated',displayName:'C',isRunning:true}]
+    if(method==='getApp') {
+      assert.deepEqual(params,{selector})
+      return {appHandle:'verified',running,authorization:{id:sha256('windows-aumid\0'+selector)}}
+    }
+    assert.deepEqual(params,{appHandle:'verified'})
+    if(method==='listWindows')return handles.map(windowId=>({windowId}))
+    assert.equal(method,'launchApp')
+    launches++
+    running=true
+    return {appHandle:'verified',running,dispatched:true}
+  }
+  const act=args=>nativeApplication(call,computerAction(args),catalog,signal,bindings)
+  const found=await act({method:'findApps',limit:1})
+  assert.equal(found.total,2)
+  assert.equal(found.nextOffset,1)
+  assert.equal(catalog.size,1)
+  assert.equal((await act({method:'findApps',offset:1})).apps[0].name,'B')
+  const launch={method:'app.launch',appId:found.apps[0].appId}
+  assert.notEqual(launch.appId,appId)
+  const result=await act(launch)
+  assert.equal(result.dispatched,true)
+  assert.equal(result.app.appId,appId)
+  await assert.rejects(act(launch),/APP_NOT_FOUND/)
+  handles=['88']
+  const pending=await act({method:'app.launch',appId})
+  assert.equal(pending.alreadyRunning,true)
+  assert.equal(pending.app,undefined)
+  assert.equal(launches,1)
+})
+
+test('native launch revalidates the catalog, session and authorization before touching the shell',async()=>{
+  const catalog=new Map(), id='Memo.App'
+  let rows=[{id,displayName:'Memo',isRunning:false}],locked=false,auth='wrong',running=false
+  const calls=[]
+  const act=args=>nativeApplication(async method=>{
+    calls.push(method)
+    if(method==='getCapabilities')return {sessionLocked:locked}
+    if(method==='findApps')return rows
+    if(method==='getApp')return {appHandle:'abc',running,authorization:{id:auth}}
+    if(method==='listWindows')return []
+    throw Error('unexpected dispatch')
+  },computerAction(args),catalog,signal,async()=>[])
+  const found=await act({method:'findApps'})
+  const launch={method:'app.launch',appId:found.apps[0].appId}
+  await assert.rejects(act({...launch,appId:'a'.repeat(24)}),/APP_NOT_FOUND/)
+  locked=true
+  await assert.rejects(act(launch),/ACCESS_DENIED/)
+  locked=false
+  await assert.rejects(act(launch),/APP_NOT_FOUND/)
+  auth=sha256('windows-aumid\0'+id)
+  const original=rows
+  for (const changed of [[],[...rows,...rows],[{...rows[0],displayName:'Changed'}]]) {
+    rows=changed
+    await assert.rejects(act(launch),/APP_NOT_FOUND/)
+  }
+  rows=original
+  running=true
+  assert.equal((await act(launch)).dispatched,false)
+  assert.ok(!calls.includes('launchApp'))
 })
 
 test('CUA resolves a packaged window only by the exact running ID and HWND, never its display name',async()=>{
@@ -422,10 +500,11 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     await cp(source,unpacked,{recursive:true,filter:file=>!file.endsWith('cua-helper.json') && !file.endsWith('.log')})
     let locations=[unpacked]
     const {enter}=await listen(t,{run:async()=>encode({state:'ready'}),sandbox:async()=>null,
-      nativeLocations:[source],computer:(action,signal)=>desktopComputer(action,signal,locations)})
+      nativeLocations:[source],computer:(action,signal,_,catalog)=>desktopComputer(action,signal,locations,catalog)})
     const request=await enter()
     const {meta:machine}=await request('open')
     assert.equal(machine.computerProtocol,3)
+    assert.equal(machine.applicationProtocol,1)
     const asked=[]
     const perform=createComputerUse({get:()=>({ask:async({questions:[q]})=>{
       asked.push(q.id)
@@ -453,11 +532,30 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     const windows=(await list()).filter(w=>w.minimized)
     assert.equal(windows.length,2)
     const ids=handles.map(h=>windows.find(w=>w.windowId.endsWith(':'+h)).windowId)
+    for (const method of ['listApps','findApps','app.launch','app.show']) {
+      assert.ok(caps.methods.includes(method))
+      assert.ok(caps.native.methods.includes(method))
+    }
+    const installed=await call('findApps',{query:'WindowsNotepad',limit:1})
+    assert.equal(installed.state,'ok',installed.message)
+    assert.ok(installed.apps.length<=1)
+    assert.deepEqual(asked,['rustdesk-cua-app-access'])
+    const running=await call('listApps',{limit:100})
+    const scoped=sha256('native\0Dsh.Cua.Identity.'+process.pid+'\0'+exe).slice(0,24)
+    assert.ok(running.apps.some(a=>a.appId===scoped && a.isRunning))
+    assert.ok(running.apps.every(a=>!('path' in a) && !('selector' in a)))
+    assert.equal((await call('app.show',{appId})).reason,'ambiguous_window')
+    const existing=await call('app.launch',{appId:scoped})
+    assert.equal(existing.alreadyRunning,true,existing.message)
+    assert.equal(existing.dispatched,false)
+    assert.equal(existing.appId,scoped)
+    assert.equal(existing.windowReady,true)
     for (const [i,provider] of ['dsh-cua-windows','win32'].entries()) {
       if (i===1) locations=[]
       const windowId=ids[i]
       assert.ok(windowId)
-      const shown=await call('show',{appId,windowId})
+      const shown=i===0?await call('app.show',{appId:scoped}):await call('show',{appId,windowId})
+      assert.equal(shown.windowId,windowId,shown.message)
       assert.equal(shown.provider,provider,shown.message)
       assert.equal(shown.restored,true)
       assert.equal(shown.foreground,false)

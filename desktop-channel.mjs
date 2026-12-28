@@ -143,7 +143,9 @@ export const legacyComputerMethods = ['getApps','getWindows','activate','screens
 export const basicComputerMethods = ['getCapabilities',...legacyComputerMethods,'show']
 export const elementMethods = ['invoke','setValue','selectText','performAction']
 export const accessibilityMethods = ['getAccessibilityTree',...elementMethods]
-export const computerMethods = [...basicComputerMethods,...accessibilityMethods]
+export const discoveryMethods = ['listApps','findApps']
+export const appMethods = [...discoveryMethods,'app.launch','app.show']
+export const computerMethods = [...basicComputerMethods,...accessibilityMethods,...appMethods]
 export const maxTreeBytes = 256*1024
 export const treeLifetime = 120000
 export const pointerMethods = ['mouseMove','click','scroll','drag']
@@ -182,13 +184,34 @@ export function computerAction(args) {
   if (args.useSystemInput!==undefined)
     need(inputMethods.includes(method) && typeof args.useSystemInput==='boolean','useSystemInput')
   if (inputMethods.includes(method)) action.useSystemInput=Object.hasOwn(args,'useSystemInput') && args.useSystemInput===true
+  if (appMethods.includes(method)) {
+    for (const k of ['selector','path','executable','file','args','arguments','command','url','appHandle','windowId','launchTarget','workingDirectory','newInstance'])
+      need(args[k]===undefined,k)
+    if (method!=='findApps') need(args.query===undefined,'query')
+    if (!discoveryMethods.includes(method)) need(args.limit===undefined && args.offset===undefined,'limit/offset')
+    if (method==='findApps') {
+      // The provider accepts literal executable paths. This tool searches
+      // installed entries only, never a caller-supplied path, URI or command.
+      const q=args.query??''
+      need(typeof q==='string' && q.length<=128 && q.isWellFormed() &&
+        !/[\x00-\x1f\x7f\\/:]/.test(q) && (!q || q.trim().length>0),'query')
+      action.query=q.trim()||null
+    }
+    if (discoveryMethods.includes(method)) {
+      if (args.limit!==undefined) need(Number.isInteger(args.limit) && args.limit>=1 && args.limit<=100,'limit')
+      if (args.offset!==undefined) need(Number.isInteger(args.offset) && args.offset>=0 && args.offset<=10000,'offset')
+      action.limit=args.limit??50
+      action.offset=args.offset??0
+      return action
+    }
+  }
   if (method === 'getApps' || method === 'getCapabilities') return action
   function token(key,pattern) {
     need(typeof args[key] === 'string' && pattern.test(args[key]),key)
     action[key] = args[key]
   }
   token('appId',/^[a-f0-9]{24}$/)
-  if (method === 'getWindows') return action
+  if (method === 'getWindows' || appMethods.includes(method)) return action
   token('windowId',/^\d{1,10}:\d{1,20}:\d{1,20}$/)
   if (method==='getAccessibilityTree') {
     for (const [key,limit] of [['maxElements',10000],['maxDepth',100]]) {

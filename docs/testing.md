@@ -95,6 +95,10 @@ Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目�
 
 后台输入测试另开一个专用窗口，检查截图坐标换算后的落点、F8 和 Ctrl+F8 消息。测试仅在内存中检查该窗口的截图和事件，记录窗口在测试期间有无激活。无原生组件时，后台请求应明确停止。
 
+应用测试会用 `listApps` 和 `findApps` 验证实际目录接口。同一程序的两个最小化窗口应返回 `ambiguous_window`，改用限定 AUMID 的 `app.show` 后应只还原该窗口。原生接口的模拟测试覆盖条目失效、拒绝授权、启动回执和窗口句柄不符。
+
+在专用测试机上，选择一个已安装且尚未运行的普通测试应用。用 `findApps` 找到条目，拒绝启动后应无新进程。重新配对并允许启动，确认 `dispatched=true`，若 `windowReady=true` 则使用返回的运行中 ID，否则用 `listApps` 核对。再次对运行中应用调用 `app.launch` 应返回 `alreadyRunning=true`，窗口数不增加。通过 `app.show` 还原窗口后，检查 `getWindows` 和控件树。测试结束后关闭专用程序。
+
 跨机测试请在 Linux dsh Web 重新加载插件，通过 RustDesk 连接并配对 Windows 助手。核对 `getCapabilities`、`getApps`、`getWindows` 和 `show` 返回的窗口标识、最小化状态与实际提供方。0.2.3-beta.1 应保留窗口还原并提示更新后再使用元素操作。锁屏后新请求应被拒绝。
 
 ## 验证 Computer Use 授权卡
@@ -103,7 +107,8 @@ Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目�
 
 | 操作 | `authorization.application` | `authorization.systemInput` |
 | --- | --- | --- |
-| `getApps` | `not_required` | `not_required` |
+| `getApps`、`listApps`、`findApps` | `not_required` | `not_required` |
+| 首次启动未运行应用的 `app.launch` | `approved_now` | `not_required` |
 | 首次 `getWindows`，允许该应用 | `approved_now` | `not_required` |
 | `getAccessibilityTree` 及元素操作 | `reused` | `not_required` |
 | `screenshot` | `reused` | `not_required` |
