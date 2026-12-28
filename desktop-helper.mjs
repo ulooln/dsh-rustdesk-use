@@ -569,7 +569,11 @@ export async function desktopComputer(action,signal,locations=cuaLocations,catal
         if (reply.windowId!==target.windowId || reply.dispatched!==true) throw Error('CUA_DISPATCH')
         const after=await nativeWindow({...action,method:'confirmShow'},signal)
         if (after.state!=='ok') return after
-        return {...after,provider:'dsh-cua-windows',restored:true,foregroundChanged:reply.foregroundChanged??null}
+        // Native show samples focus immediately after ShowWindowAsync.
+        // Also compare the selected window across the full restoration.
+        const changed=before.wasForeground!==after.foreground || after.foregroundChanged===true
+        return {...after,provider:'dsh-cua-windows',restored:true,wasForeground:before.wasForeground,
+          foregroundChanged:changed?true:reply.foregroundChanged??null}
       })
     } catch (err) {
       signal.throwIfAborted()

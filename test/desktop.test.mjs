@@ -558,6 +558,7 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
       assert.equal(shown.windowId,windowId,shown.message)
       assert.equal(shown.provider,provider,shown.message)
       assert.equal(shown.restored,true)
+      assert.equal(shown.wasForeground,false)
       assert.equal(shown.foreground,false)
       assert.equal(shown.foregroundChanged,false)
       const windows=await list()

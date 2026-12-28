@@ -217,7 +217,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 | 查运行中的应用 | `{"method":"listApps"}` | 返回当前桌面可核验的普通权限应用 |
 | 搜索已安装应用 | `{"method":"findApps","query":"WindowsNotepad"}` | 查看名称、`appId` 和 `isRunning`。省略 `query` 可浏览目录 |
 | 启动所选应用 | `{"method":"app.launch","appId":"<发现结果中的 ID>"}` | `dispatched` 表示已发出启动请求。识别到应用已运行时返回 `alreadyRunning=true` |
-| 还原应用窗口 | `{"method":"app.show","appId":"<运行中的 ID>"}` | 查看 `windowId`、`restored` 和 `foreground`。已经可见时无需再次还原 |
+| 还原应用窗口 | `{"method":"app.show","appId":"<运行中的 ID>"}` | 查看 `windowId` 和 `restored`。比较 `wasForeground` 与 `foreground` 可核对还原前后目标是否在前台。已经可见时无需再次还原 |
 
 两个发现动作都支持 `limit`（默认 50，上限 100）和 `offset`。将响应的 `nextOffset` 用作下一次的 `offset`，返回 `null` 时结束。只使用当前配对和对话里发现的条目。页面只包含可用条目，网址、网络路径和无法核验的运行窗口会被过滤。
 

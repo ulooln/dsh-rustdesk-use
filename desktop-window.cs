@@ -284,7 +284,7 @@ public static class DshWindow {
         IntPtr before = GetForegroundWindow();
         bool minimized = IsIconic(hwnd);
         if (a.method=="prepareShow" && minimized)
-            return new { state="ok", target.path, target.aumid, minimized=true };
+            return new { state="ok", target.path, target.aumid, minimized=true, wasForeground=before==hwnd };
         if (a.method=="show" && minimized) {
             // SW_SHOWNOACTIVATE restores the prior position without requesting focus.
             Check(ShowWindowAsync(hwnd,4), "Windows 未接受窗口还原请求。");
@@ -297,7 +297,7 @@ public static class DshWindow {
         Verify(a,hwnd);
         IntPtr after = GetForegroundWindow();
         return new { state="ok", windowId=a.windowId, restored=minimized, minimized=false,
-            foreground=after==hwnd, foregroundChanged=before!=after, provider="win32" };
+            wasForeground=before==hwnd, foreground=after==hwnd, foregroundChanged=before!=after, provider="win32" };
     }
     static void Focus(IntPtr hwnd, Rectangle bounds) {
         Unlocked();

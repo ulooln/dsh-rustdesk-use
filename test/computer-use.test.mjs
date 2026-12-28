@@ -325,7 +325,7 @@ test('discoveries stay scoped to the caller, launch is explicit and window acces
       findApps:{apps:[installed],nextOffset:1,total:2},
       listApps:{apps:[running],nextOffset:null,total:1},
       'app.launch':{requestedAppId:appId,dispatched:true,alreadyRunning:false,app:running},
-      'app.show':{appId:running.appId,windowId,restored:true,minimized:false,provider:'dsh-cua-windows'}
+      'app.show':{appId:running.appId,windowId,restored:true,minimized:false,wasForeground:true,foreground:true,provider:'dsh-cua-windows'}
     }
     return {meta:{state:'ok',method,...response[method]}}
   }
@@ -349,6 +349,8 @@ test('discoveries stay scoped to the caller, launch is explicit and window acces
   const shown=await call('app.show',{...args,appId:launched.appId})
   assert.equal(shown.windowId,windowId)
   assert.equal(shown.restored,true)
+  assert.equal(shown.wasForeground,true)
+  assert.equal(shown.foreground,true)
   assert.equal(shown.authorization.application,'approved_now')
   assert.deepEqual((await call('listApps',args)).apps,[{appId:running.appId,name:'Memo',isRunning:true}])
   const again=await call('app.show',{...args,appId:running.appId})

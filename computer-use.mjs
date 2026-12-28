@@ -363,6 +363,7 @@ export function createComputerUse(ctx) {
             !['win32','dsh-cua-windows'].includes(meta.provider)) throw new Error('无法确认窗口恢复结果，请重新 getWindows。')
         if (method==='app.show') state.windows.set(appId,new Set([meta.windowId]))
         return {state:'ok',method,appId,windowId:meta.windowId,provider:meta.provider,restored:meta.restored,minimized:false,
+          ...(typeof meta.wasForeground==='boolean' && {wasForeground:meta.wasForeground}),
           foreground:meta.foreground===true,foregroundChanged:typeof meta.foregroundChanged==='boolean'?meta.foregroundChanged:null,authorization}
       }
       if (method==='getApps') {
