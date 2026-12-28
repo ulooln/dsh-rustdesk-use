@@ -94,7 +94,7 @@ public static class DshWindow {
     }
     class Target {
         public IntPtr hwnd;
-        public string appId, name, path, windowId;
+        public string appId, name, path, windowId, aumid;
     }
 
     // Query only. WindowsPrincipal.IsInRole can require a duplicable primary
@@ -145,8 +145,52 @@ public static class DshWindow {
         } finally { CloseHandle(token); }
     }
 
+    // CUA 0.3.0-rc.5 identifies each window by its explicit AppUserModelID,
+    // then the packaged process identity, then the executable path. These IDs
+    // are selectors only. Never use them as proof of ownership or permission.
+    [StructLayout(LayoutKind.Sequential, Pack=4)]
+    struct PropertyKey { public Guid format; public uint id; }
+    [StructLayout(LayoutKind.Explicit, Size=24)]
+    struct PropVariant {
+        [FieldOffset(0)] public ushort type;
+        [FieldOffset(8)] public IntPtr text;
+    }
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore {
+        void GetCount(out uint count);
+        void GetAt(uint index, out PropertyKey key);
+        [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant value);
+    }
+    [DllImport("shell32.dll")]
+    static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid iid, out IPropertyStore store);
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant value);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern int GetApplicationUserModelId(IntPtr process, ref uint size, StringBuilder id);
+
+    static string AppModelId(IntPtr hwnd, IntPtr process) {
+        IPropertyStore store;
+        Guid iid=typeof(IPropertyStore).GUID;
+        if (SHGetPropertyStoreForWindow(hwnd,ref iid,out store)==0 && store!=null) {
+            try {
+                var key=new PropertyKey { format=new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), id=5 };
+                PropVariant value;
+                if (store.GetValue(ref key,out value)==0) {
+                    try {
+                        if (value.type==31 && value.text!=IntPtr.Zero) { // VT_LPWSTR
+                            string id=Marshal.PtrToStringUni(value.text);
+                            if (!String.IsNullOrWhiteSpace(id)) return id;
+                        }
+                    } finally { PropVariantClear(ref value); }
+                }
+            } finally { Marshal.ReleaseComObject(store); }
+        }
+        var buffer=new StringBuilder(512);
+        uint size=(uint)buffer.Capacity;
+        return GetApplicationUserModelId(process,ref size,buffer)==0 && size>1 ? buffer.ToString() : null;
+    }
+
     // Never read titles, capture content or send input during discovery.
-    static Target Identify(IntPtr h, out bool failed) {
+    static Target Identify(IntPtr h, out bool failed, bool nativeIdentity=false) {
         failed = false;
         int pid, cloaked;
         if (!IsWindowVisible(h) || GetWindowThreadProcessId(h,out pid)==0 ||
@@ -163,7 +207,8 @@ public static class DshWindow {
                     id = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(path)),0,12).Replace("-","").ToLowerInvariant();
                 }
                 return new Target { hwnd=h, appId=id, path=path, name=Path.GetFileName(path),
-                    windowId=pid+":"+p.StartTime.ToUniversalTime().Ticks+":"+h.ToInt64() };
+                    windowId=pid+":"+p.StartTime.ToUniversalTime().Ticks+":"+h.ToInt64(),
+                    aumid=nativeIdentity ? AppModelId(h,p.Handle) : null };
             }
         } catch {
             failed = true;
@@ -216,7 +261,7 @@ public static class DshWindow {
     static Target Verify(Action a, IntPtr hwnd, bool allowMinimized=false) {
         Unlocked();
         bool failed;
-        var target = Identify(hwnd,out failed);
+        var target = Identify(hwnd,out failed,a.method=="inspectTreeTarget" || a.method=="prepareShow");
         Check(!failed,"无法核对目标窗口的所属账户或权限。");
         Check(target!=null && target.appId==a.appId && target.windowId==a.windowId, "目标窗口已变化，请重新选择。");
         Check(allowMinimized || !IsIconic(hwnd), "请先使用 show 还原目标窗口。");
@@ -228,7 +273,7 @@ public static class DshWindow {
         IntPtr before = GetForegroundWindow();
         bool minimized = IsIconic(hwnd);
         if (a.method=="prepareShow" && minimized)
-            return new { state="ok", path=target.path, minimized=true };
+            return new { state="ok", target.path, target.aumid, minimized=true };
         if (a.method=="show" && minimized) {
             // SW_SHOWNOACTIVATE restores the prior position without requesting focus.
             Check(ShowWindowAsync(hwnd,4), "Windows 未接受窗口还原请求。");
@@ -1188,7 +1233,7 @@ public static class DshWindow {
         IntPtr h = new IntPtr(Int64.Parse(a.windowId.Split(':')[2]));
         if (a.method=="show" || a.method=="prepareShow" || a.method=="confirmShow") return Show(a,h);
         var verified = Verify(a,h);
-        if (a.method=="inspectTreeTarget") return new { state="ok", path=verified.path };
+        if (a.method=="inspectTreeTarget") return new { state="ok", verified.path, verified.aumid };
         if (a.method=="screenshot") return Capture(a,h,Bounds(h));
         if (a.method=="activate" && GetForegroundWindow()!=h) {
             SetForegroundWindow(h);

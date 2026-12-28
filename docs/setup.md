@@ -200,7 +200,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## Computer Use
 
-使用原生辅助功能树和元素操作 请更新至 `0.2.3-beta.2` 或更新的桌面助手。断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
+要使用原生辅助功能树和元素操作并获得打包应用的窗口匹配修复，请更新至 `0.2.3-beta.3` 或更新的桌面助手。断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
 
 1. 更新插件和桌面助手，重新加载 dsh Web，配对后确认 `vm_status` 返回 `mode=full` 或 `mode=dual`，且 `capabilities.computerUse=true`。请使用已解锁的普通测试账户。窗口组件依赖 Windows PowerShell 5.1、.NET Framework 和支持每显示器 DPI 的 Windows 10/11。
 2. 在 **完全权限 → 跟随会话** 下，配对后可直接通过 dsh 对话授权应用，无需先开放远程命令。默认授权限当前对话和配对。勾选 **记住对此应用的选择** 后，允许或拒绝仅在同一工作区、主机、桌面账户和程序路径生效。可在 **RustDesk 连接 → 远程操作权限 → Computer Use 应用权限** 移除。系统键鼠仍需单独确认。只读和工作区限制继续生效。工作区模式下需要区外审批，`never` 无法逐次批准。

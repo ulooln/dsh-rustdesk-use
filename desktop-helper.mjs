@@ -308,15 +308,27 @@ async function withCua(provider,signal,run) {
   finally { await connection.close() }
 }
 
-// Bind the native handle to the verified process path and exact HWND.
-async function selectWindow(call,path,windowId) {
-  const app=await call('getApp',{selector:path})
-  if (!app.running || !app.appHandle) throw Error('CUA_APP')
+// Only the verified Win32 adapter supplies identities. A window's AUMID
+// is not a path, an authorization grant or a substitute for the exact HWND.
+export async function selectWindow(call,{path,aumid},windowId) {
+  let selector=path
+  if (aumid!=null) {
+    if (typeof aumid!=='string' || !aumid || aumid.length>512 || /[\\/:\x00-\x1f]/.test(aumid))
+      throw Error('CUA_APP')
+    const apps=await call('listApps')
+    const match=apps.find(a=>a.isRunning===true && a.id===aumid)
+    if (!match) throw Error('CUA_APP')
+    selector=match.id
+  }
+  const app=await call('getApp',{selector})
+  if (app.running!==true || !app.appHandle) throw Error('CUA_APP')
   const hwnd=windowId.split(':')[2]
   const windows=await call('listWindows',{appHandle:app.appHandle})
   if (!windows.some(w=>w.windowId===hwnd)) throw Error('CUA_WINDOW')
   return {appHandle:app.appHandle,windowId:hwnd}
 }
+
+const appMismatch='原生 CUA 未匹配到此窗口的应用标识'
 
 export async function desktopComputer(action,signal,locations=cuaLocations) {
   const {method,windowId}=action
@@ -337,7 +349,7 @@ export async function desktopComputer(action,signal,locations=cuaLocations) {
         checking=true
         const before=await nativeWindow({...action,method:'prepareShow'},signal)
         if (before.state!=='ok' || !before.minimized) return before
-        const target=await selectWindow(call,before.path,windowId)
+        const target=await selectWindow(call,before,windowId)
         sent=true
         const reply=await call('show',target)
         if (reply.windowId!==target.windowId || reply.dispatched!==true) throw Error('CUA_DISPATCH')
@@ -345,10 +357,11 @@ export async function desktopComputer(action,signal,locations=cuaLocations) {
         if (after.state!=='ok') return after
         return {...after,provider:'dsh-cua-windows',restored:true,foregroundChanged:reply.foregroundChanged??null}
       })
-    } catch {
+    } catch (err) {
       signal.throwIfAborted()
       if (locked) throw Error('原生组件未能确认桌面已解锁。请检查桌面状态后重试。')
       if (sent) throw Error('原生窗口还原结果未确认，未重复执行。请重新 getWindows。')
+      if (checking && err.message==='CUA_APP') throw Error(appMismatch+' (CUA_APP)，未执行还原。请重新 getWindows。')
       if (checking) throw Error('原生组件无法验证目标窗口，未执行还原。请重新 getWindows。')
       provider.reason='unavailable'
     }
@@ -446,7 +459,13 @@ function accessibilitySession(signal,locations) {
         await clear()
         return {...before,executed:false}
       }
-      if (!session.target) session.target=await selectWindow(call,before.path,windowId)
+      if (!session.target) {
+        session.target=await selectWindow(call,before,windowId)
+        session.aumid=before.aumid
+      } else if (session.aumid!==before.aumid) {
+        await clear()
+        return stale()
+      }
       const target=session.target
       const base={state:'ok',method,appId,windowId}
       if (reading) {
@@ -503,7 +522,7 @@ function accessibilitySession(signal,locations) {
       const code=err.message
       const reasons={
         STALE_SNAPSHOT:'元素快照已失效',ELEMENT_NOT_FOUND:'控件已消失',ELEMENT_NOT_AVAILABLE:'控件暂不可用',
-        WINDOW_NOT_FOUND:'目标窗口已关闭',CUA_WINDOW:'窗口不属于已授权的应用',CUA_APP:'应用已退出',
+        WINDOW_NOT_FOUND:'目标窗口已关闭',CUA_WINDOW:'窗口不属于已授权的应用',CUA_APP:appMismatch,
         UNSUPPORTED:'控件不支持该操作',INVALID_ARGUMENT:'控件参数无效',INVALID_PARAMS:'控件参数无效',
         ACCESS_DENIED:'请检查桌面解锁状态及原生辅助功能权限',TIMEOUT:'原生组件响应超时',
         CUA_TREE_LIMIT:'控件文本超过限制，请降低节点数或关闭 details'

@@ -6,7 +6,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { mkdtemp, readFile, cp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { desktopBlock, desktopState, serveDesktop, desktopComputer, prepareNativeCua } from '../desktop-helper.mjs'
+import { desktopBlock, desktopState, serveDesktop, desktopComputer, prepareNativeCua, selectWindow } from '../desktop-helper.mjs'
 import { execFile, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
@@ -345,6 +345,39 @@ test('a missing provider or stale tree never falls through to foreground input',
   assert.equal(apply.executed,false)
 })
 
+test('CUA resolves a packaged window only by the exact running ID and HWND, never its display name',async()=>{
+  const aumid='Microsoft.WindowsNotepad_8wekyb3d8bbwe!App'
+  const path='C:\\Program Files\\WindowsApps\\Microsoft.WindowsNotepad_11.2609.11.0_x64__8wekyb3d8bbwe\\Notepad\\Notepad.exe'
+  const identity={path,aumid}
+  const seen=[]
+  let running=true, hwnd='710'
+  const call=async(method,params)=>{
+    seen.push([method,params])
+    if (method==='listApps') return [
+      {id:aumid.toLowerCase(),isRunning:true,name:'Notepad'},
+      {id:aumid,isRunning:running,name:'记事本'}]
+    if (method==='getApp') return {appHandle:'app',running:true}
+    if (method==='listWindows') return [{windowId:'100'},{windowId:hwnd}]
+    assert.fail(method)
+  }
+  const windowId='12:34:710'
+  assert.deepEqual(await selectWindow(call,identity,windowId),{appHandle:'app',windowId:hwnd})
+  assert.deepEqual(seen.splice(0),[['listApps',undefined],['getApp',{selector:aumid}],['listWindows',{appHandle:'app'}]])
+  running=false
+  await assert.rejects(selectWindow(call,identity,windowId),/CUA_APP/)
+  assert.deepEqual(seen.splice(0),[['listApps',undefined]])
+  await assert.rejects(selectWindow(call,{path,aumid:'C:\\wrong.exe'},windowId),/CUA_APP/)
+  assert.equal(seen.length,0)
+  running=true
+  hwnd='711'
+  await assert.rejects(selectWindow(call,identity,windowId),/CUA_WINDOW/)
+  assert.equal(seen.length,3)
+  seen.length=0
+  hwnd='710'
+  await selectWindow(call,{path,aumid:null},windowId)
+  assert.deepEqual(seen,[['getApp',{selector:path}],['listWindows',{appHandle:'app'}]])
+})
+
 // Opt-in real Windows test. Two minimized windows from the same executable,
 // one paired transport, no keystrokes, desktop capture, or foreground request.
 test('paired Windows CUA restores windows and operates on native UIA elements only in the selected fixture',
@@ -354,20 +387,20 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     await promisify(execFile)(join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),[
       '/nologo','/target:exe','/out:'+exe,'/reference:System.Windows.Forms.dll',
       fileURLToPath(new URL('./show-window.cs',import.meta.url))],{windowsHide:true})
-    const populate=[]
-    async function fixture() {
-      const child=spawn(exe,[],{windowsHide:true})
+    const fixtureCommand=[]
+    async function fixture(...args) {
+      const child=spawn(exe,args,{windowsHide:true})
       t.after(()=>child.stdin.end())
       const rows=createInterface({input:child.stdout})[Symbol.asyncIterator]()
-      populate.push(async()=>{
-        child.stdin.write('controls\n')
+      fixtureCommand.push(async command=>{
+        child.stdin.write(command+'\n')
         assert.equal((await rows.next()).value,'ready')
       })
       const {value}=await rows.next()
       assert.match(value,/^\d+$/)
       return value
     }
-    const handles=[await fixture(),await fixture()]
+    const handles=[await fixture('Dsh.Cua.Identity.'+process.pid),await fixture()]
     const source=resolve(process.env.VM_TEST_NATIVE_CUA)
     const unpacked=join(dir,'unpacked')
     await cp(source,unpacked,{recursive:true,filter:file=>!file.endsWith('cua-helper.json') && !file.endsWith('.log')})
@@ -401,11 +434,12 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     const apps=await call('getApps')
     assert.ok(apps.apps.some(app=>app.appId===appId))
     const list=async()=> (await call('getWindows',{appId})).windows
-    const ids=(await list()).filter(w=>w.minimized).map(w=>w.windowId)
-    assert.equal(ids.length,2)
+    const windows=(await list()).filter(w=>w.minimized)
+    assert.equal(windows.length,2)
+    const ids=handles.map(h=>windows.find(w=>w.windowId.endsWith(':'+h)).windowId)
     for (const [i,provider] of ['dsh-cua-windows','win32'].entries()) {
       if (i===1) locations=[]
-      const windowId=ids.find(id=>id.endsWith(':'+handles[i]))
+      const windowId=ids[i]
       assert.ok(windowId)
       const shown=await call('show',{appId,windowId})
       assert.equal(shown.provider,provider,shown.message)
@@ -418,7 +452,7 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
       assert.equal((await call('show',{appId,windowId})).restored,false)
     }
     locations=[source]
-    for (const add of populate) await add()
+    for (const send of fixtureCommand) await send('controls')
     const target={appId,windowId:ids[0]}
     const tree=async extra=>{
       const result=await call('getAccessibilityTree',{...target,...extra})
@@ -433,7 +467,7 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     const full=await tree({details:true})
     assert.equal(full.truncated,false)
     assert.match(full.tree,/hello world/)
-    assert.doesNotMatch(full.tree,/appHandle|CuaShowSample\.exe/)
+    assert.doesNotMatch(full.tree,/appHandle|CuaShowSample\.exe|Dsh\.Cua\.Identity/)
     const id=name=>full.tree.match(new RegExp('\\[([^\\]]+)\\] '+name))[1]
     const performOn=(method,control,extra={})=>call(method,{...target,snapshotId:full.snapshotId,elementId:id(control),...extra})
     await assert.rejects(performOn('invoke','Button',{snapshotId:limited.snapshotId}),/快照/)
@@ -465,6 +499,14 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     const update=await call('performAction',{appId,windowId:ids[1],snapshotId:other.snapshotId,elementId:edit,
       action:'Value.SetValue',argument:'原生控件测试'})
     assert.equal(update.dispatched,true,update.message)
+    const updated=await tree({windowId:ids[1]})
+    assert.match(updated.tree,/原生控件测试/)
+    // PID, executable, start time and HWND stay the same, but the native ID has changed.
+    await fixtureCommand[1]('rename')
+    const stale=await call('setValue',{appId,windowId:ids[1],snapshotId:updated.snapshotId,
+      elementId:updated.tree.match(/\[([^\]]+)\] Edit/)[1],value:'unexpected'})
+    assert.equal(stale.reason,'stale_snapshot')
+    assert.equal(stale.executed,false)
     assert.match((await tree({windowId:ids[1]})).tree,/原生控件测试/)
     assert.deepEqual(asked,['rustdesk-cua-app-access'])
   })

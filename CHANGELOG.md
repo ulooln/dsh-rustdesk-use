@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.2.3-beta.3
+
+- 修复部分打包应用仍在运行时，原生窗口还原和辅助功能树查询却报告 `CUA_APP` 的问题。助手优先核对窗口或打包进程的应用 ID（AUMID），再核对所选窗口句柄。
+- 窗口的应用 ID 改变后，旧快照立即失效。请重新调用 `getAccessibilityTree` 后再操作控件。
+- 更新 Windows 桌面助手并重新配对即可使用修复。已安装并通过校验的原生 CUA 0.3.0-rc.5 可继续使用。
+
 ## v0.2.3-beta.2
 
 - `vm_computer_use` 复用 Windows 原生 CUA 0.3.0-rc.5，新增 `getAccessibilityTree`、`invoke`、`setValue`、`selectText` 和 `performAction`。
