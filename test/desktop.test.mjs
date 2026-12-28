@@ -329,19 +329,41 @@ test('invalid native downloads are rejected and missing components leave the bui
     await assert.rejects(desktopComputer({method:'getCapabilities'},abort.signal,[]),/abort/i)
   })
 
+test('a missing provider or stale tree never falls through to foreground input',async t=>{
+  const {enter}=await listen(t,{inspect:async()=>active,run:async()=>encode({state:'ready'}),
+    sandbox:async()=>null,nativeLocations:[],computer:async()=>assert.fail('unexpected foreground fallback')})
+  const request=await enter()
+  await request('open')
+  const target={appId:'a'.repeat(24),windowId:'1:2:3',treeOwner:'c7876b63-fba2-47af-a150-41ccf51d080d'}
+  const use=async action=>(await request('computer_use',{action:{...target,...action}})).meta
+  const read=await use({method:'getAccessibilityTree'})
+  assert.equal(read.state,'blocked')
+  assert.ok(['not_installed','unsupported_arch'].includes(read.reason))
+  assert.equal(read.executed,false)
+  const apply=await use({method:'invoke',elementId:'42/123',snapshotId:target.treeOwner})
+  assert.equal(apply.reason,'stale_snapshot')
+  assert.equal(apply.executed,false)
+})
+
 // Opt-in real Windows test. Two minimized windows from the same executable,
 // one paired transport, no keystrokes, desktop capture, or foreground request.
-test('paired Windows CUA verifies native identity and restores only the selected fixture on both providers',
-  {skip:process.platform!=='win32'||!process.env.VM_TEST_NATIVE_CUA,timeout:90000},async t=>{
+test('paired Windows CUA restores windows and operates on native UIA elements only in the selected fixture',
+  {skip:process.platform!=='win32'||!process.env.VM_TEST_NATIVE_CUA,timeout:150000},async t=>{
     const dir=await home()
     const exe=join(dir,'CuaShowSample.exe')
     await promisify(execFile)(join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),[
       '/nologo','/target:exe','/out:'+exe,'/reference:System.Windows.Forms.dll',
       fileURLToPath(new URL('./show-window.cs',import.meta.url))],{windowsHide:true})
+    const populate=[]
     async function fixture() {
       const child=spawn(exe,[],{windowsHide:true})
       t.after(()=>child.stdin.end())
-      const {value}=await createInterface({input:child.stdout})[Symbol.asyncIterator]().next()
+      const rows=createInterface({input:child.stdout})[Symbol.asyncIterator]()
+      populate.push(async()=>{
+        child.stdin.write('controls\n')
+        assert.equal((await rows.next()).value,'ready')
+      })
+      const {value}=await rows.next()
       assert.match(value,/^\d+$/)
       return value
     }
@@ -351,10 +373,10 @@ test('paired Windows CUA verifies native identity and restores only the selected
     await cp(source,unpacked,{recursive:true,filter:file=>!file.endsWith('cua-helper.json') && !file.endsWith('.log')})
     let locations=[unpacked]
     const {enter}=await listen(t,{run:async()=>encode({state:'ready'}),sandbox:async()=>null,
-      computer:(action,signal)=>desktopComputer(action,signal,locations)})
+      nativeLocations:[source],computer:(action,signal)=>desktopComputer(action,signal,locations)})
     const request=await enter()
     const {meta:machine}=await request('open')
-    assert.equal(machine.computerProtocol,2)
+    assert.equal(machine.computerProtocol,3)
     const asked=[]
     const perform=createComputerUse({get:()=>({ask:async({questions:[q]})=>{
       asked.push(q.id)
@@ -367,7 +389,9 @@ test('paired Windows CUA verifies native identity and restores only the selected
     const library=join(unpacked,'CuaProtocol.dll')
     const intact=await readFile(library)
     await writeFile(library,'corrupt test copy')
-    assert.equal((await call('getCapabilities')).native.reason,'verification_failed')
+    const corrupt=await call('getCapabilities')
+    assert.equal(corrupt.native.reason,'verification_failed')
+    assert.ok(!corrupt.methods.includes('getAccessibilityTree'))
     await writeFile(library,intact)
     const caps=await call('getCapabilities')
     assert.equal(caps.native.available,true,caps.native.reason)
@@ -393,6 +417,55 @@ test('paired Windows CUA verifies native identity and restores only the selected
       assert.equal(windows.filter(w=>w.minimized).length,1-i)
       assert.equal((await call('show',{appId,windowId})).restored,false)
     }
+    locations=[source]
+    for (const add of populate) await add()
+    const target={appId,windowId:ids[0]}
+    const tree=async extra=>{
+      const result=await call('getAccessibilityTree',{...target,...extra})
+      assert.equal(result.state,'ok',result.message)
+      assert.equal(result.authorization.systemInput,'not_required')
+      return result
+    }
+    assert.ok(caps.methods.includes('getAccessibilityTree'))
+    assert.ok(caps.native.methods.includes('performAction'))
+    const limited=await tree({maxElements:3})
+    assert.equal(limited.truncated,true)
+    const full=await tree({details:true})
+    assert.equal(full.truncated,false)
+    assert.match(full.tree,/hello world/)
+    assert.doesNotMatch(full.tree,/appHandle|CuaShowSample\.exe/)
+    const id=name=>full.tree.match(new RegExp('\\[([^\\]]+)\\] '+name))[1]
+    const performOn=(method,control,extra={})=>call(method,{...target,snapshotId:full.snapshotId,elementId:id(control),...extra})
+    await assert.rejects(performOn('invoke','Button',{snapshotId:limited.snapshotId}),/快照/)
+    await assert.rejects(performOn('invoke','Button',{windowId:ids[1]}),/快照/)
+    for (const [method,control,args] of [
+      ['setValue','Edit',{value:'hello CUA'}],['selectText','Edit',{text:'CUA',prefix:'hello ',selectionType:'text'}],
+      ['invoke','Button',{}],['performAction','CheckBox',{action:'Toggle.Toggle'}]
+    ]) {
+      const result=await performOn(method,control,args)
+      assert.equal(result.dispatched,true,result.message??method)
+      assert.equal(result.authorization.systemInput,'not_required')
+    }
+    const diff=await tree({showDiff:true})
+    assert.notEqual(diff.snapshotId,full.snapshotId)
+    const after=await tree()
+    assert.match(after.tree,/hello CUA/)
+    assert.match(after.tree,/selectedText="CUA"/)
+    assert.match(after.tree,/Text "Invoked"/)
+    assert.match(after.tree,/CheckBox .*"true"/)
+    const unsupported=await performOn('performAction','CheckBox',{action:'Value.SetValue',snapshotId:after.snapshotId})
+    assert.equal(unsupported.reason,'unsupported_action')
+    assert.match(unsupported.message,/Toggle\.Toggle/)
+    assert.equal(unsupported.executed,false)
+    const other=await tree({windowId:ids[1],showDiff:true})
+    assert.match(other.tree,/hello world/)
+    assert.match(other.tree,/Text "Ready"/)
+    assert.match(other.tree,/CheckBox .*"false"/)
+    const edit=other.tree.match(/\[([^\]]+)\] Edit/)[1]
+    const update=await call('performAction',{appId,windowId:ids[1],snapshotId:other.snapshotId,elementId:edit,
+      action:'Value.SetValue',argument:'原生控件测试'})
+    assert.equal(update.dispatched,true,update.message)
+    assert.match((await tree({windowId:ids[1]})).tree,/原生控件测试/)
     assert.deepEqual(asked,['rustdesk-cua-app-access'])
   })
 

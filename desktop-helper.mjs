@@ -6,7 +6,8 @@ import { promisify } from 'node:util'
 import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
-import { computerAction, computerMethods, pointerMethods, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
+import { computerAction, computerMethods, basicComputerMethods, accessibilityMethods, pointerMethods,
+  maxTreeBytes, treeLifetime, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
 import { handle } from './runner.mjs'
 import { desktopSandbox, prepareDesktopSandbox } from './sandbox.mjs'
@@ -225,15 +226,14 @@ function frames(stream) {
   }
 }
 
-// Hold a separate service lease and agent pipe for each probe/restore. Release
-// both on disconnect, timeout or validation failure. Never stop another host.
-async function withCua({dir,exe,runtimeKey},signal,run) {
+// The native provider owns snapshot references on its agent pipe. A tree and
+// its element operations share this connection, with a fresh deadline per RPC.
+async function openCua({dir,exe,runtimeKey},signal) {
   signal.throwIfAborted()
   const launcherId=randomUUID().replaceAll('-','')
   const child=spawn(exe,['--serve','--instance-id',launcherId,'--runtime-key',runtimeKey,
     '--connect-timeout-ms','8000','--grace-ms','3000','--host-pid',String(process.pid)],
     {cwd:dir,windowsHide:true,stdio:['pipe','pipe','ignore']})
-  const limit=AbortSignal.any([signal,AbortSignal.timeout(15000)])
   let socket
   const close=()=>{ socket?.destroy(); child.stdin.end() }
   const exited=new Promise(resolve=>child.once('close',resolve))
@@ -241,21 +241,33 @@ async function withCua({dir,exe,runtimeKey},signal,run) {
   child.stdin.on('error',()=>{})
   child.stdout.on('error',close)
   const abort=()=>{close();child.kill()}
-  limit.addEventListener('abort',abort,{once:true})
+  signal.addEventListener('abort',abort,{once:true})
+  const dispose=async()=>{
+    signal.removeEventListener('abort',abort)
+    close()
+    const grace=setTimeout(()=>child.kill(),3000)
+    await exited
+    clearTimeout(grace)
+  }
+  async function bounded(read) {
+    const timer=setTimeout(abort,15000)
+    try { return await read() }
+    finally { clearTimeout(timer) }
+  }
   try {
-    const started=await frames(child.stdout)()
+    const started=await bounded(frames(child.stdout))
     if (started.type!=='ready'||started.protocol!==1||started.runtimeKey!==runtimeKey||
         started.launcherId!==launcherId||!started.instanceId||!started.endpoint?.startsWith('\\\\.\\pipe\\dsh'))
       throw Error('CUA_LEASE')
-    limit.throwIfAborted()
+    signal.throwIfAborted()
     socket=createConnection(started.endpoint)
     socket.on('error',()=>socket.destroy())
     const read=frames(socket)
     const exchange=async frame=>{
-      limit.throwIfAborted()
+      signal.throwIfAborted()
       if (socket.destroyed) throw Error('CUA_CLOSED')
       socket.write(JSON.stringify(frame)+'\n')
-      return read()
+      return bounded(read)
     }
     const config={maxRequestBytes:1048576,maxResponseBytes:4194304,axTimeoutMs:3000,textEventIntervalMs:0.25,
       screenshotTimeoutMs:5000,timeoutMs:8000,graceMs:3000,pollIntervalMs:25,maxClickHoldMs:5000,
@@ -264,25 +276,51 @@ async function withCua({dir,exe,runtimeKey},signal,run) {
     const ready=await exchange({type:'hello',protocol:1,runtimeKey,config})
     if (ready.type!=='ready'||ready.protocol!==1||ready.runtimeKey!==runtimeKey||ready.instanceId!==started.instanceId)
       throw Error('CUA_INSTANCE')
-    const result=await run(async (method,params={})=>{
+    const call=async (method,params={})=>{
       const id=randomUUID()
       const reply=await exchange({id,method,params})
-      if (reply.id!==id||reply.error||!reply.result) throw Error('CUA_REPLY')
+      if (reply.id!==id) throw Error('CUA_REPLY')
+      if (reply.error) {
+        // Do not relay native error text, which may contain user values.
+        const code=reply.error.code
+        const known=['STALE_SNAPSHOT','WINDOW_NOT_FOUND','ELEMENT_NOT_FOUND','UNSUPPORTED',
+          'INVALID_ARGUMENT','INVALID_PARAMS','ACCESS_DENIED','TIMEOUT','ELEMENT_NOT_AVAILABLE']
+        throw Error(known.includes(code)?code:'CUA_REPLY')
+      }
+      if (!reply.result) throw Error('CUA_REPLY')
       return reply.result
-    })
-    if ((await exchange({type:'close'})).type!=='closed') throw Error('CUA_CLEANUP')
-    return result
-  } finally {
-    close()
-    const grace=setTimeout(()=>child.kill(),3000)
-    await exited
-    clearTimeout(grace)
-    limit.removeEventListener('abort',abort)
+    }
+    return {call,async close(){
+      try {
+        if (!signal.aborted && !socket.destroyed && (await exchange({type:'close'})).type!=='closed')
+          throw Error('CUA_CLEANUP')
+      } finally { await dispose() }
+    }}
+  } catch (err) {
+    await dispose()
+    throw err
   }
+}
+
+async function withCua(provider,signal,run) {
+  const connection=await openCua(provider,signal)
+  try { return await run(connection.call) }
+  finally { await connection.close() }
+}
+
+// Bind the native handle to the verified process path and exact HWND.
+async function selectWindow(call,path,windowId) {
+  const app=await call('getApp',{selector:path})
+  if (!app.running || !app.appHandle) throw Error('CUA_APP')
+  const hwnd=windowId.split(':')[2]
+  const windows=await call('listWindows',{appHandle:app.appHandle})
+  if (!windows.some(w=>w.windowId===hwnd)) throw Error('CUA_WINDOW')
+  return {appHandle:app.appHandle,windowId:hwnd}
 }
 
 export async function desktopComputer(action,signal,locations=cuaLocations) {
   const {method,windowId}=action
+  if (!basicComputerMethods.includes(method)) throw Error('元素操作需要配对的原生 CUA 会话。')
   if (method!=='getCapabilities' && method!=='show') return nativeWindow(action,signal)
   const provider=await findCua(locations)
   signal.throwIfAborted()
@@ -294,20 +332,15 @@ export async function desktopComputer(action,signal,locations=cuaLocations) {
         if (caps.sessionLocked!==false) { locked=true; throw Error('CUA_LOCKED') }
         if (typeof caps.permissions?.accessibility!=='boolean' ||
             typeof caps.permissions?.screenRecording!=='boolean') throw Error('CUA_STATE')
-        if (method==='getCapabilities') return {state:'ok',methods:computerMethods,native:{
+        if (method==='getCapabilities') return {state:'ok',methods:caps.permissions.accessibility?computerMethods:basicComputerMethods,native:{
           available:true,version:cuaVersion,accessibility:caps.permissions.accessibility,screenRecording:caps.permissions.screenRecording}}
         checking=true
         const before=await nativeWindow({...action,method:'prepareShow'},signal)
         if (before.state!=='ok' || !before.minimized) return before
-        // Bind the helper's opaque app handle to the verified path and exact HWND.
-        const app=await call('getApp',{selector:before.path})
-        if (!app.running || !app.appHandle) throw Error('CUA_APP')
-        const hwnd=windowId.split(':')[2]
-        const windows=await call('listWindows',{appHandle:app.appHandle})
-        if (!windows.some(w=>w.windowId===hwnd)) throw Error('CUA_WINDOW')
+        const target=await selectWindow(call,before.path,windowId)
         sent=true
-        const reply=await call('show',{appHandle:app.appHandle,windowId:hwnd})
-        if (reply.windowId!==hwnd || reply.dispatched!==true) throw Error('CUA_DISPATCH')
+        const reply=await call('show',target)
+        if (reply.windowId!==target.windowId || reply.dispatched!==true) throw Error('CUA_DISPATCH')
         const after=await nativeWindow({...action,method:'confirmShow'},signal)
         if (after.state!=='ok') return after
         return {...after,provider:'dsh-cua-windows',restored:true,foregroundChanged:reply.foregroundChanged??null}
@@ -320,7 +353,7 @@ export async function desktopComputer(action,signal,locations=cuaLocations) {
       provider.reason='unavailable'
     }
   }
-  if (method==='getCapabilities') return {state:'ok',methods:computerMethods,native:{available:false,reason:provider.reason}}
+  if (method==='getCapabilities') return {state:'ok',methods:basicComputerMethods,native:{available:false,reason:provider.reason}}
   return nativeWindow(action,signal)
 }
 
@@ -367,9 +400,130 @@ export function animationWorker(signal,log,launch=execFile,systemRoot=process.en
   }
 }
 
-function windowSession(computer,signal,animation) {
+// Only retain one native observation per pairing. The model sees a fresh
+// opaque snapshot ID, never the native handle, pipe name or the path selector.
+function accessibilitySession(signal,locations) {
+  let current, timer
+  async function clear() {
+    clearTimeout(timer)
+    const previous=current
+    current=undefined
+    if (previous) await previous.connection.close().catch(()=>{})
+  }
+  signal.addEventListener('abort',()=>{void clear()},{once:true})
+  const stale=()=>({state:'error',reason:'stale_snapshot',executed:false,
+    message:'元素快照已过期或目标已改变，请重新 getAccessibilityTree。'})
+  async function run(action,owner) {
+    const {appId,windowId,method,elementId}=action
+    const reading=method==='getAccessibilityTree'
+    if (!accessibilityMethods.includes(method) || typeof owner!=='string' || !/^[a-f0-9-]{36}$/.test(owner)) return stale()
+    clearTimeout(timer)
+    if (current && (current.owner!==owner || current.appId!==appId || current.windowId!==windowId ||
+        Date.now()>=current.expires)) await clear()
+    if (!reading && (!current || action.snapshotId!==current.id)) {
+      await clear()
+      return stale()
+    }
+    let submitted=false
+    try {
+      signal.throwIfAborted()
+      if (!current) {
+        const provider=await findCua(locations)
+        if (!provider.exe) return {state:'blocked',executed:false,reason:provider.reason,
+          message:provider.reason==='unsupported_arch'?'原生辅助功能目前仅支持 Windows x64。':
+            '未找到校验通过的原生 CUA 0.3.0-rc.5。请在 Windows 助手按 D 断开、按 N 安装后重新配对。'}
+        const connection=await openCua(provider,signal)
+        current={connection,owner,appId,windowId}
+      }
+      const session=current
+      const {call}=session.connection
+      const caps=await call('getCapabilities')
+      if (caps.sessionLocked!==false || caps.permissions?.accessibility!==true) throw Error('ACCESS_DENIED')
+      // The adapter checks account, elevation, session, PID, start time, HWND
+      // and minimized state on every call. Never forward element content to it.
+      const before=await nativeWindow({method:'inspectTreeTarget',appId,windowId},signal)
+      if (before.state!=='ok') {
+        await clear()
+        return {...before,executed:false}
+      }
+      if (!session.target) session.target=await selectWindow(call,before.path,windowId)
+      const target=session.target
+      const base={state:'ok',method,appId,windowId}
+      if (reading) {
+        const {maxElements=2000,maxDepth=25,includeMenus=false,details=true,showDiff=false}=action
+        const result=await call('getState',{...target,maxElements,maxDepth,includeMenus,details,
+          showDiff:showDiff && !!session.id && !session.clipped})
+        if (result.appHandle!==target.appHandle || result.windowId!==target.windowId ||
+            typeof result.tree!=='string' || typeof result.snapshotId!=='string' || !result.snapshotId ||
+            typeof result.truncated!=='boolean' ||
+            (result.hasUnreadableElements!==undefined && typeof result.hasUnreadableElements!=='boolean'))
+          throw Error('CUA_TREE')
+        // Only window-local tree text travels back. Omit native windows, titles
+        // of sibling windows, and private identity/authorization data.
+        let data=Buffer.from(result.tree)
+        const clipped=data.length>maxTreeBytes
+        if (clipped) {
+          const end=data.lastIndexOf(10,maxTreeBytes)
+          if (end<0) throw Error('CUA_TREE_LIMIT')
+          data=data.subarray(0,end)
+        }
+        session.clipped=clipped
+        session.nativeId=result.snapshotId
+        session.id=randomUUID()
+        session.expires=Date.now()+treeLifetime
+        return {...base,snapshotId:session.id,treeData:data,truncated:clipped||result.truncated,
+          hasUnreadableElements:result.hasUnreadableElements===true}
+      }
+      const params={...target,snapshotId:session.nativeId,elementId}
+      if (method==='performAction') {
+        const names=await call('listActions',params)
+        if (!Array.isArray(names) || !names.includes(action.action)) {
+          const offered=Array.isArray(names)?names.filter(n=>typeof n==='string' && /^[A-Za-z0-9_.]{1,129}$/.test(n)).slice(0,24):[]
+          await clear()
+          return {state:'error',reason:'unsupported_action',executed:false,
+            message:'控件不支持此动作，请重新读树。可用动作：'+(offered.join('、')||'无')}
+        }
+        params.action=action.action
+        if (action.argument!==undefined) params.argument=action.argument
+      }
+      if (method==='setValue') params.value=action.value
+      if (method==='selectText') {
+        for (const key of ['text','prefix','suffix','selectionType']) if (action[key]!==undefined) params[key]=action[key]
+      }
+      if (Date.now()>=session.expires) { await clear(); return stale() }
+      signal.throwIfAborted()
+      submitted=true
+      const reply=await call(method,params)
+      if (typeof reply.dispatched!=='boolean') throw Error('CUA_REPLY')
+      return {...base,dispatched:reply.dispatched,
+        foregroundChanged:typeof reply.foregroundChanged==='boolean'?reply.foregroundChanged:null}
+    } catch (err) {
+      await clear()
+      signal.throwIfAborted()
+      const code=err.message
+      const reasons={
+        STALE_SNAPSHOT:'元素快照已失效',ELEMENT_NOT_FOUND:'控件已消失',ELEMENT_NOT_AVAILABLE:'控件暂不可用',
+        WINDOW_NOT_FOUND:'目标窗口已关闭',CUA_WINDOW:'窗口不属于已授权的应用',CUA_APP:'应用已退出',
+        UNSUPPORTED:'控件不支持该操作',INVALID_ARGUMENT:'控件参数无效',INVALID_PARAMS:'控件参数无效',
+        ACCESS_DENIED:'请检查桌面解锁状态及原生辅助功能权限',TIMEOUT:'原生组件响应超时',
+        CUA_TREE_LIMIT:'控件文本超过限制，请降低节点数或关闭 details'
+      }
+      const detail=Object.hasOwn(reasons,code)?reasons[code]+' ('+code+')':'未能确认原生辅助功能响应'
+      return {state:'error',reason:'native_accessibility',...(!submitted && {executed:false}),
+        message:detail+'。'+(submitted?'未重试，请先核对窗口结果。':'')+'请重新 getAccessibilityTree。'}
+    } finally {
+      if (current) {
+        timer=setTimeout(()=>{void clear()},Math.max(0,current.expires-Date.now()))
+        timer.unref()
+      }
+    }
+  }
+  return {clear,run}
+}
+
+function windowSession(computer,signal,animation,trees) {
   let frame
-  return async (args,owner)=>{
+  return async (args,owner,treeOwner)=>{
     const action = computerAction(args)
     const {method,appId,windowId} = action
     if (pointerMethods.includes(method)) {
@@ -379,9 +533,15 @@ function windowSession(computer,signal,animation) {
       Object.assign(action,{width:frame.width,height:frame.height})
     }
     if (windowId) frame = undefined
+    const accessibility=accessibilityMethods.includes(method)
+    if (!accessibility && method!=='getCapabilities') await trees.clear()
     if (owner && (windowId || method==='getWindows')) await animation?.hold(owner,action).catch(()=>{})
-    const result = await computer(action,signal)
+    const result = accessibility ? await trees.run(action,treeOwner) : await computer(action,signal)
     signal.throwIfAborted()
+    if (accessibility) {
+      const {treeData,...meta}=result
+      return encode(meta,treeData)
+    }
     if (result.state!=='ok') return encode({state:'error',message:result.message || '无法完成窗口操作。'})
     if (method!=='screenshot') return encode(result)
     const {width,height,png} = result
@@ -392,12 +552,13 @@ function windowSession(computer,signal,animation) {
 }
 
 export async function serveDesktop(socket, { inspect = desktopState, run = handle, sandbox = localSandbox,
-  computer = desktopComputer, sandboxIssue, log = () => {}, animator } = {}) {
+  computer = desktopComputer, sandboxIssue, log = () => {}, animator, nativeLocations=cuaLocations } = {}) {
   const stop = new AbortController()
   socket.once('close',()=>stop.abort())
   socket.once('end',()=>stop.abort())
   const animation=animator ?? (computer===desktopComputer ? animationWorker(stop.signal,log) : undefined)
-  const windows = windowSession(computer,stop.signal,animation)
+  const trees=accessibilitySession(stop.signal,nativeLocations)
+  const windows = windowSession(computer,stop.signal,animation,trees)
   let project, paired
   for await (const {meta, data} of packets(socket)) {
     if (socket.destroyed) break
@@ -428,6 +589,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
         const message = changed ? '环境阻塞。当前账户、令牌或会话已改变，请重新配对。' :
           desktopBlock(status, op === 'computer_use' || op === 'open' || meta.interactive !== false)
         if (message) {
+          await trees.clear()
           log(message)
           writePacket(socket, encode({state:'blocked',reason:'desktop_unavailable',message,executed:false}))
           if (op === 'open' || changed) {
@@ -445,7 +607,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           paired = {sessionId,user,integrity:status.integrity}
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
-            cueProtocol:1,computerProtocol:2,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
+            cueProtocol:1,computerProtocol:3,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
             computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
@@ -454,7 +616,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
       if (op === 'computer_use') {
         const action = computerAction(meta.action)
         log('Computer Use · ' + action.method + ' · ' + project)
-        result = await windows(action,owner ?? 'legacy')
+        result = await windows(action,owner ?? 'legacy',meta.action.treeOwner)
       }
       if (op === 'workspaceExec') {
         acl = await sandbox()

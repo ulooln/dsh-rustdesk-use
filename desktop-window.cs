@@ -311,6 +311,11 @@ public static class DshWindow {
         public static string Label(Action a) {
             switch (a.method) {
                 case "screenshot": return "窗口截图";
+                case "getAccessibilityTree": return "读取辅助功能树";
+                case "invoke": return "触发控件";
+                case "setValue": return "设置控件值";
+                case "selectText": return "选择文字";
+                case "performAction": return "操作控件";
                 case "show": return "还原窗口";
                 case "activate": return "激活窗口";
                 case "pressKey": return "按键";
@@ -1182,7 +1187,8 @@ public static class DshWindow {
         if (a.method=="getApps" || a.method=="getWindows") return Discover(a);
         IntPtr h = new IntPtr(Int64.Parse(a.windowId.Split(':')[2]));
         if (a.method=="show" || a.method=="prepareShow" || a.method=="confirmShow") return Show(a,h);
-        Verify(a,h);
+        var verified = Verify(a,h);
+        if (a.method=="inspectTreeTarget") return new { state="ok", path=verified.path };
         if (a.method=="screenshot") return Capture(a,h,Bounds(h));
         if (a.method=="activate" && GetForegroundWindow()!=h) {
             SetForegroundWindow(h);

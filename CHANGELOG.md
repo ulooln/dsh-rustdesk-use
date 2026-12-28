@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.2.3-beta.2
+
+- `vm_computer_use` 复用 Windows 原生 CUA 0.3.0-rc.5，新增 `getAccessibilityTree`、`invoke`、`setValue`、`selectText` 和 `performAction`。
+- 通过现有应用授权操作选定窗口。树快照限当前对话、配对和窗口，最长两分钟。支持限制节点数和深度、请求差异及查看截断或不可读标记。
+- 更新插件和桌面助手后重新配对。已有原生组件可直接复用。缺少组件时保留窗口还原、截图和已授权的键鼠操作。
+
 ## v0.2.3-beta.1
 
 - `vm_computer_use` 新增 `getCapabilities` 和 `show`。还原最小化窗口后复核窗口身份和状态，前台激活仍使用 `activate`。

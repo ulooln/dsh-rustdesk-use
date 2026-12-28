@@ -89,11 +89,11 @@ exit $LASTEXITCODE
 - 在安装版助手上检查 `workspaceSandbox`，选择「工作区操作」，分别测试工作区内写入成功、区外写入被拒绝。模拟断网、包摘要错误和已有冲突文件时，检查失败原因和原文件保留情况。
 - 搜索 50、100 个匹配项应分别在第一页、第二页结束。核对空查询、二进制文件和不存在的任务 ID 的中文错误。检查 `Write-Error` 的即时结果和任务记录查询均保留错误描述及原退出码。
 
-## 验证原生 CUA 与窗口还原
+## 验证原生 CUA、窗口还原与元素操作
 
-Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目录（包含 `cua-helper.json`）。在普通账户的已解锁测试桌面上运行 `node --test test/desktop.test.mjs`。可选实测会编译并短暂显示两个专用测试窗口，经本机回环配对通道分别验证原生和 Win32 还原、焦点、应用授权与重复调用。不会发送按键或抓取桌面。未指定组件目录时跳过此项。
+Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目录（包含 `cua-helper.json`）。在普通账户的已解锁测试桌面上运行 `node --test test/desktop.test.mjs`。可选实测会编译并短暂显示两个专用测试窗口，经本机回环配对通道分别验证原生和 Win32 还原、焦点、应用授权与重复调用。还原后会在测试窗口中加入输入框、按钮和复选框，核对树的截断和快照替换、文本修改与选择、按钮触发、复选框切换、中文参数、另一窗口保持原状以及不受支持的动作被拒。不会发送按键或抓取桌面。未指定组件目录时跳过此项。
 
-跨机测试请在 Linux dsh Web 重新加载插件，通过 RustDesk 连接并配对 Windows 助手。核对 `getCapabilities`、`getApps`、`getWindows` 和 `show` 返回的窗口标识、最小化状态与实际提供方。旧助手应提示更新，不能发出还原动作。锁屏后新请求应被拒绝。
+跨机测试请在 Linux dsh Web 重新加载插件，通过 RustDesk 连接并配对 Windows 助手。核对 `getCapabilities`、`getApps`、`getWindows` 和 `show` 返回的窗口标识、最小化状态与实际提供方。0.2.3-beta.1 应保留窗口还原并提示更新后再使用元素操作。锁屏后新请求应被拒绝。
 
 ## 验证 Computer Use 授权卡
 
@@ -103,6 +103,7 @@ Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目�
 | --- | --- | --- |
 | `getApps` | `not_required` | `not_required` |
 | 首次 `getWindows`，允许该应用 | `approved_now` | `not_required` |
+| `getAccessibilityTree` 及元素操作 | `reused` | `not_required` |
 | `screenshot` | `reused` | `not_required` |
 | 首次 `scroll`，允许系统键鼠 | `reused` | `approved_now` |
 | 重新截图后再滚动 | `reused` | `reused` |

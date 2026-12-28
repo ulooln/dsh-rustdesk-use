@@ -109,6 +109,107 @@ test('capabilities are scoped to the plugin and older pairings never receive uns
   await assert.rejects(call('getCapabilities'),/能力响应无效/)
 })
 
+test('accessibility actions accept only typed native fields and bounded JSON',()=>{
+  const common={...target,snapshotId:randomUUID(),elementId:'42/123'}
+  const tree={...target,method:'getAccessibilityTree',details:true,includeMenus:false,showDiff:true,maxDepth:7,maxElements:150}
+  assert.deepEqual(computerAction({...tree,selector:'other',appHandle:'private',treeOwner:'forged'}),tree)
+  for (const [key,value] of [['maxDepth',0],['maxDepth',101],['maxElements',10001],['maxElements',1.5],['details','true'],['showDiff',null]])
+    assert.throws(()=>computerAction({...tree,[key]:value}),new RegExp(key))
+  for (const value of ['',false,0,1.5,'Hello\n测试']) {
+    const action={...common,method:'setValue',value}
+    assert.deepEqual(computerAction({...action,text:'ignored',useSystemInput:true}),action)
+  }
+  const perform={...common,method:'performAction',action:'RangeValue.SetValue',argument:{value:1}}
+  assert.deepEqual(computerAction({...perform,methodName:'shell',selector:'untrusted'}),perform)
+  const select={...common,method:'selectText',text:'word',selectionType:'cursor_before',prefix:'',suffix:'!'}
+  assert.deepEqual(computerAction(select),select)
+  for (const args of [{method:'invoke',elementId:''},{method:'invoke',snapshotId:'old'},
+    {method:'setValue'},{method:'setValue',value:NaN},{method:'setValue',value:'x'.repeat(16385)},
+    {method:'selectText',text:''},{...select,selectionType:'invalid'},
+    {...perform,action:'show'},{...perform,action:'Open.File.run'},{...perform,argument:JSON.parse('{"__proto__":1}')},
+    {...perform,argument:JSON.parse('[[[[[[[[[0]]]]]]]]]')}])
+    assert.throws(()=>computerAction({...common,...args}),/参数无效/)
+})
+
+test('tree snapshots belong to one window, caller and pairing, and never authorize pointer input',async()=>{
+  const {call,scope,discover,prompts}=harness()
+  scope.desktop.machine={computerProtocol:3}
+  const send=scope.send,owners=[]
+  scope.send=async action=>{
+    const {appId,windowId,method,treeOwner}=action
+    if (method==='getAccessibilityTree') {
+      owners.push(treeOwner)
+      return {meta:{method,appId,windowId,state:'ok',snapshotId:randomUUID(),truncated:true,hasUnreadableElements:true,
+        appHandle:'private',windows:[{title:'private'}]},data:Buffer.from('- [42/123] Button "示例"')}
+    }
+    if (method==='invoke') {
+      assert.equal(treeOwner,owners.at(-1))
+      return {meta:{method,appId,windowId,state:'ok',dispatched:false}}
+    }
+    return send(action)
+  }
+  const observe=()=>call('getAccessibilityTree')
+  const invoke=shot=>call('invoke',{snapshotId:shot.snapshotId,elementId:'42/123'})
+  await assert.rejects(observe(),/getApps/)
+  await discover()
+  const first=await observe()
+  assert.equal(first.truncated,true)
+  assert.equal(first.hasUnreadableElements,true)
+  assert.doesNotMatch(JSON.stringify(first),/private|treeOwner/)
+  assert.match(first.tree,/示例/)
+  assert.equal((await invoke(first)).dispatched,false)
+  await assert.rejects(call('click',{snapshotId:first.snapshotId,x:0,y:0}),/重新/)
+  const second=await observe()
+  await assert.rejects(invoke(first),/快照/)
+  const shot=await call('screenshot')
+  await assert.rejects(invoke(shot),/快照/)
+  await assert.rejects(invoke(second),/快照/)
+  const third=await observe()
+  scope.exec.agent=caller()
+  await discover()
+  await assert.rejects(invoke(third),/快照/)
+  const other=await observe()
+  assert.notEqual(owners.at(-1),owners[0])
+  scope.desktop={machine:{computerProtocol:3}}
+  await discover()
+  await assert.rejects(invoke(other),/快照/)
+  assert.ok(prompts.every(p=>p.id===appQuestion))
+})
+
+test('expired native observations cannot dispatch an action or request a keyboard grant',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:1234})
+  const {scope,call,discover,prompts}=harness()
+  scope.desktop.machine={computerProtocol:3}
+  await discover()
+  let sends=0
+  scope.send=async()=>{
+    sends++
+    return {meta:{method:'getAccessibilityTree',...target,state:'ok',snapshotId:randomUUID(),
+      truncated:false,hasUnreadableElements:false},data:Buffer.from('- [42/123] Button')}
+  }
+  const {snapshotId}=await call('getAccessibilityTree')
+  t.mock.timers.tick(120001)
+  await assert.rejects(call('invoke',{snapshotId,elementId:'42/123'}),/快照/)
+  assert.equal(sends,1)
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion])
+})
+
+test('older helpers, absent components and malformed tree replies do not yield element handles',async()=>{
+  const {call,scope,discover}=harness()
+  scope.desktop.machine={computerProtocol:2}
+  assert.equal((await call('getAccessibilityTree')).reason,'helper_update_required')
+  scope.desktop.machine.computerProtocol=3
+  await discover()
+  scope.send=async()=>({meta:{state:'ok',methods:['getCapabilities','show','invoke'],native:{available:false,reason:'not_installed'}}})
+  assert.deepEqual((await call('getCapabilities')).methods,['getCapabilities','show'])
+  const meta={state:'ok',...target,method:'getAccessibilityTree',snapshotId:randomUUID(),truncated:false,hasUnreadableElements:false}
+  scope.send=async()=>({meta:{...meta,windowId:'9:8:7'},data:Buffer.from('secret')})
+  await assert.rejects(call('getAccessibilityTree'),/不匹配/)
+  scope.send=async()=>({meta,data:Buffer.alloc(256*1024+1)})
+  await assert.rejects(call('getAccessibilityTree'),/响应无效/)
+  await assert.rejects(call('invoke',{snapshotId:meta.snapshotId,elementId:'42/123'}),/快照/)
+})
+
 test('show is app-scoped, refuses a different window and invalidates any previous frame',async()=>{
   const {scope,call,prompts}=harness()
   await assert.rejects(call('show'),/getApps/)
@@ -129,7 +230,8 @@ test('show is app-scoped, refuses a different window and invalidates any previou
   await assert.rejects(call('click',{snapshotId,x:1,y:1}),/重新/)
   scope.send=async()=>({meta:{state:'ok',windowId:'1:2:3',provider:'win32',restored:true,minimized:false}})
   await assert.rejects(call('show'),/无法确认/)
-  for(const method of ['confirmShow','prepareShow','invoke','launchApp'])assert.throws(()=>computerAction({...target,method}),/method/)
+  assert.throws(()=>computerAction({...target,method:'invoke'}),/snapshotId/)
+  for(const method of ['confirmShow','prepareShow','inspectTreeTarget','getState','launchApp'])assert.throws(()=>computerAction({...target,method}),/method/)
 })
 
 test('scroll requires a snapshot, both pixel coordinates and a nonzero line count',async()=>{

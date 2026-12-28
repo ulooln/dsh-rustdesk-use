@@ -140,9 +140,28 @@ export function newerHelper(candidate, current) {
 
 // Shared validation. Only these fields can reach the fixed Windows adapter.
 export const legacyComputerMethods = ['getApps','getWindows','activate','screenshot','mouseMove','click','scroll','drag','pressKey','typeText']
-export const computerMethods = ['getCapabilities',...legacyComputerMethods,'show']
+export const basicComputerMethods = ['getCapabilities',...legacyComputerMethods,'show']
+export const elementMethods = ['invoke','setValue','selectText','performAction']
+export const accessibilityMethods = ['getAccessibilityTree',...elementMethods]
+export const computerMethods = [...basicComputerMethods,...accessibilityMethods]
+export const maxTreeBytes = 256*1024
+export const treeLifetime = 120000
 export const pointerMethods = ['mouseMove','click','scroll','drag']
 export const inputMethods = [...pointerMethods,'pressKey','typeText']
+
+// Only JSON values may enter native action arguments. Keep their cost bounded,
+// including deeply nested values that would otherwise exhaust serialization.
+function nativeValue(value,depth=0) {
+  if (depth>8) return false
+  if (typeof value==='string') return value.length<=16384 && value.isWellFormed() && !value.includes('\0')
+  if (typeof value==='boolean' || value===null || Number.isFinite(value)) return true
+  if (!value || typeof value!=='object') return false
+  if (Array.isArray(value)) return value.length<=256 && value.every(item=>nativeValue(item,depth+1))
+  if (![Object.prototype,null].includes(Object.getPrototypeOf(value))) return false
+  const keys=Object.keys(value)
+  return keys.length<=64 && keys.every(key=>key.length<=128 && !['__proto__','prototype','constructor'].includes(key) &&
+    nativeValue(key,depth+1) && nativeValue(value[key],depth+1))
+}
 
 export function computerAction(args) {
   const method = args?.method
@@ -157,6 +176,42 @@ export function computerAction(args) {
   token('appId',/^[a-f0-9]{24}$/)
   if (method === 'getWindows') return action
   token('windowId',/^\d{1,10}:\d{1,20}:\d{1,20}$/)
+  if (method==='getAccessibilityTree') {
+    for (const [key,limit] of [['maxElements',10000],['maxDepth',100]]) {
+      if (args[key]===undefined) continue
+      need(Number.isInteger(args[key]) && args[key]>=1 && args[key]<=limit,key)
+      action[key]=args[key]
+    }
+    for (const key of ['details','includeMenus','showDiff']) {
+      if (args[key]===undefined) continue
+      need(typeof args[key]==='boolean',key)
+      action[key]=args[key]
+    }
+    return action
+  }
+  if (elementMethods.includes(method)) {
+    token('snapshotId',/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/)
+    token('elementId',/^[^\s\x00-\x1f\x7f\[\]]{1,1024}$/u)
+    if (method==='performAction') token('action',/^[A-Za-z][A-Za-z0-9_]{0,63}\.[A-Za-z][A-Za-z0-9_]{0,63}$/)
+    if (method==='setValue' || (method==='performAction' && args.argument!==undefined)) {
+      const key=method==='setValue'?'value':'argument'
+      need(nativeValue(args[key]) && Buffer.byteLength(JSON.stringify(args[key]))<=32768,key)
+      action[key]=args[key]
+    }
+    if (method==='selectText') {
+      for (const key of ['text','prefix','suffix']) {
+        if (key!=='text' && args[key]===undefined) continue
+        const value=args[key]
+        need(typeof value==='string' && (key!=='text'||value.length>0) && nativeValue(value),key)
+        action[key]=value
+      }
+      if (args.selectionType!==undefined) {
+        need(['text','cursor_before','cursor_after'].includes(args.selectionType),'selectionType')
+        action.selectionType=args.selectionType
+      }
+    }
+    return action
+  }
   if (pointerMethods.includes(method)) {
     token('snapshotId',/^[a-f0-9-]{36}$/)
     for (const k of method === 'drag' ? ['x','y','toX','toY'] : ['x','y']) {
