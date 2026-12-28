@@ -240,6 +240,82 @@ function frames(stream) {
   }
 }
 
+// The provider has already resolved this request against a specific window.
+// See dsh-cua native-client.ts. A prepare frame is not the result. A waiting
+// frame gets exactly one dispatch, never a second copy of the input request.
+export async function preparedRequest(exchange,read,request,observe) {
+  const frame=await exchange(observe?{...request,prepare:true}:request)
+  if (frame.type!=='prepare') return frame
+  if (!observe || frame.requestId!==request.id || typeof frame.wait!=='boolean') throw Error('CUA_REPLY')
+  try {
+    const painting=Promise.resolve(observe(frame.pointer,frame.wait)).catch(()=>{})
+    if (frame.wait) await painting
+  } catch { /* Rendering is optional and must not cause a replay. */ }
+  return frame.wait ? exchange({type:'dispatch',id:request.id}) : read()
+}
+
+const pointHint=Symbol('point hint')
+const inside=(x,y,r)=>r && Number.isFinite(x) && Number.isFinite(y) && x>=0 && y>=0 && x<r.width && y<r.height
+function matchesBounds(a,b) {
+  return a && b && ['x','y','width','height'].every(k=>Number.isSafeInteger(a[k]) && a[k]===b[k])
+}
+
+// The provider uses visible-frame pixels on Windows 11, while PrintWindow
+// uses GetWindowRect. Keep positions relative to the latter for the renderer.
+export function pointerHint(action,point,outer) {
+  const {width,height}=outer
+  const {x,y}=point
+  if (!inside(x,y,outer)) return
+  const hint={width,height,x:Math.floor(x),y:Math.floor(y)}
+  if (action.method==='drag') {
+    if (!inside(point.toX,point.toY,outer)) return
+    Object.assign(hint,{toX:Math.floor(point.toX),toY:Math.floor(point.toY)})
+  }
+  return hint
+}
+
+function mousePreview(action,params,held=false) {
+  if (!action[pointHint] || !pointerMethods.includes(action.method)) return
+  return (point,wait)=>{
+    // Only display the exact point verified by inputPosition, including
+    // both ends of a drag. The model cannot submit a second visual target.
+    if (!point || point.x!==(params.x??params.fromX) || point.y!==(params.y??params.fromY)) return
+    if (action.method==='drag' && (point.gesture?.toX!==params.toX || point.gesture?.toY!==params.toY)) return
+    const hint=pointerHint(action,action,action)
+    return action[pointHint](hint && {...hint,held},wait)
+  }
+}
+
+// selectText can have a prepare frame without a pointer. Only the final
+// bounds field on the selected snapshot's own row may supply its center.
+// Do not retain the tree, or echo names, values or element IDs to the painter.
+export function elementGeometry(tree,bounds,{outer,visible}) {
+  if (!matchesBounds(bounds,outer) && !matchesBounds(bounds,visible)) return
+  const centers=new Map()
+  for (const line of tree.split('\n')) {
+    const row=/^ *- \[([^\]]{1,256})\] .* bounds=\[([-+\deE.,]{7,128})\]$/.exec(line)
+    if (!row) continue
+    const numbers=row[2].split(',')
+    if (numbers.length!==4 || numbers.some(v=>!v || !Number.isFinite(Number(v)))) continue
+    const [left,top,w,h]=numbers.map(Number)
+    const x=left+w/2-bounds.x,y=top+h/2-bounds.y
+    if (w>0 && h>0 && inside(x,y,bounds)) centers.set(row[1],centers.has(row[1])?null:{x,y})
+  }
+  return {centers,width:outer.width,height:outer.height,dx:bounds.x-outer.x,dy:bounds.y-outer.y,
+    nativeWidth:bounds.width,nativeHeight:bounds.height}
+}
+
+export function elementHint(action,geometry,before,point) {
+  const {outer,visible}=before
+  if (!geometry || geometry.width!==outer.width || geometry.height!==outer.height) return
+  const {dx,dy,nativeWidth:width,nativeHeight:height}=geometry
+  const box={x:outer.x+dx,y:outer.y+dy,width,height}
+  if (!matchesBounds(box,outer) && !matchesBounds(box,visible)) return
+  const center=point??geometry.centers.get(action.elementId)
+  if (!center || !inside(center.x,center.y,box)) return
+  return pointerHint(action,{x:center.x+dx,y:center.y+dy},outer)
+}
+
 // The native provider owns snapshot references on its agent pipe. A tree and
 // its element operations share this connection, with a fresh deadline per RPC.
 async function openCua({dir,exe,runtimeKey},signal) {
@@ -291,9 +367,9 @@ async function openCua({dir,exe,runtimeKey},signal) {
     const ready=await exchange({type:'hello',protocol:1,runtimeKey,config})
     if (ready.type!=='ready'||ready.protocol!==1||ready.runtimeKey!==runtimeKey||ready.instanceId!==started.instanceId)
       throw Error('CUA_INSTANCE')
-    const call=async (method,params={})=>{
+    const call=async (method,params={},observe)=>{
       const id=randomUUID()
-      const reply=await exchange({id,method,params})
+      const reply=await preparedRequest(exchange,()=>bounded(read),{id,method,params},observe)
       if (reply.id!==id) throw Error('CUA_REPLY')
       if (reply.error) {
         // Do not relay native error text, which may contain user values.
@@ -375,7 +451,7 @@ export function messageParams(action,before,bounds) {
   if (!['mouseMove','click','drag'].includes(method) || action.useSystemInput===true) throw Error('CUA_ROUTE')
   const {outer,visible}=before
   if (action.frameAumid!==before.aumid || action.width!==outer.width || action.height!==outer.height ||
-      ![outer,visible].some(r=>r && ['x','y','width','height'].every(k=>Number.isSafeInteger(bounds?.[k]) && r[k]===bounds[k])))
+      ![outer,visible].some(r=>matchesBounds(bounds,r)))
     throw Error('CUA_FRAME')
   function point(x,y) {
     const px=x+outer.x-bounds.x, py=y+outer.y-bounds.y
@@ -558,7 +634,7 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
         assertLive()
         if (event && down) session.nativeHeld=true
         submitted=true
-        reply=await call(method,{...target,...params})
+        reply=await call(method,{...target,...params},mousePreview(action,params,held.some(i=>i.method==='toggleMouse')))
         if (move && !system && (reply.hoverRoute!=='window-message' || reply.systemPointerMoved!==false)) throw Error('CUA_REPLY')
         if (event) {
           const native=await call('getHeldInputs')
@@ -571,7 +647,9 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
       }
       assertLive()
       if (typeof reply.dispatched!=='boolean' || (event && !reply.dispatched)) throw Error('CUA_REPLY')
-      if (move && !system) session.position=reply.dispatched?before.outer:undefined
+      if (move && !system) session.position=reply.dispatched?pointerHint(action,action,before.outer):undefined
+      if (method==='toggleMouse' && !system && session.position)
+        action[pointHint]?.(session.position,false)
       if (event) {
         if (down) {
           if (!session.held.length) session.until=Date.now()+timeout
@@ -644,7 +722,7 @@ async function windowMessage(action,signal,locations) {
         await action[checkActivity]?.()
         signal.throwIfAborted()
         submitted=true
-        reply=await call(method,{...target,...params})
+        reply=await call(method,{...target,...params},mousePreview(action,params))
       }
       if (typeof reply.dispatched!=='boolean' || (method==='mouseMove' &&
           (reply.hoverRoute!=='window-message' || reply.systemPointerMoved!==false))) throw Error('CUA_REPLY')
@@ -859,9 +937,17 @@ export async function desktopComputer(action,signal,locations=cuaLocations,catal
 
 // Same ownership and clear protocol as dsh-cua-animations, transported over
 // the existing pairing. The renderer receives no keystrokes, text or pixels.
-export function animationWorker(signal,log,launch=execFile,systemRoot=process.env.SystemRoot) {
-  let child
+export function animationWorker(signal,log,launch=spawn,systemRoot=process.env.SystemRoot) {
+  let child,pending,serial=0
+  function settle() {
+    if (pending) {
+      clearTimeout(pending.timer)
+      pending.resolve()
+      pending=undefined
+    }
+  }
   function close() {
+    settle()
     if (!child) return
     const previous=child
     child=undefined
@@ -882,19 +968,40 @@ export function animationWorker(signal,log,launch=execFile,systemRoot=process.en
         if (signal.aborted) return
         const shell=join(systemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe')
         const current=launch(shell,['-NoProfile','-NonInteractive','-STA','-Command',windowLoader+'[DshWindow]::Animate()'],
-          {windowsHide:true,maxBuffer:65536},()=>{
-            if (child===current) {
-              child=undefined
-              if (!signal.aborted) log('窗口高亮已停止，下次操作将重新启动。')
-            }
+          {windowsHide:true,stdio:['pipe','pipe','ignore']})
+        const stopped=()=>{
+          if (child===current) {
+            child=undefined
+            settle()
+            if (!signal.aborted) log('窗口高亮已停止，下次操作将重新启动。')
+          }
+        }
+        current.once('error',stopped)
+        current.once('close',stopped)
+        current.stdin.on('error',settle)
+        if (current.stdout) {
+          const lines=createInterface({input:current.stdout,crlfDelay:Infinity})
+          lines.on('error',settle)
+          lines.on('line',line=>{
+            if (current===child && pending && line===String(pending.ticket)) settle()
           })
-        current.stdin.on('error',()=>{})
+        }
         child=current
         send({code})
       }
       if (!action.windowId) return // Pre-warm on authorized window selection.
-      const {method,appId,windowId,x,y,toX,toY,button,count,lines,direction}=action
-      send({owner,method,appId,windowId,x,y,toX,toY,button,count,lines,direction})
+      const {method,appId,windowId,x,y,toX,toY,button,count,lines,direction,useSystemInput}=action
+      send({owner,method,appId,windowId,x,y,toX,toY,button,count,lines,direction,useSystemInput})
+    },
+    point(owner,{method,appId,windowId,direction,count,holdMs,useSystemInput},{x,y,toX,toY,width,height,held},wait) {
+      if (!child || signal.aborted || child.stdin.destroyed) return
+      settle()
+      const ticket=wait && !useSystemInput ? ++serial : 0
+      // Native input waits at most 2 s. Fail open for visual feedback only.
+      // Never delay a release, wait on a non-waiting frame, or write user data.
+      const ready=ticket ? new Promise(resolve=>{ pending={resolve,ticket,timer:setTimeout(settle,850)} }) : undefined
+      send({point:true,owner,appId,windowId,method,direction,count,holdMs,useSystemInput,x,y,toX,toY,width,height,held,ticket})
+      return ready
     },
     control(owner,method) { send({owner,method}) }
   }
@@ -941,7 +1048,7 @@ function accessibilitySession(signal,locations) {
       if (caps.sessionLocked!==false || caps.permissions?.accessibility!==true) throw Error('ACCESS_DENIED')
       // The adapter checks account, elevation, session, PID, start time, HWND
       // and minimized state on every call. Never forward element content to it.
-      const before=await nativeWindow({method:reading?'inspectMessageTarget':'inspectTreeTarget',appId,windowId},signal)
+      const before=await nativeWindow({method:'inspectMessageTarget',appId,windowId},signal)
       if (before.state!=='ok') {
         await clear()
         return {...before,executed:false}
@@ -974,6 +1081,8 @@ function accessibilitySession(signal,locations) {
           data=data.subarray(0,end)
         }
         session.clipped=clipped
+        session.geometry=elementGeometry(data.toString('utf8'),
+          result.windows?.find(w=>w.windowId===target.windowId)?.bounds,before)
         session.nativeId=result.snapshotId
         session.id=randomUUID()
         session.expires=Date.now()+treeLifetime
@@ -1001,7 +1110,9 @@ function accessibilitySession(signal,locations) {
       if (Date.now()>=session.expires) { await clear(); return stale() }
       signal.throwIfAborted()
       submitted=true
-      const reply=await call(method,params)
+      const preview=action[pointHint] && ((point,wait)=>
+        action[pointHint](elementHint(action,session.geometry,before,point),wait))
+      const reply=await call(method,params,preview)
       if (typeof reply.dispatched!=='boolean') throw Error('CUA_REPLY')
       return {...base,dispatched:reply.dispatched,
         foregroundChanged:typeof reply.foregroundChanged==='boolean'?reply.foregroundChanged:null}
@@ -1196,6 +1307,16 @@ function windowSession(computer,signal,animation,trees,locations,inputs,activity
     const accessibility=accessibilityMethods.includes(method)
     if (!accessibility && method!=='getCapabilities') await trees.clear()
     if (owner && (windowId || method==='getWindows')) await animation?.hold(owner,action).catch(()=>{})
+    if (owner && windowId && animation?.point) {
+      action[pointHint]=(hint,wait)=>{
+        if (signal.aborted) return
+        try {
+          if (!hint) return animation.control?.(owner,'unpoint')
+          return Promise.resolve(animation.point(owner,action,hint,wait)).catch(()=>{})
+        }
+        catch { /* A visual failure never changes input handling. */ }
+      }
+    }
     const block=inputBlock(action,true)
     if (block) await inputs.clear()
     const result = block ?? await activity.run(action,inputOwner,async()=>await inputs.dispatch(action,inputOwner,owner) ??
@@ -1206,6 +1327,7 @@ function windowSession(computer,signal,animation,trees,locations,inputs,activity
     if (result.state!=='ok') {
       await inputs.clear()
       if (result.reason==='window_activity' || result.reason==='activity_unavailable') await trees.clear()
+      if (windowId) { try { animation?.control?.(owner,'unpoint') } catch {} }
     }
     if (accessibility) {
       const {treeData,geometry,...meta}=result

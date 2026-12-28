@@ -17,7 +17,7 @@ Windows 助手可复用 [@deepseek-ai/dsh-cua-windows 0.3.0-rc.5](https://www.np
 
 - [cua](https://github.com/deepseek-ai/deepseek-harness/tree/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/computer-use/cua/src) 的 `application-access.ts`、`system-input.ts`、`locales.ts` 和 `client/ApplicationApproval.tsx` 提供授权问题、记住选择及系统输入的交互约定。插件使用宿主现有的审批卡，远程应用权限独立保存。
 - [cua-windows 的 Input.cs](https://github.com/deepseek-ai/deepseek-harness/blob/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/computer-use/cua-windows/native/entry/Input.cs) 提供窗口按键投递和修饰键处理逻辑。助手适配了已有窗口的接收控件校验，省略会改变焦点的 `SetFocus`。
-- [cua-animations](https://github.com/deepseek-ai/deepseek-harness/tree/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/computer-use/cua-animations) 的 `src/index.ts`、`Presence.cs`、`Win32.cs`、`WindowFeedback.cs` 提供轮次清理、持有者、淡出及窗口定位逻辑。Windows 端适配为 PowerShell 5.1 可编译的 C#，使用现有的透明图层和光标保护，不分发上游桌面程序。
+- [cua-animations](https://github.com/deepseek-ai/deepseek-harness/tree/a27af8b2726eccfcbdbffc1c79b5100248bb81bc/packages/computer-use/cua-animations) 的 `src/index.ts`、`Presence.cs`、`Win32.cs`、`WindowFeedback.cs`、`PointerMotion.cs` 提供轮次清理、持有者、淡出、窗口层级和指针移动曲线。动画握手参照 `cua/src/native-client.ts` 和 `cua-windows/native/entry/OperationPrepare.cs`。Windows 端适配为 PowerShell 5.1 可编译的 C#，使用现有的透明图层和光标保护，不分发上游桌面程序。
 
 ```text
 MIT License

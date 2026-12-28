@@ -62,7 +62,42 @@ public static class CueTest {
             Require(trace.log.Trim()==expected,mode+" handoff: "+trace.log);
         }
     }
+    static void CheckVirtualPointer() {
+        var track=new DshWindow.PointerTrack();
+        var move=new DshWindow.Action {owner="turn",windowId="win",method="mouseMove",x=24,y=30,width=400,height=200};
+        track.Start(move,0);
+        Require(track.At(5000).tip==new Point(24,30),"idle pointer must stay at the last tip");
+        var click=new DshWindow.Action {owner="turn",windowId="win",method="click",x=344,y=30,width=400,height=200,count=2};
+        track.Start(click,5000);
+        Require(track.At(5000).tip.X==24 && track.At(5140).tip.X>24 && track.At(5140).tip.X<344,"discontinuous move");
+        Require(track.At(5400).tip.X==344 && track.At(5454).press==1 && track.At(5664).press==1,"double press");
+        var drag=new DshWindow.Action {owner="turn",windowId="win",method="drag",x=344,y=30,toX=24,toY=100,width=400,height=200};
+        track.Start(drag,6000);
+        var middle=track.At(6280);
+        Require(middle.tip.Y>30 && middle.tip.Y<100 && middle.press==1 && middle.tilt<0,"drag travel");
+        Require(track.At(6700).tip==new Point(24,100) && track.At(6700).press==0,"drag release");
+        track.Start(new DshWindow.Action {owner="turn",windowId="win",method="toggleMouse",direction="down",x=24,y=100,width=400,height=200},7000);
+        move.held=true;
+        track.Start(move,7200);
+        Require(track.At(7300).press==1 && track.At(22500).press==0,"held drag and watchdog");
+        click.owner="other";
+        track.Start(click,24000);
+        Require(track.At(24000).tip.X==344,"new caller inherited the previous location");
+        foreach(float scale in new [] {1f,1.25f,1.5f,2f}) {
+            int r=DshWindow.Cue.Pixels(scale,DshWindow.Cue.Radius);
+            using (var b=new Bitmap(2*r,2*r)) {
+                using (var g=Graphics.FromImage(b)) DshWindow.PointerTrack.Paint(g,middle,scale,false);
+                Require(Ink(b)>20 && b.GetPixel(r-8,r).A>0,"virtual cursor must include its arrow and glow");
+                using (var g=Graphics.FromImage(b)) {
+                    g.Clear(Color.Transparent);
+                    DshWindow.PointerTrack.Paint(g,middle,scale,true);
+                }
+                Require(Ink(b)==0,"native system hold must not paint a second arrow");
+            }
+        }
+    }
     public static void Run() {
+        CheckVirtualPointer();
         foreach (var mode in new [] {"normal","disconnect","timeout","custom"})
             Handoff(mode,"prepare hide draw remove restore");
         Handoff("denied","prepare hide remove");

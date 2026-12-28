@@ -10,7 +10,7 @@ import { sha256 } from '../wire.mjs'
 import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { mkdtemp } from 'node:fs/promises'
-import { animationWorker } from '../desktop-helper.mjs'
+import { animationWorker, preparedRequest, pointerHint, elementGeometry, elementHint } from '../desktop-helper.mjs'
 import { appPermissions, createComputerUse, computerOutput, computerSpec } from '../computer-use.mjs'
 
 const appId='a'.repeat(24), windowId='123:456:789'
@@ -917,6 +917,83 @@ test('one application and one input card survive agent wrapper changes in the sa
   assert.equal(h.prompts.length,2)
   h.scope.exec.agent={session:{header:{origin:'subagent'}}}
   await assert.rejects(h.call('getApps'),/主对话/)
+})
+
+test('native prepare frames dispatch exactly once and never delay a nonwaiting operation',async()=>{
+  const request={id:'r',method:'invoke',params:{elementId:'private'}}
+  const pointer={x:22,y:33,gesture:{kind:'click',count:1}}
+  for (const wait of [true,false]) {
+    const order=[]
+    const reply={id:'r',result:{dispatched:true}}
+    const exchange=async message=>{
+      order.push(message)
+      return message.type==='dispatch'?reply:{type:'prepare',requestId:'r',wait,pointer}
+    }
+    const result=await preparedRequest(exchange,async()=>{order.push('read');return reply},request,async(p,canWait)=>{
+      assert.deepEqual(p,pointer)
+      assert.equal(canWait,wait)
+      order.push('point')
+      if (!wait) return new Promise(()=>{})
+      throw Error('visual worker unavailable')
+    })
+    assert.equal(result,reply)
+    assert.deepEqual(order,[{...request,prepare:true},'point',wait?{type:'dispatch',id:'r'}:'read'])
+  }
+  let calls=0
+  await assert.rejects(preparedRequest(async()=>{calls++;return {type:'prepare',requestId:'other',wait:true}},
+    assert.fail,request,assert.fail),/CUA_REPLY/)
+  assert.equal(calls,1)
+  const denied={id:'r',error:{code:'USER_ACTIVE'}}
+  assert.equal(await preparedRequest(async()=>denied,assert.fail,request,assert.fail),denied)
+})
+
+test('element hints use provider pixels and exact snapshot bounds without forwarding tree content',()=>{
+  const outer={x:-410,y:-80,width:392,height:300},visible={x:-402,y:-80,width:376,height:292}
+  const before={outer,visible}
+  const text='  - [42/8] Edit "private bounds=[1,2,3,4]" bounds=[-390,-40,81,35]\n'+
+    '- [42/9] Edit "spoof bounds=[-390,-40,80,35]"\n'+
+    '- [43] Button bounds=[-999,0,50,5]\n- [44] Menu bounds=[1,2,-10,5]'
+  const geo=elementGeometry(text,visible,before)
+  const target={method:'selectText',elementId:'42/8'}
+  assert.equal(geo.centers.size,1)
+  assert.deepEqual(elementHint(target,geo,before),{x:60,y:57,width:392,height:300})
+  assert.deepEqual(elementHint(target,geo,before,{x:20.9,y:30.3}),{x:28,y:30,width:392,height:300})
+  assert.equal(elementHint(target,geo,before,{x:376,y:1}),undefined)
+  assert.equal(elementHint(target,geo,{...before,outer:{...outer,width:400}}),undefined)
+  assert.equal(elementGeometry(text,{...outer,x:50},before),undefined)
+  assert.equal(elementHint({...target,elementId:'42/9'},geo,before),undefined)
+  assert.equal(elementHint(target,elementGeometry(text+'\n'+text,visible,before),before),undefined)
+  assert.equal(pointerHint({method:'drag'},{x:0,y:0,toX:-1,toY:0},outer),undefined)
+})
+
+test('virtual cursor packets have a bounded handshake, matching tickets and no key or element content',async()=>{
+  const abort=new AbortController(),packets=[]
+  const {PassThrough}=await import('node:stream')
+  const proc=new EventEmitter()
+  proc.stdout=new PassThrough()
+  proc.stdin={on(){},write(data){packets.push(JSON.parse(data))},end(){proc.stdout.end();setImmediate(()=>proc.emit('exit'))}}
+  const worker=animationWorker(abort.signal,assert.fail,()=>proc,'C:\\Windows')
+  const action={...target,method:'invoke',text:'private',elementId:'private',argument:'private'}
+  const hint={x:10,y:15,width:300,height:200,tree:'private'}
+  await worker.hold('turn',action)
+  let reached=false
+  const ack=worker.point('turn',action,hint,true).then(()=>{reached=true})
+  const packet=packets.at(-1)
+  assert.equal(packet.point,true)
+  assert.equal(packet.ticket,1)
+  assert.doesNotMatch(JSON.stringify(packets.slice(1)),/private/)
+  proc.stdout.write('2\n')
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(reached,false)
+  proc.stdout.write('1\n')
+  await ack
+  assert.equal(reached,true)
+  assert.equal(worker.point('turn',action,hint,false),undefined)
+  assert.equal(worker.point('turn',{...action,useSystemInput:true},hint,true),undefined)
+  await worker.point('turn',action,hint,true) // a missing receipt must time out
+  const pending=worker.point('turn',action,hint,true)
+  abort.abort()
+  await pending
 })
 
 test('the paired animator reuses one process without receiving input text and closes its pipe on abort',async()=>{

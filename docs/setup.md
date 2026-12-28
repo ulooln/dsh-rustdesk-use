@@ -200,7 +200,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## Computer Use
 
-要使用用户输入间隙检查和窗口活动监视，请将插件和 Windows 助手都更新到 `0.2.3-beta.7` 或更新版本。断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
+要使用虚拟光标，请将插件和 Windows 助手都更新到 `0.2.3-beta.8` 或更新版本。断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
 
 1. 更新插件和桌面助手，重新加载 dsh Web，配对后确认 `vm_status` 返回 `mode=full` 或 `mode=dual`，且 `capabilities.computerUse=true`。请使用已解锁的普通测试账户。窗口组件依赖 Windows PowerShell 5.1、.NET Framework 和支持每显示器 DPI 的 Windows 10/11。
 2. 在 **完全权限 → 跟随会话** 下，配对后可直接通过 dsh 对话授权应用，无需先开放远程命令。默认授权限当前对话和配对。勾选 **记住对此应用的选择** 后，允许或拒绝仅在同一工作区、主机、桌面账户和程序路径生效。可在 **RustDesk 连接 → 远程操作权限 → Computer Use 应用权限** 移除。系统键鼠仍需单独确认。只读和工作区限制继续生效。工作区模式下需要区外审批，`never` 无法逐次批准。
@@ -322,7 +322,13 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 {"method":"scroll","appId":"<应用 ID>","windowId":"<窗口 ID>","snapshotId":"<最新截图 ID>","x":230,"y":160,"lines":3,"useSystemInput":true}
 ```
 
-助手仅在使用系统鼠标移动、点击、滚动和拖动时接管标准光标，作用范围是当前 Windows 桌面。助手会先验证系统光标透明，再显示自绘箭头。遇到应用自定义光标或验证失败时，保留系统光标并只显示光晕。输入文字和截图不隐藏系统光标。远程查看器额外绘制的本地鼠标不受助手控制。
+### 查看 Agent 光标
+
+在 Windows 桌面或 RustDesk 远程画面观察目标窗口。用默认后台模式执行 `mouseMove`、`click`、`drag` 或 `toggleMouse` 时，蓝色光晕中的箭头表示 Agent 位置。用户鼠标仍可独立移动。指针跟随窗口，遇到遮挡也会被遮住。同一轮在同一窗口连续操作时，助手保留上一个落点。轮次结束后淡出，切换目标或断开时清理。
+
+`invoke`、`setValue`、`performAction` 优先使用原生组件返回的控件落点。`selectText` 等操作缺少原生落点时，助手尝试从对应控件快照提取控件中心。若需要显示定位，请保留 `details: true` 并读取完整树。无法核实坐标时跳过指针动画。键盘输入和截图不会生成新的落点。
+
+助手仅在使用 Win32 系统鼠标移动、点击、滚动和拖动时接管标准光标，作用范围是当前 Windows 桌面。助手会先验证系统光标透明，再显示自绘箭头。遇到应用自定义光标或验证失败时，保留系统光标并只显示光晕。输入文字和截图不隐藏系统光标。远程查看器额外绘制的本地鼠标不受助手控制。
 
 工具结果中的 `authorization.application` 和 `authorization.systemInput` 分别说明本次调用如何获得应用访问和系统键鼠权限。
 

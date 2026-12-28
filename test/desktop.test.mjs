@@ -498,9 +498,11 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     const source=resolve(process.env.VM_TEST_NATIVE_CUA)
     const unpacked=join(dir,'unpacked')
     await cp(source,unpacked,{recursive:true,filter:file=>!file.endsWith('cua-helper.json') && !file.endsWith('.log')})
+    const points=[]
+    const animator={hold:async()=>{},point:(_owner,{method},hint,wait)=>points.push({method,hint,wait})}
     let locations=[unpacked]
     const {enter}=await listen(t,{run:async()=>encode({state:'ready'}),sandbox:async()=>null,
-      nativeLocations:[source],computer:(action,signal,_,catalog)=>desktopComputer(action,signal,locations,catalog)})
+      animator,nativeLocations:[source],computer:(action,signal,_,catalog)=>desktopComputer(action,signal,locations,catalog)})
     const request=await enter()
     const {meta:machine}=await request('open')
     assert.equal(machine.computerProtocol,3)
@@ -595,6 +597,12 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
       assert.equal(result.dispatched,true,result.message??method)
       assert.equal(result.authorization.systemInput,'not_required')
     }
+    assert.deepEqual(points.map(p=>p.method),['setValue','selectText','invoke','performAction'])
+    assert.deepEqual(points[1].hint,points[0].hint)
+    assert.equal(points[1].wait,false)
+    assert.equal(points[2].wait,true)
+    assert.ok(points[0].hint.y<points[2].hint.y && points[2].hint.y<points[3].hint.y)
+    assert.doesNotMatch(JSON.stringify(points),/hello|Memo|Count|editor/)
     const diff=await tree({showDiff:true})
     assert.notEqual(diff.snapshotId,full.snapshotId)
     const after=await tree()
@@ -641,7 +649,7 @@ test('paired native background input delivers exact positions, holds and split e
       return (await rows.next()).value
     }
     const {enter}=await listen(t,{run:async()=>encode({state:'ready'}),sandbox:async()=>null,
-      animator:{hold:async()=>{}},nativeLocations:[resolve(process.env.VM_TEST_NATIVE_CUA)]})
+      nativeLocations:[resolve(process.env.VM_TEST_NATIVE_CUA)]})
     const request=await enter()
     const {meta:machine}=await request('open')
     assert.equal(machine.windowMessageProtocol,1)
@@ -680,6 +688,15 @@ test('paired native background input delivers exact positions, holds and split e
     assert.equal((await call('show')).foreground,false)
     const [left,top]=(await probe('probe')).split(',').map(Number)
     const position=(x,y)=>({x:x+left,y:y+top})
+    async function expectCursor(goal) {
+      let actual
+      for (let i=0;i<32;i++) {
+        actual=await probe('pointer')
+        if (actual===goal) return
+        await wait(60)
+      }
+      assert.equal(actual,goal,'agent overlay must track the unfocused test fixture')
+    }
     for (const [method,params] of [
       ['mouseMove',position(53,44)],['click',{...position(64,40),useSystemInput:false}],
       ['drag',{...position(35,35),toX:left+97,toY:top+66}],['pressKey',{key:'f8'}],['pressKey',{key:'ctrl+f8'}]
@@ -687,6 +704,8 @@ test('paired native background input delivers exact positions, holds and split e
       if (method!=='pressKey') params.snapshotId=(await call('screenshot')).snapshotId
       const result=await call(method,params)
       assert.equal(result.dispatched,true,method+' '+(result.message||''))
+      const goal=method==='mouseMove'?position(53,44):method==='click'?position(64,40):position(97,66)
+      await expectCursor(goal.x+','+goal.y)
       assert.equal(result.inputDelivery,'window-message')
       assert.equal(result.authorization.systemInput,'not_required')
     }
@@ -721,6 +740,7 @@ test('paired native background input delivers exact positions, holds and split e
     await advanced('sendKeyEvent',{key:'f9',direction:'down'})
     request.cue('demo',cueOwner,'clear')
     assert.equal((await call('getCapabilities')).state,'ok')
+    await expectCursor('absent')
     assert.deepEqual((await probe('events')).split(',').map(Number).slice(3),[2,2,0])
     // A separate native client posts only to the isolated fixture. Verify
     // the paired observation pipe catches it and rejects even a plain key.
@@ -750,6 +770,7 @@ test('paired native background input delivers exact positions, holds and split e
       if (after[2]===2) break
     }
     assert.deepEqual(after.slice(2),[2,2,2,0])
+    await expectCursor('absent')
     assert.deepEqual(asked,['rustdesk-cua-app-access'])
   })
 

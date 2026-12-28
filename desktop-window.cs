@@ -20,7 +20,8 @@ public static class DshWindow {
     public class Action {
         public string method, appId, windowId, snapshotId, key, text, button, owner;
         public int width, height, x, y, toX, toY, lines, count;
-        public bool useSystemInput;
+        public bool useSystemInput,point,held;
+        public int holdMs,ticket;
         public string expectedAumid, direction;
     }
 
@@ -388,7 +389,7 @@ public static class DshWindow {
             }
         }
         public static bool HasPointer(Action a) {
-            return a.method=="mouseMove" || a.method=="click" || a.method=="drag" || a.method=="scroll";
+            return a.point || a.method=="mouseMove" || a.method=="click" || a.method=="drag" || a.method=="scroll";
         }
         public static Rectangle Banner(Rectangle screen, Rectangle window, Action a, float scale) {
             int w=Pixels(scale,272), h=Pixels(scale,76);
@@ -776,6 +777,8 @@ public static class DshWindow {
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref Point at,
         ref Size size, IntPtr src, ref Point from, int key, ref Blend blend, int flags);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h,uint command);
+    [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h,int index);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, int flags);
     [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
@@ -821,6 +824,20 @@ public static class DshWindow {
             Size size=Surface.Size;
             Point origin=Point.Empty;
             return UpdateLayeredWindow(Handle,IntPtr.Zero,ref At,ref size,dc,ref origin,0,ref blend,2);
+        }
+        // Place immediately above the target, not above windows covering it.
+        // Do not exclude from capture: the remote user observes via RustDesk.
+        public void Above(IntPtr target,byte alpha,bool changed) {
+            if (changed) Check(Submit(alpha),"无法绘制虚拟指针。");
+            bool top=(GetWindowLongW(target,-20)&8)!=0;
+            if (((GetWindowLongW(Handle,-20)&8)!=0)!=top)
+                Check(SetWindowPos(Handle,new IntPtr(top ? -1 : -2),0,0,0,0,0x213),"无法设置指针层级。");
+            IntPtr above=GetWindow(target,3); // GW_HWNDPREV
+            if (shown && above==Handle) return;
+            if (!top && above!=IntPtr.Zero && (GetWindowLongW(above,-20)&8)!=0) above=IntPtr.Zero;
+            if (top && above==IntPtr.Zero) above=new IntPtr(-1);
+            Check(SetWindowPos(Handle,above,0,0,0,0,0x253 | (above==Handle ? 4 : 0)),"无法显示虚拟指针。");
+            shown=true;
         }
         public void Present(byte alpha) {
             Check(Submit(alpha),"无法绘制操作提示。");
@@ -887,6 +904,167 @@ public static class DshWindow {
         return Rectangle.FromLTRB(r.left,r.top,r.right,r.bottom);
     }
 
+    // PointerMotion.cs and WindowFeedback.cs, adapted from DeepSeek Harness
+    // (MIT, see THIRD_PARTY.md). The tip stays in outer-window pixels, even
+    // across monitor changes. The virtual path never moves or masks a cursor.
+    internal sealed class PointerTrack {
+        internal struct Sample {
+            internal Point tip;
+            internal float tilt,press,ripple;
+            internal bool SamePose(Sample other) {
+                return tip==other.tip && tilt==other.tilt && press==other.press && ripple==other.ripple;
+            }
+        }
+        internal Action Last;
+        Point from,at,end;
+        long began,gripUntil;
+        int travel;
+        bool held;
+        internal long Contact;
+        internal static float Ease(float u) {
+            // Invert cubic-bezier(.2,0,.2,1) for the head trajectory.
+            u=Math.Max(0,Math.Min(1,u));
+            float s=u;
+            for (int i=0;i<8;i++)
+                s=Math.Max(0,Math.Min(1,s-(s*(.6f+s*(s-.6f))-u)/Math.Max(.08f,.6f-1.2f*s+3*s*s)));
+            return s*s*(3-2*s);
+        }
+        static Point Mix(Point p,Point q,float t) {
+            return new Point(p.X+(int)Math.Round((q.X-p.X)*t),p.Y+(int)Math.Round((q.Y-p.Y)*t));
+        }
+        internal void Start(Action a,long now) {
+            var target=new Point(a.x,a.y);
+            bool resume=Last!=null && Last.owner==a.owner && Last.windowId==a.windowId &&
+                Last.width==a.width && Last.height==a.height;
+            from=resume ? At(now).tip : target;
+            at=target;
+            end=a.method=="drag" ? new Point(a.toX,a.toY) : target;
+            double dx=from.X-at.X,dy=from.Y-at.Y;
+            double distance=Math.Sqrt(dx*dx+dy*dy);
+            travel=distance<0.5 ? 0 : (int)(400*Math.Min(1.65,.45+.55*Math.Sqrt(distance/320)));
+            began=now;
+            if (!resume) gripUntil=0;
+            held=now<gripUntil;
+            if (a.method=="toggleMouse") gripUntil=a.direction=="down" ? now+15000 : 0;
+            else if (a.method!="mouseMove" || !a.held) { held=false;gripUntil=0; }
+            Contact=now+travel+(a.method=="drag" ? 180 : IsClick(a) ? 54 : 0);
+            Last=a;
+        }
+        static bool IsClick(Action a) {
+            return a.method=="click" || a.method=="invoke" || a.method=="performAction";
+        }
+        internal Sample At(long now) {
+            float ms=now-began-travel;
+            float t=travel==0 ? 1 : Ease((now-began)/(float)travel);
+            var f=new Sample { tip=Mix(from,at,t),tilt=Cue.DragTilt(from,at,1)*4*t*(1-t),ripple=-1 };
+            if (ms<0) { f.press=held ? 1 : 0; return f; }
+            if (Last.method=="drag") {
+                float slide=Ease((ms-180)/300);
+                f.tip=Mix(at,end,slide);
+                f.tilt=Cue.DragTilt(at,end,1)*4*slide*(1-slide);
+                f.press=Cue.Ease(ms/54)*(1-Cue.Ease((ms-480)/135));
+                f.ripple=(ms-54)/240;
+            } else if (IsClick(Last)) {
+                int duration=Math.Max(0,Math.Min(5000,Last.holdMs));
+                if (Last.count==2 && ms>=210+duration) ms-=210+duration;
+                f.press=Cue.Ease(ms/54)*(1-Cue.Ease((ms-54-duration)/115));
+                f.ripple=(ms-54)/245;
+            } else if (Last.method=="toggleMouse") {
+                f.press=now<gripUntil ? Cue.Ease(ms/54) : held ? 1-Cue.Ease(ms/115) : 0;
+                if (Last.direction=="down") f.ripple=ms/245;
+            } else f.press=now<gripUntil ? 1 : 0;
+            if (f.ripple>=1) f.ripple=-1;
+            return f;
+        }
+        internal static void Paint(Graphics g,Sample f,float scale,bool glowOnly) {
+            var save=g.Save();
+            Cue.Glow(g,scale,f.press,f.tilt);
+            g.Restore(save);
+            if (f.ripple>=0 && f.ripple<1) {
+                int c=Cue.Pixels(scale,Cue.Radius);
+                float radius=scale*(6+21*Cue.Ease(f.ripple));
+                using (var pen=new Pen(Color.FromArgb((int)(215*(1-f.ripple)),39,151,255),2*scale)) {
+                    g.SmoothingMode=SmoothingMode.AntiAlias;
+                    g.DrawEllipse(pen,c-radius,c-radius,2*radius,2*radius);
+                }
+            }
+            if (!glowOnly) Cue.Arrow(g,scale,f.press,f.tilt);
+        }
+    }
+
+    internal sealed class VirtualPointer : IDisposable {
+        readonly PointerTrack track=new PointerTrack();
+        Layer layer;
+        int ticket;
+        bool painted;
+        Rectangle clip;
+        byte alpha;
+        PointerTrack.Sample pose;
+        internal bool Moving(long now) {
+            return now<track.Contact+600+track.Last.holdMs*Math.Max(1,track.Last.count);
+        }
+        internal string Owner { get { return track.Last==null ? null : track.Last.owner; } }
+        internal Presence Lit=new Presence();
+        internal void Start(Action a,long now) {
+            Ready();
+            ticket=a.ticket;
+            track.Start(a,now);
+            painted=false;
+            Lit.Hold(a.owner,now);
+        }
+        void Ready() {
+            if (ticket==0) return;
+            Console.WriteLine(ticket);
+            ticket=0;
+        }
+        public void Dispose() {
+            if (layer!=null) { layer.Dispose();layer=null; }
+            Ready();
+        }
+        internal bool Render(IntPtr hwnd,Rectangle visible,long now) {
+            var a=track.Last;
+            double opacity=Lit.At(now,true);
+            if (opacity<=0 || a==null) return false;
+            // For a native system hold/move only a short halo is needed.
+            if (a.useSystemInput && now>track.Contact+a.holdMs+350) return false;
+            var bounds=Bounds(hwnd);
+            if (a.width!=bounds.Width || a.height!=bounds.Height) return false;
+            var f=track.At(now);
+            var tip=new Point(bounds.Left+f.tip.X,bounds.Top+f.tip.Y);
+            if (!visible.Contains(tip)) return false;
+            uint dpi,other;
+            if (GetDpiForMonitor(MonitorFromPoint(tip,2),0,out dpi,out other)!=0 || dpi==0) dpi=GetDpiForWindow(hwnd);
+            float scale=Math.Max(1,Math.Min(5,dpi/96f));
+            int radius=Cue.Pixels(scale,Cue.Radius);
+            var box=new Rectangle(tip.X-radius,tip.Y-radius,2*radius,2*radius);
+            if (layer==null || layer.Surface.Size!=box.Size) {
+                if (layer!=null) layer.Dispose();
+                layer=new Layer(box,"");
+                painted=false;
+            }
+            // Idle turns keep the existing DIB. Repaint only when a gesture,
+            // monitor change or moving window changes the pixels or clipping.
+            visible.Offset(-box.X,-box.Y);
+            bool redraw=!painted || !pose.SamePose(f) || visible!=clip;
+            if (redraw) {
+                using (var g=layer.Begin()) {
+                    g.SetClip(visible);
+                    PointerTrack.Paint(g,f,scale,a.useSystemInput);
+                }
+                painted=true;
+                pose=f;
+                clip=visible;
+            }
+            byte next=(byte)(255*opacity);
+            bool changed=redraw || layer.At!=box.Location || alpha!=next;
+            layer.At=box.Location;
+            layer.Above(hwnd,next,changed);
+            alpha=next;
+            if (now>=track.Contact) Ready();
+            return true;
+        }
+    }
+
     // The painter receives only window identities and display hints. It has
     // no keyboard or mouse dispatcher, no text content and no screenshot data.
     sealed class WindowFeedback : IDisposable {
@@ -898,6 +1076,32 @@ public static class DshWindow {
         readonly IntPtr hwnd;
         internal readonly Presence Lit=new Presence();
         internal Action Action;
+        VirtualPointer pointer;
+        internal bool Moving(long now) { return pointer!=null && pointer.Moving(now); }
+        internal void DropPointer() {
+            if (pointer!=null) { pointer.Dispose();pointer=null; }
+        }
+        internal void Control(Action a,long now) {
+            if (a.method=="unpoint") {
+                if (pointer!=null && pointer.Owner==a.owner) DropPointer();
+                return;
+            }
+            if (a.method=="clear") Lit.Release(a.owner);
+            else Lit.Renew(a.owner,now);
+            if (pointer==null || pointer.Owner!=a.owner) return;
+            if (a.method=="clear") pointer.Lit.Release(a.owner);
+            else pointer.Lit.Renew(a.owner,now);
+        }
+        internal void Accept(Action a,long now) {
+            if (pointer!=null && (pointer.Owner!=a.owner || a.appId!=Action.appId ||
+                (!a.point && a.useSystemInput && (Cue.HasPointer(a) || a.method=="toggleMouse")))) DropPointer();
+            Action=a;
+            Lit.Hold(a.owner,now);
+            if (a.point) {
+                if (pointer==null) pointer=new VirtualPointer();
+                pointer.Start(a,now);
+            } else if (pointer!=null) pointer.Lit.Renew(a.owner,now);
+        }
         public WindowFeedback(Action a) {
             hwnd=new IntPtr(Int64.Parse(a.windowId.Split(':')[2]));
             bool failed;
@@ -905,7 +1109,8 @@ public static class DshWindow {
             Check(target!=null && target.windowId==a.windowId && target.appId==a.appId,"窗口已变化。");
             Action=a;
         }
-        public void Dispose() {
+        public void Dispose() { DropPointer();CloseChrome(); }
+        void CloseChrome() {
             if (banner!=null) { banner.Dispose(); banner=null; }
             foreach (var edge in edges) edge.Dispose();
             edges.Clear();
@@ -920,9 +1125,13 @@ public static class DshWindow {
             if (r.Width<8 || r.Height<8 || r.Width>32768 || r.Height>32768 ||
                 !SystemInformation.VirtualScreen.IntersectsWith(r)) return false;
             bool visible=GetForegroundWindow()==hwnd;
-            var alpha=Lit.At(now,visible);
+            var alpha=Lit.At(now,visible || pointer!=null);
             if (alpha<=0) return false;
-            if (!visible) { if (edges.Count!=0) Dispose(); return true; }
+            if (pointer!=null) {
+                try { if (!pointer.Render(hwnd,r,now)) DropPointer(); }
+                catch { DropPointer(); }
+            }
+            if (!visible) { if (edges.Count!=0) CloseChrome(); return true; }
             uint dpi=GetDpiForWindow(hwnd);
             float s=Math.Max(1,Math.Min(5,dpi/96f));
             int corner=0,preference;
@@ -930,7 +1139,7 @@ public static class DshWindow {
                 DwmGetWindowAttribute(hwnd,33,out preference,4)==0 && preference!=1)
                 corner=Cue.Pixels(s,preference==3?4:8);
             if (frame.Size!=r.Size || scale!=s || radius!=corner || edges.Count==0) {
-                Dispose();
+                CloseChrome();
                 bool failed;
                 var target=Identify(hwnd,out failed,false,Action.appId);
                 if (target==null || target.windowId!=Action.windowId || target.appId!=Action.appId) return false;
@@ -988,22 +1197,20 @@ public static class DshWindow {
         reader.Start();
         var clock=Stopwatch.StartNew();
         var surfaces=new Dictionary<string,WindowFeedback>();
+        bool moving=false;
         try {
             while (true) {
                 Action[] batch;
                 lock(stream) {
-                    if (stream.Count==0) Monitor.Wait(stream,surfaces.Count==0 ? 1000 : 32);
+                    if (stream.Count==0) Monitor.Wait(stream,surfaces.Count==0 ? 1000 : moving ? 16 : 32);
                     batch=stream.ToArray();
                     stream.Clear();
                 }
                 long now=clock.ElapsedMilliseconds;
                 foreach (var a in batch) {
                     if (a==null) return;
-                    if (a.method=="clear" || a.method=="renew") {
-                        foreach (var surface in surfaces.Values) {
-                            if (a.method=="clear") surface.Lit.Release(a.owner);
-                            else surface.Lit.Renew(a.owner,now);
-                        }
+                    if (a.method=="clear" || a.method=="renew" || a.method=="unpoint") {
+                        foreach (var surface in surfaces.Values) surface.Control(a,now);
                         continue;
                     }
                     try {
@@ -1013,13 +1220,21 @@ public static class DshWindow {
                             current=new WindowFeedback(a);
                             surfaces.Add(a.windowId,current);
                         }
-                        current.Action=a;
-                        current.Lit.Hold(a.owner,now);
+                        // A pairing displays a single active agent pointer.
+                        foreach (var surface in surfaces.Values)
+                            if (surface!=current) surface.DropPointer();
+                        current.Accept(a,now);
                     } catch (Exception) { }
                 }
+                moving=false;
                 foreach (string id in new List<string>(surfaces.Keys)) {
                     var surface=surfaces[id];
-                    try { if (surface.Render(now)) continue; } catch (Exception) { }
+                    try {
+                        if (surface.Render(now)) {
+                            moving|=surface.Moving(now);
+                            continue;
+                        }
+                    } catch (Exception) { }
                     surface.Dispose();
                     surfaces.Remove(id);
                 }

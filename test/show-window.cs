@@ -70,6 +70,21 @@ public class CuaShowSample : Form {
         probe=true;
         Console.WriteLine((start.X-Left)+","+(start.Y-Top));
     }
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h,uint query);
+    [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h,int index);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    void ReportPointer() {
+        // Only inspect the non-activating overlay anchored to this fixture.
+        var layer=GetWindow(Handle,3);
+        const int styles=0x08000000 | 0x80000 | 0x80 | 0x20;
+        Rect box;
+        if (layer!=IntPtr.Zero && IsWindowVisible(layer) && (GetWindowLongW(layer,-20)&styles)==styles &&
+            GetWindowRect(layer,out box) && box.right-box.left==box.bottom-box.top && box.right-box.left>=96) {
+            Console.WriteLine(((box.left+box.right)/2-Left)+","+((box.top+box.bottom)/2-Top));
+        } else Console.WriteLine("absent");
+    }
     void ReportProbe() {
         Console.WriteLine(String.Join(",",moved,clicked,dragged,pressed,chord,activated));
     }
@@ -94,6 +109,7 @@ public class CuaShowSample : Form {
                     form.Invoke(new System.Action(form.StartProbe));
                     while ((command=Console.ReadLine())!=null) {
                         if (command=="report") form.Invoke(new System.Action(form.ReportProbe));
+                        else if (command=="pointer") form.Invoke(new System.Action(form.ReportPointer));
                         else if (command=="events") form.Invoke(new System.Action(delegate {
                             Console.WriteLine(String.Join(",",form.duration,form.buttonDown,form.buttonUp,
                                 form.keyDown,form.keyUp,form.activated ? 1 : 0));
