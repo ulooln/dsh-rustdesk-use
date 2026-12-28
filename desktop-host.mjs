@@ -39,6 +39,7 @@ export async function pairDesktop(target, project, code, signal, launch = spawn)
         ? meta.helperVersion : undefined,
       ...(!meta.workspaceExec && typeof meta.sandboxIssue==='string' && {sandboxIssue:meta.sandboxIssue.slice(0,180)}),
       computerUse:meta.computerUse === true, computerProtocol:[2,3].includes(meta.computerProtocol) ? meta.computerProtocol : 1,
+      windowMessageProtocol:meta.computerProtocol===3 && meta.windowMessageProtocol===1 ? 1 : 0,
       workspaceExec:meta.workspaceExec === true, commandsWhenLocked:meta.commandsWhenLocked === true}}
   } catch (err) {
     channel?.close()

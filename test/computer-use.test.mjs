@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
-import { windowLoader } from '../desktop-helper.mjs'
+import { windowLoader, messageParams } from '../desktop-helper.mjs'
 import { computerAction } from '../desktop-channel.mjs'
 import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
@@ -70,12 +70,12 @@ test('dsh approvals separate app discovery, content and input by caller and link
   assert.equal(prompts[0].intent.kind,'approval')
   assert.equal(prompts[0].intent.subject.name,app.name)
   assert.ok(prompts[0].intent.display.detail.zh.includes(app.path))
-  await call('pressKey',{key:'Ctrl+A'})
-  await call('typeText',{text:'Unicode 中文'})
+  await call('pressKey',{useSystemInput:true,key:'Ctrl+A'})
+  await call('typeText',{useSystemInput:true,text:'Unicode 中文'})
   assert.deepEqual(prompts.map(q=>q.id),[appQuestion,inputQuestion])
   assert.ok(!JSON.stringify(prompts).includes('Unicode'))
   scope.exec.agent=caller()
-  await assert.rejects(call('pressKey',{key:'enter'}),/getApps/)
+  await assert.rejects(call('pressKey',{useSystemInput:true,key:'enter'}),/getApps/)
   await discover()
   scope.revision='new'
   await discover()
@@ -84,6 +84,88 @@ test('dsh approvals separate app discovery, content and input by caller and link
   scope.desktop={}
   await discover()
   assert.equal(prompts.length,6)
+})
+
+test('window messages never request or inherit system input and system consent remains independent',async()=>{
+  const {call,scope,discover,prompts,calls,services}=harness()
+  scope.desktop.machine={computerProtocol:3,windowMessageProtocol:1}
+  const original=scope.send
+  scope.send=async action=>{
+    const result=await original(action)
+    if (action.method==='pressKey' && !action.useSystemInput)
+      return {meta:{...target,method:action.method,state:'ok',inputDelivery:'window-message',dispatched:true}}
+    return result
+  }
+  await discover()
+  for (const args of [{},{useSystemInput:false}]) {
+    const reply=await call('pressKey',{key:'tab',...args})
+    assert.equal(reply.inputDelivery,'window-message')
+    assert.equal(reply.authorization.systemInput,'not_required')
+    assert.equal(calls.at(-1).useSystemInput,false)
+  }
+  assert.equal((await call('typeText',{text:'test'})).reason,'system_input_required')
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion])
+  const system=await call('pressKey',{key:'tab',useSystemInput:true})
+  assert.equal(system.inputDelivery,'system')
+  assert.equal(system.authorization.systemInput,'approved_now')
+  assert.equal(calls.at(-1).useSystemInput,true)
+  assert.equal((await call('pressKey',{key:'tab'})).inputDelivery,'window-message')
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion,inputQuestion])
+  scope.revision='new'
+  await discover()
+  services.userQuestions.ask=async({questions:[q]})=>({answers:[{id:q.id,selected:[q.intent.reject]}]})
+  const count=calls.length
+  await assert.rejects(call('pressKey',{key:'tab',useSystemInput:true}),/系统键鼠/)
+  assert.equal(calls.length,count)
+  assert.equal((await call('pressKey',{key:'tab'})).inputDelivery,'window-message')
+  assert.equal(calls.length,count+1)
+})
+
+test('background input fails closed on legacy helpers, missing components and invalid receipts',async()=>{
+  const {call,scope,discover,prompts,calls}=harness()
+  scope.desktop.machine={computerProtocol:3}
+  await discover()
+  const count=calls.length
+  assert.equal((await call('pressKey',{key:'f8'})).reason,'helper_update_required')
+  assert.equal(calls.length,count)
+  for(const value of ['true',1,null,{},[]])
+    assert.throws(()=>call('pressKey',{key:'f8',useSystemInput:value}),/useSystemInput/)
+  const inherited=Object.assign(Object.create({useSystemInput:true}),target,{method:'pressKey',key:'f8'})
+  assert.equal(computerAction(inherited).useSystemInput,false)
+  assert.throws(()=>call('activate',{useSystemInput:true}),/useSystemInput/)
+  assert.throws(()=>call('windowKey',{key:'f8'}),/method/)
+  scope.desktop.machine.windowMessageProtocol=1
+  const requests=[]
+  scope.send=async action=>{
+    requests.push(action)
+    if (action.method==='getCapabilities') return {meta:{state:'ok',methods:['getCapabilities','pressKey','scroll'],
+      native:{available:false,reason:'not_installed'}}}
+    return {meta:{state:'blocked',reason:'not_installed',executed:false}}
+  }
+  const caps=await call('getCapabilities')
+  assert.deepEqual(caps.windowMessageMethods,[])
+  assert.deepEqual(caps.requiresSystemInput,['scroll','pressKey'])
+  assert.equal((await call('pressKey',{key:'f8'})).executed,false)
+  assert.equal(requests.length,2)
+  assert.equal(requests[1].useSystemInput,false)
+  scope.send=async()=>({meta:{state:'ok',inputDelivery:'system',dispatched:true}})
+  await assert.rejects(call('pressKey',{key:'f8'}),/回执/)
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion])
+})
+
+test('native pointer coordinates account for DWM borders, refuse resize and never clamp',()=>{
+  const outer={x:-530,y:10,width:419,height:238}
+  const visible={x:-521,y:10,width:401,height:229}
+  const before={outer,visible,aumid:'test'}
+  const action={method:'click',x:40,y:55,width:419,height:238,frameAumid:'test',count:2,button:'right'}
+  assert.deepEqual(messageParams(action,before,visible),{x:31,y:55,clickCount:2,mouseButton:'right'})
+  assert.deepEqual(messageParams({...action,method:'mouseMove'},before,outer),{x:40,y:55,useSystemInput:false})
+  const drag={...action,method:'drag',toX:409,toY:228}
+  assert.deepEqual(messageParams(drag,before,visible),{fromX:31,fromY:55,toX:400,toY:228,durationMs:300,steps:20})
+  for(const extra of [{x:8},{height:235},{frameAumid:'other'},{toX:410},{toY:229}])
+    assert.throws(()=>messageParams({...drag,...extra},before,visible),/CUA_FRAME/)
+  assert.throws(()=>messageParams(action,before,{...visible,x:-520}),/CUA_FRAME/)
+  assert.throws(()=>messageParams({...action,useSystemInput:true},before,visible),/CUA_ROUTE/)
 })
 
 test('capabilities are scoped to the plugin and older pairings never receive unsupported methods',async()=>{
@@ -117,7 +199,8 @@ test('accessibility actions accept only typed native fields and bounded JSON',()
     assert.throws(()=>computerAction({...tree,[key]:value}),new RegExp(key))
   for (const value of ['',false,0,1.5,'Hello\n测试']) {
     const action={...common,method:'setValue',value}
-    assert.deepEqual(computerAction({...action,text:'ignored',useSystemInput:true}),action)
+    assert.deepEqual(computerAction({...action,text:'ignored'}),action)
+    assert.throws(()=>computerAction({...action,useSystemInput:true}),/useSystemInput/)
   }
   const perform={...common,method:'performAction',action:'RangeValue.SetValue',argument:{value:1}}
   assert.deepEqual(computerAction({...perform,methodName:'shell',selector:'untrusted'}),perform)
@@ -247,8 +330,11 @@ test('scroll requires a snapshot, both pixel coordinates and a nonzero line coun
   }
   assert.throws(()=>call('scroll',{...args,lines:0}),/lines/)
   assert.deepEqual(prompts.map(q=>q.id),[appQuestion])
-  const result=await call('scroll',args)
-  assert.deepEqual(calls.at(-1),{...target,method:'scroll',snapshotId,x:1,y:799,lines:-20})
+  assert.equal((await call('scroll',args)).reason,'system_input_required')
+  assert.equal((await call('scroll',{...args,useSystemInput:false})).executed,false)
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion])
+  const result=await call('scroll',{...args,useSystemInput:true})
+  assert.deepEqual(calls.at(-1),{...target,method:'scroll',snapshotId,x:1,y:799,lines:-20,useSystemInput:true})
   assert.deepEqual(result.authorization,{application:'reused',systemInput:'approved_now'})
   await assert.rejects(call('scroll',args),/重新/)
 })
@@ -261,14 +347,14 @@ test('reports new and reused decisions independently without forwarding authoriz
   const shot=await call('screenshot')
   assert.deepEqual(shot.authorization,{...unused,application:'reused'})
   assert.deepEqual(JSON.parse(computerOutput.render({},shot)[0].text).authorization,shot.authorization)
-  assert.deepEqual((await call('pressKey',{key:'tab'})).authorization,{application:'reused',systemInput:'approved_now'})
-  assert.deepEqual((await call('typeText',{text:'hello'})).authorization,{application:'reused',systemInput:'reused'})
+  assert.deepEqual((await call('pressKey',{useSystemInput:true,key:'tab'})).authorization,{application:'reused',systemInput:'approved_now'})
+  assert.deepEqual((await call('typeText',{useSystemInput:true,text:'hello'})).authorization,{application:'reused',systemInput:'reused'})
   assert.deepEqual(prompts.map(q=>q.id),[appQuestion,inputQuestion])
   assert.ok(calls.every(a=>!Object.hasOwn(a,'authorization')))
   scope.desktop={}
   await call('getApps')
   assert.equal((await call('getWindows')).authorization.application,'approved_now')
-  assert.equal((await call('pressKey',{key:'tab'})).authorization.systemInput,'approved_now')
+  assert.equal((await call('pressKey',{useSystemInput:true,key:'tab'})).authorization.systemInput,'approved_now')
 })
 
 test('an explicit denial of either approval card blocks dispatch and is not silently retried',async()=>{
@@ -285,7 +371,7 @@ test('an explicit denial of either approval card blocks dispatch and is not sile
     await call('getApps')
     if (deny===inputQuestion) await call('getWindows')
     for(let i=0;i<2;i++) await assert.rejects(deny===appQuestion ? call('getWindows') :
-      call('pressKey',{key:'enter'}),/未获准/)
+      call('pressKey',{useSystemInput:true,key:'enter'}),/未获准/)
     assert.deepEqual(asked,deny===appQuestion?[appQuestion]:[appQuestion,inputQuestion])
     assert.deepEqual(calls.map(a=>a.method),deny===appQuestion?['getApps']:['getApps','getWindows'])
     if (deny===inputQuestion) assert.equal((await call('screenshot')).state,'ok')
@@ -297,7 +383,7 @@ test('denied, unavailable, custom and stale answers cannot cause input',async()=
   await discover()
   let tries=0
   services.userQuestions.ask=async()=>{tries++; return {answers:[{id:inputQuestion,selected:['Allow for this session'],custom:'Deny'}]}}
-  for(let i=0;i<2;i++) await assert.rejects(call('pressKey',{key:'Enter'}),/未获准/)
+  for(let i=0;i<2;i++) await assert.rejects(call('pressKey',{useSystemInput:true,key:'Enter'}),/未获准/)
   assert.equal(tries,1)
   scope.exec.agent=caller()
   await call('getApps')
@@ -335,8 +421,8 @@ test('screenshots use dsh image attachments and model pixels, reject stale and o
   assert.ok(!parts[0].text.includes('attachment'))
   const point={x:799,y:0,snapshotId:image.snapshotId}
   await assert.rejects(call('click',{...point,x:800}),/超出/)
-  await call('drag',{...point,toX:10,toY:399})
-  assert.deepEqual(calls.at(-1),{...target,method:'drag',x:1599,y:1,toX:21,toY:799,snapshotId:point.snapshotId})
+  await call('drag',{...point,toX:10,toY:399,useSystemInput:true})
+  assert.deepEqual(calls.at(-1),{...target,method:'drag',x:1599,y:1,toX:21,toY:799,snapshotId:point.snapshotId,useSystemInput:true})
   await assert.rejects(call('click',point),/重新/)
   services.llm.resolveModelInfo=()=>({inputModalities:['text']})
   await assert.rejects(call('screenshot'),/图片输入/)
@@ -389,7 +475,7 @@ test('DSH native remember choices are scoped, revocable and never grant system i
   await next.call('getApps')
   assert.equal((await next.call('getWindows')).authorization.application,'remembered')
   assert.equal(next.prompts.length,0)
-  await next.call('pressKey',{key:'tab'})
+  await next.call('pressKey',{useSystemInput:true,key:'tab'})
   assert.equal(next.prompts.length,1)
   assert.equal(next.prompts[0].id,inputQuestion)
   assert.equal(next.prompts[0].intent.remember,undefined)
@@ -414,9 +500,9 @@ test('DSH native remember choices are scoped, revocable and never grant system i
 test('one application and one input card survive agent wrapper changes in the same live chat',async()=>{
   const h=harness()
   await h.discover()
-  await h.call('pressKey',{key:'tab'})
+  await h.call('pressKey',{key:'tab',useSystemInput:true})
   h.scope.exec.agent={session:h.scope.exec.agent.session}
-  await h.call('pressKey',{key:'tab'})
+  await h.call('pressKey',{key:'tab',useSystemInput:true})
   assert.equal(h.prompts.length,2)
   h.scope.exec.agent={session:{header:{origin:'subagent'}}}
   await assert.rejects(h.call('getApps'),/主对话/)

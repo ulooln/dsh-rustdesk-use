@@ -148,6 +148,17 @@ export const maxTreeBytes = 256*1024
 export const treeLifetime = 120000
 export const pointerMethods = ['mouseMove','click','scroll','drag']
 export const inputMethods = [...pointerMethods,'pressKey','typeText']
+export const windowMessageMethods = ['mouseMove','click','drag','pressKey']
+
+// Older helpers ignore unknown fields and always use foreground input.
+// Reject the default route before sending anything to those helpers.
+export function inputBlock({method,useSystemInput},windowMessages) {
+  if (!inputMethods.includes(method) || useSystemInput===true) return
+  if (!windowMessageMethods.includes(method)) return {state:'blocked',executed:false,reason:'system_input_required',
+    message:method+' 仅支持系统键鼠。请先核对目标前台窗口，显式指定 useSystemInput: true 并取得独立授权。'}
+  if (!windowMessages) return {state:'blocked',executed:false,reason:'helper_update_required',
+    message:'后台输入需要 0.2.3-beta.4 或更新的桌面助手。请更新插件和助手并重新配对。未发送系统键鼠。'}
+}
 
 // Only JSON values may enter native action arguments. Keep their cost bounded,
 // including deeply nested values that would otherwise exhaust serialization.
@@ -168,6 +179,9 @@ export function computerAction(args) {
   function need(ok, name) { if (!ok) throw new Error('Computer Use 参数无效或缺少 ' + name) }
   need(computerMethods.includes(method),'method')
   const action = {method}
+  if (args.useSystemInput!==undefined)
+    need(inputMethods.includes(method) && typeof args.useSystemInput==='boolean','useSystemInput')
+  if (inputMethods.includes(method)) action.useSystemInput=Object.hasOwn(args,'useSystemInput') && args.useSystemInput===true
   if (method === 'getApps' || method === 'getCapabilities') return action
   function token(key,pattern) {
     need(typeof args[key] === 'string' && pattern.test(args[key]),key)

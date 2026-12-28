@@ -200,13 +200,30 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## Computer Use
 
-要使用原生辅助功能树和元素操作并获得打包应用的窗口匹配修复，请更新至 `0.2.3-beta.3` 或更新的桌面助手。断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
+要使用后台窗口输入，请将插件和 Windows 助手都更新到 `0.2.3-beta.4` 或更新版本。断开旧配对，在 Windows 桌面保持助手运行且解锁。用新版插件重新连接 SSH，等待助手提示更新并确认。重新配对后先检查 `desktop.helperVersion`。如果仍是旧版，请退出旧助手并使用面板提供的安装入口更新。仅刷新 Web 页面无法更新正在运行的 Windows 窗口组件。
 
 1. 更新插件和桌面助手，重新加载 dsh Web，配对后确认 `vm_status` 返回 `mode=full` 或 `mode=dual`，且 `capabilities.computerUse=true`。请使用已解锁的普通测试账户。窗口组件依赖 Windows PowerShell 5.1、.NET Framework 和支持每显示器 DPI 的 Windows 10/11。
 2. 在 **完全权限 → 跟随会话** 下，配对后可直接通过 dsh 对话授权应用，无需先开放远程命令。默认授权限当前对话和配对。勾选 **记住对此应用的选择** 后，允许或拒绝仅在同一工作区、主机、桌面账户和程序路径生效。可在 **RustDesk 连接 → 远程操作权限 → Computer Use 应用权限** 移除。系统键鼠仍需单独确认。只读和工作区限制继续生效。工作区模式下需要区外审批，`never` 无法逐次批准。
 3. `getCapabilities` 不需要参数。`methods` 为插件实际动作，`native.available` 表示原生通道是否通过握手，`native.permissions` 仅反映组件报告的权限。旧助手返回原有动作并提示更新。`getApps` 列出运行中的普通应用和 `appId`。`getWindows` 带上选定的 `appId`，批准后返回标题和 `windowId`。之后的请求都带这两个 ID。窗口最小化时先用 `show` 还原，查看 `restored`、`foreground` 和实际使用的 `provider`。已还原的窗口返回 `restored=false`。若还需要前台操作，可尝试 `activate`。Windows 可能拒绝切换前台。
 4. `screenshot` 只请求目标窗口的图像。从 `0.2.2-beta.5` 起，助手会沿前台目标窗口的可见边缘绘制蓝光。连续操作间保持高亮，状态条约 10 秒后消失，当前轮次结束后边框淡出。未收到轮次开始事件时，最后一次操作后最多保持 60 秒再淡出。图片作为 dsh 附件发送，模型需支持图片输入。硬件加速或受保护内容可能显示黑屏。窗口截图上限为 16777216 像素和 16 MiB。
 5. 使用返回图片的像素坐标，左上角为原点。`mouseMove`、`click`、`drag`、`scroll` 均需最近一次截图的 `snapshotId` 和 `x`、`y`。`drag` 还要指定 `toX`、`toY`。`scroll` 的 `lines` 正数向下。截图两分钟后失效，操作后重新截图。键盘使用 `pressKey`（如 `ctrl+a`）或 `typeText`（单次最多 1000 个字符）。焦点、窗口大小或遮挡变化时应重新观察，勿直接重放操作。
+
+### 后台消息和系统键鼠
+
+先查 `getCapabilities`。支持后台消息时，`inputDelivery` 为 `window-message`，`windowMessageMethods` 列出可用动作。`systemInputMethods` 列出可选系统输入的动作。`requiresSystemInput` 列出只能使用系统输入的动作。若 `inputDelivery` 为 `explicit-system-only`，请检查助手版本及 `native.reason`。
+
+| 动作 | 省略 `useSystemInput` 或传 `false` | 传 `true` |
+| --- | --- | --- |
+| `mouseMove`、`click`、`drag`、`pressKey` | 向已授权的窗口投递后台消息，需要原生组件 | 系统键鼠，需要单独授权和前台窗口 |
+| `scroll`、`typeText` | 拒绝执行并提示 `system_input_required` | 系统键鼠，需要单独授权和前台窗口 |
+
+后台点击示例。窗口可以留在后台，最小化时先用 `show` 还原。操作后用新截图或控件树核对结果。
+
+```json
+{"method":"click","appId":"<应用 ID>","windowId":"<窗口 ID>","snapshotId":"<最新截图 ID>","x":78,"y":52}
+```
+
+后台消息不会申请切换前台，应用自身可能弹窗或改变焦点。部分 UWP、WPF、WinUI 控件会忽略窗口消息，组合键也可能因窗口框架而异。`dispatched=true` 仅表示已派发。失败后不会自动重发或切换到系统输入。已经允许系统键鼠时，省略该字段仍走后台。
 
 <a id="uia"></a>
 ### 按控件操作 Windows 窗口
@@ -229,17 +246,17 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 - 树快照限当前配对、对话和窗口，最长两分钟。只有最新一次读树返回的标识有效。重新选择应用、截图或使用键鼠等其他窗口操作后需要重新读树。截图标识不能用于元素操作。
 - `showDiff=true` 请求原生差异，没有可比较的观察时可能返回完整树。树上限 256 KiB，`truncated` 表示截断，`hasUnreadableElements` 表示有无法读取的控件。树内容可能包含敏感信息或不可信文字。
-- `dispatched` 表示组件是否已派发动作。部分控件会改变焦点。读树复核实际效果，超时后不要直接重复提交。元素操作遵循应用授权，不自动使用系统键鼠。传统截图和键鼠操作继续适用原有权限。
+- `dispatched` 表示组件是否已派发动作。部分控件会改变焦点。读树复核实际效果，超时后不要直接重复提交。元素操作遵循应用授权，不自动使用系统键鼠。截图只需应用授权。
 
 ### 按截图坐标滚动
 
 滚动时请把坐标放在要滚动的列表或面板中。下面的示例向下滚动三行，调用时替换标识和坐标。向上用负数，单次可滚动 1 至 20 行。
 
 ```json
-{"method":"scroll","appId":"<应用 ID>","windowId":"<窗口 ID>","snapshotId":"<最新截图 ID>","x":230,"y":160,"lines":3}
+{"method":"scroll","appId":"<应用 ID>","windowId":"<窗口 ID>","snapshotId":"<最新截图 ID>","x":230,"y":160,"lines":3,"useSystemInput":true}
 ```
 
-助手只在移动、点击、滚动和拖动时接管标准光标，作用范围是当前 Windows 桌面。助手会先验证系统光标透明，再显示自绘箭头。遇到应用自定义光标或验证失败时，保留系统光标并只显示光晕。输入文字和截图不隐藏系统光标。远程查看器额外绘制的本地鼠标不受助手控制。
+助手仅在使用系统鼠标移动、点击、滚动和拖动时接管标准光标，作用范围是当前 Windows 桌面。助手会先验证系统光标透明，再显示自绘箭头。遇到应用自定义光标或验证失败时，保留系统光标并只显示光晕。输入文字和截图不隐藏系统光标。远程查看器额外绘制的本地鼠标不受助手控制。
 
 工具结果中的 `authorization.application` 和 `authorization.systemInput` 分别说明本次调用如何获得应用访问和系统键鼠权限。
 

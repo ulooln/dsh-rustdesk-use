@@ -345,6 +345,22 @@ test('a missing provider or stale tree never falls through to foreground input',
   assert.equal(apply.executed,false)
 })
 
+test('paired desktop rejects implicit system-only actions and missing native input without fallback',async t=>{
+  const {enter}=await listen(t,{inspect:async()=>active,run:async()=>encode({state:'ready'}),
+    animator:{hold:async()=>{}},sandbox:async()=>null,nativeLocations:[]})
+  const request=await enter()
+  await request('open')
+  const use=async args=>(await request('computer_use',{action:{appId:'a'.repeat(24),windowId:'1:2:3',...args}})).meta
+  for(const useSystemInput of [undefined,false]) {
+    assert.equal((await use({method:'typeText',text:'test',useSystemInput})).reason,'system_input_required')
+    const result=await use({method:'pressKey',key:'f8',useSystemInput})
+    assert.equal(result.state,'blocked')
+    assert.equal(result.executed,false)
+    assert.ok(['not_installed','unsupported_arch'].includes(result.reason))
+  }
+  assert.equal((await use({method:'windowKey',key:'f8'})).state,'error')
+})
+
 test('CUA resolves a packaged window only by the exact running ID and HWND, never its display name',async()=>{
   const aumid='Microsoft.WindowsNotepad_8wekyb3d8bbwe!App'
   const path='C:\\Program Files\\WindowsApps\\Microsoft.WindowsNotepad_11.2609.11.0_x64__8wekyb3d8bbwe\\Notepad\\Notepad.exe'
@@ -385,7 +401,7 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     const dir=await home()
     const exe=join(dir,'CuaShowSample.exe')
     await promisify(execFile)(join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),[
-      '/nologo','/target:exe','/out:'+exe,'/reference:System.Windows.Forms.dll',
+      '/nologo','/target:exe','/out:'+exe,'/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll',
       fileURLToPath(new URL('./show-window.cs',import.meta.url))],{windowsHide:true})
     const fixtureCommand=[]
     async function fixture(...args) {
@@ -508,6 +524,67 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     assert.equal(stale.reason,'stale_snapshot')
     assert.equal(stale.executed,false)
     assert.match((await tree({windowId:ids[1]})).tree,/原生控件测试/)
+    assert.deepEqual(asked,['rustdesk-cua-app-access'])
+  })
+
+test('paired native background input delivers exact client points and F8 without activating the test window',
+  {skip:process.platform!=='win32'||!process.env.VM_TEST_NATIVE_CUA,timeout:120000},async t=>{
+    const exe=join(await home(),'CuaMessageSample.exe')
+    await promisify(execFile)(join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),[
+      '/nologo','/target:exe','/out:'+exe,'/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll',
+      fileURLToPath(new URL('./show-window.cs',import.meta.url))],{windowsHide:true})
+    const child=spawn(exe,['Dsh.Cua.Input.'+process.pid,'probe'],{windowsHide:true})
+    t.after(()=>child.stdin.end())
+    const rows=createInterface({input:child.stdout})[Symbol.asyncIterator]()
+    const handle=(await rows.next()).value
+    const probe=async command=>{
+      child.stdin.write(command+'\n')
+      return (await rows.next()).value
+    }
+    const {enter}=await listen(t,{run:async()=>encode({state:'ready'}),sandbox:async()=>null,
+      animator:{hold:async()=>{}},nativeLocations:[resolve(process.env.VM_TEST_NATIVE_CUA)]})
+    const request=await enter()
+    const {meta:machine}=await request('open')
+    assert.equal(machine.windowMessageProtocol,1)
+    const asked=[]
+    const services={
+      userQuestions:{async ask({questions:[q]}) {
+        asked.push(q.id)
+        assert.equal(q.id,'rustdesk-cua-app-access')
+        return {answers:[{id:q.id,selected:[q.intent.approve]}]}
+      }},
+      llm:{resolveModelInfo:()=>({inputModalities:['image']}),imageRequestTarget:()=>'original'},
+      attachments:{saveImages:async([{data}])=>[{width:data.readUInt32BE(16),height:data.readUInt32BE(20)}],
+        readImageRequest:async image=>image}
+    }
+    const perform=createComputerUse({get:name=>services[name]})
+    const agent={session:{id:'probe'},options:{model:'test',provider:'test'}}
+    const scope={desktop:{machine},revision:'1',exec:{agent},signal,host:'test',check:async()=>{},
+      send:action=>request('computer_use',{action})}
+    const appId=sha256(Buffer.from(exe)).slice(0,24)
+    let windowId
+    const call=(method,args={})=>perform({...scope,action:computerAction({appId,windowId,method,...args})})
+    const caps=await call('getCapabilities')
+    assert.equal(caps.inputDelivery,'window-message')
+    assert.deepEqual(caps.windowMessageMethods,['mouseMove','click','drag','pressKey'])
+    assert.deepEqual(caps.requiresSystemInput,['scroll','typeText'])
+    await call('getApps')
+    windowId=(await call('getWindows')).windows.find(w=>w.windowId.endsWith(':'+handle)).windowId
+    assert.equal((await call('show')).foreground,false)
+    const [left,top]=(await probe('probe')).split(',').map(Number)
+    const position=(x,y)=>({x:x+left,y:y+top})
+    for (const [method,params] of [
+      ['mouseMove',position(53,44)],['click',{...position(64,40),useSystemInput:false}],
+      ['drag',{...position(35,35),toX:left+97,toY:top+66}],['pressKey',{key:'f8'}],['pressKey',{key:'ctrl+f8'}]
+    ]) {
+      if (method!=='pressKey') params.snapshotId=(await call('screenshot')).snapshotId
+      const result=await call(method,params)
+      assert.equal(result.dispatched,true,method+' '+(result.message||''))
+      assert.equal(result.inputDelivery,'window-message')
+      assert.equal(result.authorization.systemInput,'not_required')
+    }
+    assert.equal((await call('getWindows')).windows.find(w=>w.windowId===windowId).foreground,false)
+    assert.equal(await probe('report'),'True,True,True,True,True,False')
     assert.deepEqual(asked,['rustdesk-cua-app-access'])
   })
 

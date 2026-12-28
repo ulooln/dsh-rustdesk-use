@@ -6,7 +6,7 @@
 
 在 Linux 上用 DeepSeek Harness 开发，把构建、程序运行和兼容性测试交给原生 Windows。连接一次后，主聊可以上传程序，侧聊可以运行测试，任一有权限的同工作区对话都能取回报告。
 
-**当前源码版本 `0.2.3-beta.3`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
+**当前源码版本 `0.2.3-beta.4`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
 
 ## 选择运行模式
 
@@ -71,19 +71,21 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## 在对话中操作 Windows 窗口
 
-更新插件并刷新 dsh Web。断开旧配对，在 Windows 助手按 **U** 检查更新，或通过 SSH 重连并确认助手更新。重新配对后核对 `vm_status` 中的 `desktop.helperVersion` 为 `0.2.3-beta.3` 或更新版本，且 `capabilities.computerUse=true`。
+更新插件并刷新 dsh Web。断开旧配对，在 Windows 助手按 **U** 检查更新，或通过 SSH 重连并确认助手更新。重新配对后核对 `vm_status` 中的 `desktop.helperVersion` 为 `0.2.3-beta.4` 或更新版本，且 `capabilities.computerUse=true`。
 
 用 `vm_computer_use` 的 `getCapabilities` 查看当前支持的动作。最小化窗口可用 `show` 还原，需要前台操作时再用 `activate`。助手默认支持 Win32 还原。Windows x64 可复用已校验的原生 CUA `0.3.0-rc.5`，也可以断开配对后在助手中按 **N** 安装。[安装与校验](docs/windows.md#computer-use)
 
 当 `methods` 包含 `getAccessibilityTree` 时，可以直接读取已授权窗口的控件树，再通过 `invoke`、`setValue`、`selectText`、`performAction` 操作元素。无需截图或系统键鼠授权。使用对应窗口的最新树快照，最长有效两分钟。控件内容会进入对话，部分操作可能改变焦点。[参数和示例](docs/setup.md#uia)
 
+**后台输入** 适用于 `windowMessageMethods` 中的动作。默认通过窗口消息发送 `mouseMove`、`click`、`drag`、`pressKey`，无需激活窗口或授予系统键鼠权限。只有显式传入 `useSystemInput: true` 才请求系统键鼠授权，要求窗口已在前台。`scroll` 和 `typeText` 必须传入该选项。旧助手或后台消息不可用时，插件会停止并提示。
+
 在测试账户中打开一个空白记事本并最小化，使用支持图片输入的模型试试这条指令。
 
-> 用 vm_computer_use 查询能力，找到并还原远程记事本，激活后在空白页输入「测试通过」，再截图核对。不要保存。
+> 用 vm_computer_use 查询能力，找到并还原远程记事本，激活后用 typeText 和 useSystemInput: true 在空白页输入「测试通过」，再截图核对。不要保存。
 
 在 **完全权限 → 跟随会话** 下，配对后可直接通过 dsh 对话授权应用，无需先开放远程命令。默认授权限当前对话和配对。勾选 **记住对此应用的选择** 后，允许或拒绝仅在同一工作区、主机、桌面账户和程序路径生效。可在 **RustDesk 连接 → 远程操作权限 → Computer Use 应用权限** 移除。系统键鼠仍需单独确认。只读和工作区限制继续生效。
 
-从 `0.2.2-beta.5` 起，助手会沿前台目标窗口的可见边缘绘制蓝光。连续操作间保持高亮，状态条约 10 秒后消失，当前轮次结束后边框淡出。鼠标操作时，助手临时隐藏当前 Windows 桌面的标准光标，显示单个发光指针，结束后恢复原图形。遇到应用自定义光标或无法确认隐藏时，只显示光晕。按助手中的 `D` 并回车可断开。[操作步骤和限制](docs/setup.md#computer-use)
+从 `0.2.2-beta.5` 起，助手会沿前台目标窗口的可见边缘绘制蓝光。连续操作间保持高亮，状态条约 10 秒后消失，当前轮次结束后边框淡出。使用系统鼠标时，助手临时隐藏当前 Windows 桌面的标准光标，显示单个发光指针，结束后恢复原图形。遇到应用自定义光标或无法确认隐藏时，只显示光晕。按助手中的 `D` 并回车可断开。[操作步骤和限制](docs/setup.md#computer-use)
 
 ## 权限和工具
 

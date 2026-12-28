@@ -33,7 +33,35 @@ public class CuaShowSample : Form {
         try { store.SetValue(ref key,ref val); }
         finally { Marshal.FreeCoTaskMem(val.text); Marshal.ReleaseComObject(store); }
     }
+    // This test surface only recognizes four predefined messages addressed
+    // to its own HWND. Consume them before WinForms tries to focus a control.
+    bool probe, activated, moved, clicked, pressed, dragged, chord;
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+    protected override void WndProc(ref Message m) {
+        if (probe) {
+            int xy=unchecked((int)m.LParam.ToInt64());
+            if (m.Msg==0x200 && xy==(53 | (44<<16))) moved=true;
+            if (m.Msg==0x202 && xy==(64 | (40<<16))) clicked=true;
+            if (m.Msg==0x202 && xy==(97 | (66<<16))) dragged=true;
+            if (m.Msg==0x100 && m.WParam.ToInt64()==0x77) { // F8
+                if (ModifierKeys==Keys.Control) chord=true;
+                if (ModifierKeys==Keys.None) pressed=true;
+            }
+            if ((m.Msg>=0x200 && m.Msg<=0x203) || m.Msg==0x100 || m.Msg==0x101) return;
+        }
+        base.WndProc(ref m);
+    }
+    void StartProbe() {
+        var start=PointToScreen(System.Drawing.Point.Empty);
+        activated=false;
+        probe=true;
+        Console.WriteLine((start.X-Left)+","+(start.Y-Top));
+    }
+    void ReportProbe() {
+        Console.WriteLine(String.Join(",",moved,clicked,dragged,pressed,chord,activated));
+    }
     [STAThread] static void Main(string[] args) {
+        if (args.Length==2) SetProcessDpiAwarenessContext(new IntPtr(-4));
         var form = new CuaShowSample { Text="DSH CUA restore test", Width=335, Height=190,
             StartPosition=FormStartPosition.Manual, Left=16, Top=60, ShowInTaskbar=true, WindowState=FormWindowState.Minimized };
         var box = new TextBox { Name="editor", AccessibleName="Memo", Text="hello world", Top=5, Width=260 };
@@ -41,13 +69,18 @@ public class CuaShowSample : Form {
         var check = new CheckBox { Text="Test option", Top=70, Width=160 };
         var label = new Label { Text="Ready", Top=104, Width=260 };
         button.Click += delegate { label.Text="Invoked"; };
+        form.Activated += delegate { form.activated=true; };
         form.Shown += delegate {
-            if (args.Length==1) SetId(form.Handle,args[0]);
+            if (args.Length>=1) SetId(form.Handle,args[0]);
             Console.WriteLine(form.Handle.ToInt64());
             new Thread(delegate() {
                 // Keep the restore check independent of WinForms setting focus
                 // on the first editable control when it becomes visible.
-                if (Console.ReadLine()=="controls") {
+                var command=Console.ReadLine();
+                if (command=="probe") {
+                    form.Invoke(new System.Action(form.StartProbe));
+                    while (Console.ReadLine()=="report") form.Invoke(new System.Action(form.ReportProbe));
+                } else if (command=="controls") {
                     form.Invoke(new System.Action(delegate {
                         form.Controls.AddRange(new Control[] {box, button, check, label});
                     }));

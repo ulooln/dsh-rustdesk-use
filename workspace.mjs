@@ -11,7 +11,7 @@ import { startManaged } from './managed.mjs'
 import { createHostKeys, hostAlias } from './hostkey.mjs'
 import { errorWithDiagnostic } from './diagnostic.mjs'
 import { connectionAccess } from './access.mjs'
-import { computerAction, newerHelper } from './desktop-channel.mjs'
+import { computerAction, inputMethods, newerHelper } from './desktop-channel.mjs'
 import { appPermissions } from './computer-use.mjs'
 import { pairDesktop } from './desktop-host.mjs'
 import { desktopKit, kitVersion } from './desktop-kit.mjs'
@@ -840,11 +840,12 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       if (!computerUse || desktop.machine.computerUse!==true)
         return {state:'blocked',reason:'helper_update_required',executed:false,message:'请更新桌面助手并重新配对。'}
       if (args.method==='scroll' && ['appId','windowId','snapshotId','x','y','lines'].some(k=>args[k]==null))
-        throw new Error('scroll 需要 appId、windowId、snapshotId、x、y、lines。请先截图，再提供滚动区域内的像素坐标。')
+        throw new Error('scroll 需要 appId、windowId、snapshotId、x、y、lines 和 useSystemInput: true。请先截图，再提供滚动区域内的像素坐标。')
       action = computerAction(args)
       outside = true
       detail = 'Computer Use 在工作区范围外访问 Windows 桌面 · ' + action.method +
-        (action.windowId ? ' · 窗口 ' + action.windowId : '')
+        (action.windowId ? ' · 窗口 ' + action.windowId : '') +
+        (inputMethods.includes(action.method) ? (action.useSystemInput ? ' · 系统键鼠' : ' · 请求后台窗口消息') : '')
     } else if (op === 'exec') {
       if (args.interactive !== undefined && typeof args.interactive !== 'boolean') throw new Error('interactive 必须是布尔值。')
       if (args.interactive && !desktop) return {state:'blocked',reason:'full_mode_required',executed:false,

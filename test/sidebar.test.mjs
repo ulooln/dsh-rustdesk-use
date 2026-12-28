@@ -97,7 +97,7 @@ test('remote Computer Use wins before generic questions and answers the same dsh
   const result=await call({method:'getWindows',appId})
   assert.equal(result.authorization.application,'saved_now')
   assert.deepEqual(saved,[['Word',true]])
-  await assert.rejects(call({method:'pressKey',appId,windowId,key:'Enter'}),/系统键鼠/)
+  await assert.rejects(call({method:'pressKey',appId,windowId,key:'Enter',useSystemInput:true}),/系统键鼠/)
   assert.deepEqual(sent,['getApps','getWindows'])
 })
 

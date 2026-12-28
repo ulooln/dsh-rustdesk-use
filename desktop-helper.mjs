@@ -7,7 +7,7 @@ import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
 import { computerAction, computerMethods, basicComputerMethods, accessibilityMethods, pointerMethods,
-  maxTreeBytes, treeLifetime, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
+  maxTreeBytes, treeLifetime, inputMethods, windowMessageMethods, inputBlock, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
 import { handle } from './runner.mjs'
 import { desktopSandbox, prepareDesktopSandbox } from './sandbox.mjs'
@@ -92,6 +92,7 @@ const windowCommand = windowLoader + '[Console]::WriteLine([DshWindow]::Run([Con
 const cursorCommand = windowLoader + '[DshWindow]::WatchCursor($source.cursor)'
 
 export async function nativeWindow(action,signal) {
+  if (inputMethods.includes(action.method) && action.useSystemInput!==true) throw Error('未明确请求系统键鼠，已停止输入。')
   const shell = join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe')
   const code = embeddedSource ?? await readFile(new URL('./desktop-window.cs',import.meta.url),'utf8')
   signal.throwIfAborted()
@@ -330,9 +331,83 @@ export async function selectWindow(call,{path,aumid},windowId) {
 
 const appMismatch='原生 CUA 未匹配到此窗口的应用标识'
 
+// Convert PrintWindow pixels to the provider's window-relative pixels. Do
+// not scale across a resize or clamp a click into the nearest visible control.
+export function messageParams(action,before,bounds) {
+  const {method,x,y,toX,toY,button,count}=action
+  if (!windowMessageMethods.includes(method) || method==='pressKey' || action.useSystemInput===true) throw Error('CUA_ROUTE')
+  const {outer,visible}=before
+  if (action.frameAumid!==before.aumid || action.width!==outer.width || action.height!==outer.height ||
+      ![outer,visible].some(r=>r && ['x','y','width','height'].every(k=>Number.isSafeInteger(bounds?.[k]) && r[k]===bounds[k])))
+    throw Error('CUA_FRAME')
+  function point(x,y) {
+    const px=x+outer.x-bounds.x, py=y+outer.y-bounds.y
+    if (!Number.isInteger(px)||!Number.isInteger(py)||x<0||x>=outer.width||y<0||y>=outer.height||
+        px<0||px>=bounds.width||py<0||py>=bounds.height) throw Error('CUA_FRAME')
+    return {x:px,y:py}
+  }
+  const from=point(x,y)
+  if (method==='mouseMove') return {...from,useSystemInput:false}
+  if (method==='click') return {...from,mouseButton:button,clickCount:count}
+  const to=point(toX,toY)
+  return {fromX:from.x,fromY:from.y,toX:to.x,toY:to.y,durationMs:300,steps:20}
+}
+
+async function windowMessage(action,signal,locations) {
+  const {method,appId,windowId}=action
+  const provider=await findCua(locations)
+  signal.throwIfAborted()
+  if (!provider.exe) return {state:'blocked',executed:false,reason:provider.reason,
+    message:provider.reason==='unsupported_arch'?'后台窗口输入仅支持 Windows x64。':
+      '后台输入需要已校验的原生 CUA 0.3.0-rc.5。请在 Windows 助手按 D 断开、按 N 安装并重新配对。'}
+  let submitted=false
+  try {
+    return await withCua(provider,signal,async call=>{
+      const caps=await call('getCapabilities')
+      if (caps.sessionLocked!==false || caps.permissions?.accessibility!==true) throw Error('ACCESS_DENIED')
+      const before=await nativeWindow({method:'inspectMessageTarget',appId,windowId},signal)
+      if (before.state!=='ok') return {...before,executed:false}
+      const target=await selectWindow(call,before,windowId)
+      let reply
+      if (method==='pressKey') {
+        // The provider's pressKey calls SetFocus even in message mode. Reuse
+        // the verified identity and the focus-preserving port of Input.cs.
+        signal.throwIfAborted()
+        submitted=true
+        reply=await nativeWindow({method:'windowKey',appId,windowId,key:action.key,expectedAumid:before.aumid},signal)
+        if (reply.state!=='ok') return {...reply,message:reply.message+' 未改用系统键鼠。请先核对窗口结果。'}
+      } else {
+        // The provider requires an observation on this pipe before using
+        // coordinates. Read the root only. No tree content leaves the helper.
+        const state=await call('getState',{...target,maxElements:1,maxDepth:1,details:false})
+        if (state.appHandle!==target.appHandle || state.windowId!==target.windowId) throw Error('CUA_WINDOW')
+        const bounds=state.windows?.find(w=>w.windowId===target.windowId)?.bounds
+        const params=messageParams(action,before,bounds)
+        signal.throwIfAborted()
+        submitted=true
+        reply=await call(method,{...target,...params})
+      }
+      if (typeof reply.dispatched!=='boolean' || (method==='mouseMove' &&
+          (reply.hoverRoute!=='window-message' || reply.systemPointerMoved!==false))) throw Error('CUA_REPLY')
+      return {state:'ok',method,appId,windowId,inputDelivery:'window-message',dispatched:reply.dispatched,
+        foregroundChanged:typeof reply.foregroundChanged==='boolean'?reply.foregroundChanged:null}
+    })
+  } catch (err) {
+    signal.throwIfAborted()
+    const reasons={CUA_APP:appMismatch,CUA_FRAME:'窗口大小、应用标识或截图坐标已变化，请重新截图并选择可见边框内的点',
+      CUA_WINDOW:'窗口不属于已授权的应用',WINDOW_NOT_FOUND:'目标窗口已关闭',ACCESS_DENIED:'请核对桌面解锁状态及辅助功能权限',
+      UNSUPPORTED:'目标不支持该后台消息',INVALID_ARGUMENT:'原生组件不支持此输入参数',TIMEOUT:'原生组件响应超时'}
+    const detail=Object.hasOwn(reasons,err.message)?reasons[err.message]:'未能确认原生后台输入结果'
+    return {state:'error',reason:'native_window_message',...(!submitted && {executed:false}),
+      message:detail+'。未切换到系统键鼠。'+(submitted?'请先核对窗口结果，勿直接重试。':'')}
+  }
+}
+
 export async function desktopComputer(action,signal,locations=cuaLocations) {
   const {method,windowId}=action
   if (!basicComputerMethods.includes(method)) throw Error('元素操作需要配对的原生 CUA 会话。')
+  if (inputMethods.includes(method) && action.useSystemInput!==true)
+    return inputBlock(action,true) ?? windowMessage(action,signal,locations)
   if (method!=='getCapabilities' && method!=='show') return nativeWindow(action,signal)
   const provider=await findCua(locations)
   signal.throwIfAborted()
@@ -540,7 +615,7 @@ function accessibilitySession(signal,locations) {
   return {clear,run}
 }
 
-function windowSession(computer,signal,animation,trees) {
+function windowSession(computer,signal,animation,trees,locations) {
   let frame
   return async (args,owner,treeOwner)=>{
     const action = computerAction(args)
@@ -550,22 +625,25 @@ function windowSession(computer,signal,animation,trees) {
           Date.now()>frame.expires)
         throw new Error('截图已失效，请重新截图。')
       Object.assign(action,{width:frame.width,height:frame.height})
+      if (!action.useSystemInput) action.frameAumid=frame.aumid
     }
     if (windowId) frame = undefined
     const accessibility=accessibilityMethods.includes(method)
     if (!accessibility && method!=='getCapabilities') await trees.clear()
     if (owner && (windowId || method==='getWindows')) await animation?.hold(owner,action).catch(()=>{})
-    const result = accessibility ? await trees.run(action,treeOwner) : await computer(action,signal)
+    const result = accessibility ? await trees.run(action,treeOwner) : await computer(action,signal,locations)
     signal.throwIfAborted()
     if (accessibility) {
       const {treeData,...meta}=result
       return encode(meta,treeData)
     }
-    if (result.state!=='ok') return encode({state:'error',message:result.message || '无法完成窗口操作。'})
+    if (result.state!=='ok') return encode({state:result.state==='blocked'?'blocked':'error',
+      ...(result.reason && {reason:result.reason}),...(result.executed===false && {executed:false}),
+      message:result.message || '无法完成窗口操作。'})
     if (method!=='screenshot') return encode(result)
     const {width,height,png} = result
     const snapshotId = randomUUID()
-    frame = {width,height,appId,windowId,snapshotId,expires:Date.now()+120000}
+    frame = {width,height,appId,windowId,snapshotId,aumid:result.aumid,expires:Date.now()+120000}
     return encode({state:'ok',snapshotId,width,height},Buffer.from(png,'base64'))
   }
 }
@@ -577,7 +655,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
   socket.once('end',()=>stop.abort())
   const animation=animator ?? (computer===desktopComputer ? animationWorker(stop.signal,log) : undefined)
   const trees=accessibilitySession(stop.signal,nativeLocations)
-  const windows = windowSession(computer,stop.signal,animation,trees)
+  const windows = windowSession(computer,stop.signal,animation,trees,nativeLocations)
   let project, paired
   for await (const {meta, data} of packets(socket)) {
     if (socket.destroyed) break
@@ -626,7 +704,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           paired = {sessionId,user,integrity:status.integrity}
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
-            cueProtocol:1,computerProtocol:3,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
+            cueProtocol:1,computerProtocol:3,windowMessageProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
             computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
@@ -634,7 +712,8 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
       }
       if (op === 'computer_use') {
         const action = computerAction(meta.action)
-        log('Computer Use · ' + action.method + ' · ' + project)
+        const route=inputMethods.includes(action.method) ? (action.useSystemInput?' · 系统键鼠':' · 后台消息') : ''
+        log('Computer Use · ' + action.method + route + ' · ' + project)
         result = await windows(action,owner ?? 'legacy',meta.action.treeOwner)
       }
       if (op === 'workspaceExec') {

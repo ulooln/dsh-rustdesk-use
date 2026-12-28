@@ -20,6 +20,8 @@ public static class DshWindow {
     public class Action {
         public string method, appId, windowId, snapshotId, key, text, button, owner;
         public int width, height, x, y, toX, toY, lines, count;
+        public bool useSystemInput;
+        public string expectedAumid;
     }
 
     [StructLayout(LayoutKind.Sequential)] struct Rect {
@@ -261,7 +263,8 @@ public static class DshWindow {
     static Target Verify(Action a, IntPtr hwnd, bool allowMinimized=false) {
         Unlocked();
         bool failed;
-        var target = Identify(hwnd,out failed,a.method=="inspectTreeTarget" || a.method=="prepareShow");
+        var target = Identify(hwnd,out failed,a.method=="inspectTreeTarget" || a.method=="prepareShow" ||
+            a.method=="inspectMessageTarget" || a.method=="windowKey" || a.method=="screenshot");
         Check(!failed,"无法核对目标窗口的所属账户或权限。");
         Check(target!=null && target.appId==a.appId && target.windowId==a.windowId, "目标窗口已变化，请重新选择。");
         Check(allowMinimized || !IsIconic(hwnd), "请先使用 show 还原目标窗口。");
@@ -1136,7 +1139,7 @@ public static class DshWindow {
         }
     }
 
-    static object Capture(Action a, IntPtr hwnd, Rectangle bounds) {
+    static object Capture(Action a, IntPtr hwnd, Rectangle bounds, string aumid) {
         int width=bounds.Width, height=bounds.Height;
         Check(width<=16384 && height<=16384 && (long)width*height<=16777216, "窗口太大，请缩小后再截图。");
         using (var bitmap = new Bitmap(width,height,PixelFormat.Format24bppRgb))
@@ -1146,11 +1149,10 @@ public static class DshWindow {
                 try { Check(PrintWindow(hwnd,dc,2), "应用不支持窗口截图。"); }
                 finally { g.ReleaseHdc(dc); }
             }
-            Verify(a,hwnd);
-            Check(Bounds(hwnd)==bounds, "窗口已移动或调整大小，请重新截图。");
+            Check(Verify(a,hwnd).aumid==aumid && Bounds(hwnd)==bounds, "窗口已变化，请重新截图。");
             bitmap.Save(stream,ImageFormat.Png);
             Check(stream.Length<=16*1024*1024, "截图超过 16 MiB，请缩小窗口。");
-            return new { state="ok",width,height,png=Convert.ToBase64String(stream.ToArray()) };
+            return new { state="ok",width,height,aumid,png=Convert.ToBase64String(stream.ToArray()) };
         }
     }
 
@@ -1175,6 +1177,97 @@ public static class DshWindow {
         Focus(h,r);
         Check(Cursor.Position==p && GetAncestor(WindowFromPoint(p),2)==h, "鼠标位置已改变，已停止操作。");
     }
+    // Adapted from DSH CUA Windows Input.cs (MIT, Copyright (c) 2026 DeepSeek).
+    // Its SetFocus can activate a background window. Keep the existing recipient
+    // instead, and limit each chord to this verified window and its UI thread.
+    [StructLayout(LayoutKind.Sequential)] struct GuiInfo {
+        public int size,flags;
+        public IntPtr active,focus,capture,menuOwner,moveSize,caret;
+        public Rect caretBounds;
+    }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiInfo info);
+    [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint message, IntPtr key, IntPtr data);
+    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll")] static extern uint MapVirtualKeyExW(uint key, uint mode, IntPtr layout);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [DllImport("user32.dll")] static extern bool GetKeyboardState([Out] byte[] state);
+    [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] state);
+
+    static bool SameRecipient(IntPtr h, IntPtr to, uint thread, int pid) {
+        int owner;
+        return (to==h || IsChild(h,to)) && GetWindowThreadProcessId(to,out owner)==thread && owner==pid;
+    }
+    static bool PostKey(IntPtr recipient, ushort key, bool down, IntPtr layout) {
+        uint scan=MapVirtualKeyExW(key,4,layout);
+        uint data=1 | ((scan & 255)<<16);
+        if ((scan & 0xff00)==0xe000) data|=1u<<24;
+        if (!down) data|=0xc0000000;
+        return PostMessageW(recipient,down?0x100u:0x101u,new IntPtr(key),new IntPtr(unchecked((int)data)));
+    }
+    static object WindowKey(Action a, IntPtr h, Target target) {
+        Check(!a.useSystemInput && target.aumid==a.expectedAumid,"目标应用已变化，请重新选择窗口。");
+        var keys=KeySequence(a.key);
+        var before=GetForegroundWindow();
+        int pid;
+        uint thread=GetWindowThreadProcessId(h,out pid);
+        var info=new GuiInfo { size=Marshal.SizeOf(typeof(GuiInfo)) };
+        Check(thread!=0 && GetGUIThreadInfo(thread,ref info),"无法核对目标窗口的键盘接收控件。");
+        IntPtr to=info.focus==IntPtr.Zero ? h : info.focus;
+        Check(SameRecipient(h,to,thread,pid),"键盘焦点属于另一窗口，请重新核对目标。");
+        var layout=GetKeyboardLayout(thread);
+        var worker=GetCurrentThreadId();
+        bool chord=keys.Count>1, attached=false, released=true;
+        byte[] original=null, state=null;
+        int sent=0;
+        try {
+            if (chord) {
+                foreach (int k in new [] {1,2,4,16,17,18,91,92})
+                    Check(GetAsyncKeyState(k)>=0,"请先松开键盘修饰键和鼠标按键。");
+                // Modifier state is local to the receiving queue. No system
+                // input, activation, global hotkeys or lasting held keys.
+                attached=AttachThreadInput(worker,thread,true);
+                Check(attached,"此窗口不支持后台组合键。");
+                state=new byte[256];
+                Check(GetKeyboardState(state),"无法核对组合键状态。");
+                original=(byte[])state.Clone();
+            }
+            Check(Verify(a,h).aumid==a.expectedAumid,"目标应用已变化，请重新选择窗口。");
+            foreach (ushort key in keys) {
+                Check(SameRecipient(h,to,thread,pid),"键盘接收控件已变化。");
+                if (chord) {
+                    state[key]|=128;
+                    Check(SetKeyboardState(state),"无法准备后台组合键。");
+                }
+                Check(PostKey(to,key,true,layout),"目标控件未接受后台按键。");
+                ++sent;
+                if (chord) Thread.Sleep(25);
+            }
+        } finally {
+            while (sent>0) {
+                ushort key=keys[--sent];
+                if (chord) {
+                    state[key]=original[key];
+                    released&=SetKeyboardState(state);
+                }
+                released&=SameRecipient(h,to,thread,pid) && PostKey(to,key,false,layout);
+            }
+            if (original!=null) released&=SetKeyboardState(original);
+            if (attached) released&=AttachThreadInput(worker,thread,false);
+        }
+        Check(released,"未能确认后台按键释放，请核对窗口状态。");
+        return new { state="ok", dispatched=true, foregroundChanged=before!=GetForegroundWindow() };
+    }
+
+    static List<ushort> KeySequence(string value) {
+        var keys = new List<ushort>();
+        foreach (string k in value.Split('+')) {
+            string name = k=="ctrl" ? "ControlKey" : k=="shift" ? "ShiftKey" : k=="alt" ? "Menu" :
+                k=="backspace" ? "Back" : k.Length==1 && Char.IsDigit(k[0]) ? "D"+k : k;
+            keys.Add((ushort)(Keys)Enum.Parse(typeof(Keys),name,true));
+        }
+        return keys;
+    }
     static void KeyboardAction(Action a, IntPtr h, Rectangle bounds) {
         if (a.method=="typeText") {
             foreach (char c in a.text) {
@@ -1183,12 +1276,7 @@ public static class DshWindow {
             }
             return;
         }
-        var keys = new List<ushort>();
-        foreach (string k in a.key.Split('+')) {
-            string name = k=="ctrl" ? "ControlKey" : k=="shift" ? "ShiftKey" : k=="alt" ? "Menu" :
-                k=="backspace" ? "Back" : k.Length==1 && Char.IsDigit(k[0]) ? "D"+k : k;
-            keys.Add((ushort)(Keys)Enum.Parse(typeof(Keys),name,true));
-        }
+        var keys=KeySequence(a.key);
         var events = new List<Input>();
         foreach (ushort k in keys) events.Add(Keyboard(k,0,0));
         keys.Reverse();
@@ -1234,7 +1322,18 @@ public static class DshWindow {
         if (a.method=="show" || a.method=="prepareShow" || a.method=="confirmShow") return Show(a,h);
         var verified = Verify(a,h);
         if (a.method=="inspectTreeTarget") return new { state="ok", verified.path, verified.aumid };
-        if (a.method=="screenshot") return Capture(a,h,Bounds(h));
+        if (a.method=="screenshot") return Capture(a,h,Bounds(h),verified.aumid);
+        if (a.method=="windowKey") return WindowKey(a,h,verified);
+        if (a.method=="inspectMessageTarget") {
+            // PrintWindow uses the outer rectangle. Native CUA can omit the
+            // invisible DWM resize border. Return both in physical pixels.
+            var outer=Bounds(h);
+            var visible=VisibleFrame(h);
+            return new { state="ok",verified.path,verified.aumid,
+                outer=new { x=outer.Left,y=outer.Top,width=outer.Width,height=outer.Height },
+                visible=new { x=visible.Left,y=visible.Top,width=visible.Width,height=visible.Height } };
+        }
+        Check(a.method=="activate" || a.useSystemInput,"未明确请求系统键鼠，已停止输入。");
         if (a.method=="activate" && GetForegroundWindow()!=h) {
             SetForegroundWindow(h);
             Thread.Sleep(120);
