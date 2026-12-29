@@ -118,6 +118,21 @@ public static class DshWindow {
     static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr data, int length, out int required);
     static readonly SecurityIdentifier admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null);
 
+    // Read the current token on every desktop check, even on a warm STA.
+    // TokenIntegrityLevel returns TOKEN_MANDATORY_LABEL (SID_AND_ATTRIBUTES).
+    public static string IntegritySid(IntPtr token) {
+        const int TokenIntegrityLevel = 25;
+        int length, used;
+        GetTokenInformation(token,TokenIntegrityLevel,IntPtr.Zero,0,out length);
+        Check(length>=IntPtr.Size && length<=4096,"无法读取完整性级别。");
+        IntPtr data=Marshal.AllocHGlobal(length);
+        try {
+            Check(GetTokenInformation(token,TokenIntegrityLevel,data,length,out used) &&
+                used>=IntPtr.Size && used<=length,"无法核对完整性级别。");
+            return new SecurityIdentifier(Marshal.ReadIntPtr(data)).Value;
+        } finally { Marshal.FreeHGlobal(data); }
+    }
+
     public static bool StandardOwner(IntPtr process, SecurityIdentifier user) {
         IntPtr token;
         Check(OpenProcessToken(process,TokenQuery,out token),"无法读取窗口所属进程的身份。");

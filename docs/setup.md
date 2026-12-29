@@ -346,7 +346,7 @@ if (names.includes('Invoke.Invoke')) inspect(await w.getActionSchema('Invoke.Inv
 
 ### 修饰键、拖拽和双轴滚动
 
-将插件更新至 `0.2.3-beta.12` 后，在 Windows 助手按 **D** 断开、按 **U** 更新到同版，再按 **P** 重新配对。运行 `getCapabilities` 检查 `pointerModifiers`、`dragButtons` 和 `scrollDeltas`。需要已校验的 Windows x64 原生 CUA `0.3.0-rc.5`。缺少支持时新操作会停止，不会改发普通单击或左键拖拽。
+将插件更新至 `0.2.3-beta.13` 后，在 Windows 助手按 **D** 断开、按 **U** 更新到同版，再按 **P** 重新配对。运行 `getCapabilities` 检查 `pointerModifiers`、`dragButtons` 和 `scrollDeltas`。需要已校验的 Windows x64 原生 CUA `0.3.0-rc.5`。缺少支持时新操作会停止，不会改发普通单击或左键拖拽。
 
 - `click`（元素或坐标）和 `drag` 支持 `modifiers` 数组。可选 `ctrl`（别名 `control`）、`shift`、`alt`、`win`。每项只传一次，修饰键只用于本次操作。不同应用对后台组合键的响应可能不同，请重新观察验证。
 - 拖拽和点击用 `mouseButton`（别名 `button`）指定 `left`、`right`、`middle`，默认左键。仅左键支持 `clickCount:2`（别名 `count`）。不要给同一选项传入不同值。
@@ -395,6 +395,22 @@ await w.scroll({x:120, y:140, deltaLinesX:-3, deltaLinesY:2, useSystemInput:true
 | `not_required` | 此操作无需这项授权 |
 
 这些字段记录 dsh 返回的授权结果。要确认卡片在具体客户端的显示效果，请在对话中查看。未记住的应用和键鼠决定仅保留在当前调用方和本次配对内。需要重新选择时可断开后重新配对。插件通过现有桌面通道调用 Windows 窗口接口，操作范围为选定的窗口，暂未提供全屏截图或无障碍树。
+
+### Computer Use 耗时统计
+
+两端更新至 `0.2.3-beta.13` 并重新配对后，`getCapabilities` 返回 `stageTimings: true`。`vm_computer_use` 的结果中查看 `timings`，`vm_cua_run_code` 的每步查看 `actions[i].timings`。旧助手可能没有这些字段。单位为毫秒，次数除外。
+
+| 字段 | 如何理解 |
+| --- | --- |
+| `totalMs` | 插件执行这一步的总耗时，包括应用和系统输入授权，不含模型推理、程序启动和整段代码审批 |
+| `approvalMs`、`imageMs` | DSH 端的权限检查及等待、图片附件处理 |
+| `roundTripMs`、`helperMs` | 发起桌面请求至收到响应的时间，以及 Windows 端处理时间。差值也包括编码、排队及工作区检查 |
+| `workerStartMs`、`desktopMs`、`windowMs` | 窗口组件启动及编译、桌面状态核验、窗口适配调用 |
+| `nativeVerifyMs`、`nativeStartMs`、`nativeRpcMs` | 原生文件校验、连接及握手、原生调用 |
+| `nativeResolveMs`、`nativeObserveMs`、`nativeActionMs` | 原生调用中用于定位应用及窗口、读状态及活动、其他动作的时间 |
+| `workerStarts`、`nativeStarts`、`nativeReuses` | 常驻窗口进程启动次数、各原生连接启动次数、通用控制连接复用次数 |
+
+计时存在包含关系，不要把各列相加。首次使用和空闲回收后的第一次请求包含初始化开销。辅助功能树、活动监视及跨调用按住的输入有独立连接，复用这些专用连接时不增加 `nativeReuses`。系统指针操作保留独立的光标恢复保护进程。凭据、输入内容、路径和窗口标题均不写入计时字段。
 
 ### 在对话中连续操作窗口
 

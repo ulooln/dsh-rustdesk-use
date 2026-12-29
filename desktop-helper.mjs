@@ -24,15 +24,22 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($id)
-$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-$groups = & "$env:SystemRoot\System32\whoami.exe" /groups /fo csv /nh
-if ($LASTEXITCODE -or !(($groups -join ' ') -match '"S-1-16-(\d{1,5})"')) { throw 'Cannot verify integrity' }
+$proc = [Diagnostics.Process]::GetCurrentProcess()
+try {
+$session = $proc.SessionId
+if ('DshWindow' -as [type]) {
+  if (!([DshWindow]::IntegritySid($id.Token) -match '^S-1-16-(\d{1,5})$')) { throw 'Cannot verify integrity' }
+} else {
+  $groups = & "$env:SystemRoot\System32\whoami.exe" /groups /fo csv /nh
+  if ($LASTEXITCODE -or !(($groups -join ' ') -match '"S-1-16-(\d{1,5})"')) { throw 'Cannot verify integrity' }
+}
 $rid = [int]$Matches[1]
 $integrity = if ($rid -ge 12288) {'high'} elseif ($rid -ge 8192) {'medium'} else {'low'}
 $interactive = [Environment]::UserInteractive
 $active = $false
 $connected = $false
 if ($interactive -and $session -gt 0) {
+  if (-not ('DesktopProbe' -as [type])) {
   Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -55,11 +62,13 @@ public static class DesktopProbe {
   }
 }
 '@
+  }
   $connected = [DesktopProbe]::Connected($session)
   $active = $connected -and [DesktopProbe]::InputActive()
 }
 @{sessionId=$session; user=$id.Name; sid=$id.User.Value; integrity=$integrity; interactive=$interactive; active=$active; connected=$connected
   elevated=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)} | ConvertTo-Json -Compress
+} finally { $proc.Dispose(); $id.Dispose() }
 `
 
 export async function desktopState() {
@@ -92,8 +101,115 @@ Add-Type -TypeDefinition $source.code -ReferencedAssemblies System.Drawing,Syste
 const windowCommand = windowLoader + '[Console]::WriteLine([DshWindow]::Run([Console]::ReadLine(),$source.cursor))'
 const cursorCommand = windowLoader + '[DshWindow]::WatchCursor($source.cursor)'
 
+// One private, serial Win32 adapter per live pairing. The fixed source is
+// compiled before the first request. All subsequent lines are data, never
+// PowerShell source. The independent cursor watchdog remains one-shot.
+const windowServer=windowLoader+`
+function Read-DesktopState {
+${probe}
+}
+[Console]::WriteLine('ready')
+while ($null -ne ($line=[Console]::ReadLine())) {
+  if ($line -eq '?') { [Console]::WriteLine([string](Read-DesktopState)) }
+  else { [Console]::WriteLine([DshWindow]::Run($line,'')) }
+  $line=$null
+}
+`
+const runtimes=new WeakMap()
+const elapsed=start=>Math.round((performance.now()-start)*10)/10
+async function measure(signal,key,task) {
+  const stats=runtimes.get(signal)?.stats
+  if (!stats) return task()
+  const start=performance.now()
+  try { return await task() }
+  finally { stats[key]=Math.round(((stats[key]??0)+elapsed(start))*10)/10 }
+}
+
+export function pairedWindowWorker(signal,{launch=spawn,timeout=20000,idle=treeLifetime,systemRoot=process.env.SystemRoot}={}) {
+  let current,busy=false,idleTimer
+  const stop=worker=>{
+    if (!worker || current!==worker) return
+    clearTimeout(idleTimer)
+    current=undefined
+    worker.child.stdin.destroy()
+    worker.reader.close()
+    // EOF is also checked by DshWindow. Allow its cleanup to run first.
+    if (worker.child.exitCode===null) {
+      const kill=setTimeout(()=>worker.child.kill(),2000)
+      kill.unref()
+      worker.child.once('close',()=>clearTimeout(kill))
+    }
+  }
+  const close=()=>stop(current)
+  signal.addEventListener('abort',close,{once:true})
+  async function read(worker,ready=false) {
+    const timer=setTimeout(()=>stop(worker),timeout)
+    try {
+      const {value,done}=await worker.lines.next()
+      if (current!==worker || done || value.length>24*1024*1024) throw Error('WINDOW_EXIT')
+      if (ready) {
+        if (value!=='ready') throw Error('WINDOW_START')
+        return
+      }
+      return JSON.parse(value)
+    } finally { clearTimeout(timer) }
+  }
+  async function start() {
+    const code=embeddedSource ?? await readFile(new URL('./desktop-window.cs',import.meta.url),'utf8')
+    signal.throwIfAborted()
+    const shell=join(systemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe')
+    const child=launch(shell,['-NoProfile','-NonInteractive','-STA','-Command',windowServer],
+      {windowsHide:true,stdio:['pipe','pipe','ignore']})
+    const reader=createInterface({input:child.stdout,crlfDelay:Infinity})
+    const worker=current={child,reader,lines:reader[Symbol.asyncIterator]()}
+    const failed=()=>stop(worker)
+    child.on('error',failed)
+    child.stdin.on('error',failed)
+    reader.on('error',failed)
+    child.once('close',failed)
+    child.stdin.write(JSON.stringify({code})+'\n')
+    await read(worker,true)
+    return worker
+  }
+  async function request(action) {
+    signal.throwIfAborted()
+    if (busy) throw Error('Windows 窗口组件仍在执行上一步。')
+    busy=true
+    clearTimeout(idleTimer)
+    try {
+      const stats=runtimes.get(signal)?.stats
+      if (stats && !current) stats.workerStarts++
+      const worker=current ?? await measure(signal,'workerStartMs',start)
+      const check=(action?.method==='windowKey' || action?.method==='activate') && action[checkActivity]
+      if (check) await check()
+      signal.throwIfAborted()
+      if (worker!==current || !worker.child.stdin.writable) throw Error('WINDOW_EXIT')
+      const line=action ? JSON.stringify(action) : '?'
+      worker.child.stdin.write(line+'\n')
+      const result=await measure(signal,action?'windowMs':'desktopMs',()=>read(worker))
+      if (action ? !['ok','error','blocked'].includes(result?.state) : !Number.isInteger(result?.sessionId))
+        throw Error('WINDOW_REPLY')
+      idleTimer=setTimeout(()=>stop(worker),idle)
+      idleTimer.unref()
+      return result
+    } catch (error) {
+      close()
+      signal.throwIfAborted()
+      if (gapBlock(error)) throw error
+      throw Error('Windows 窗口组件已中断或超时，未重放操作。请先核对窗口状态，再重新观察。')
+    } finally { busy=false }
+  }
+  return {request,close}
+}
+
 export async function nativeWindow(action,signal) {
   if (inputMethods.includes(action.method) && action.useSystemInput!==true) throw Error('未明确请求系统键鼠，已停止输入。')
+  const runtime=runtimes.get(signal)
+  if (runtime && !action.useSystemInput) return runtime.worker.request(action)
+  return measure(signal,'windowMs',()=>oneShotWindow(action,signal))
+}
+
+async function oneShotWindow(action,signal) {
   const shell = join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe')
   const code = embeddedSource ?? await readFile(new URL('./desktop-window.cs',import.meta.url),'utf8')
   signal.throwIfAborted()
@@ -188,7 +304,10 @@ async function checkedCua(dir) {
   return {dir,exe,runtimeKey}
 }
 
-async function findCua(locations) {
+async function findCua(locations,signal) {
+  return measure(signal,'nativeVerifyMs',()=>verifyProvider(locations))
+}
+async function verifyProvider(locations) {
   if (process.platform!=='win32' || process.arch!=='x64') return {reason:'unsupported_arch'}
   let reason='not_installed'
   for (const dir of locations) {
@@ -319,7 +438,20 @@ export function elementHint(action,geometry,before,point) {
 
 // The native provider owns snapshot references on its agent pipe. A tree and
 // its element operations share this connection, with a fresh deadline per RPC.
-async function openCua({dir,exe,runtimeKey},signal) {
+async function openCua(provider,signal) {
+  const stats=runtimes.get(signal)?.stats
+  if (stats) stats.nativeStarts++
+  const connection=await measure(signal,'nativeStartMs',()=>startCua(provider,signal))
+  const {call}=connection
+  connection.call=(method,...args)=>{
+    const stage=['getApp','listWindows','listApps','findApps'].includes(method)?'nativeResolveMs'
+      : ['getState','takeWindowActivity','getCapabilities','getHeldInputs'].includes(method)?'nativeObserveMs'
+      : 'nativeActionMs'
+    return measure(signal,'nativeRpcMs',()=>measure(signal,stage,()=>call(method,...args)))
+  }
+  return connection
+}
+async function startCua({dir,exe,runtimeKey},signal) {
   signal.throwIfAborted()
   const launcherId=randomUUID().replaceAll('-','')
   const child=spawn(exe,['--serve','--instance-id',launcherId,'--runtime-key',runtimeKey,
@@ -408,7 +540,78 @@ export function gapBlock(error) {
     ...(code!=='INPUT_UNAVAILABLE' && {executed:false}),message:gapErrors[code]}
 }
 
+// Only stateless, sequential work borrows this connection. The native AX
+// snapshot, activity monitor and split key/button gestures own separate pipes.
+export function nativeSession(signal,{connect=openCua,idle=treeLifetime}={}) {
+  let slot,timer,busy=false,closing=Promise.resolve()
+  function reset() {
+    clearTimeout(timer)
+    const previous=slot
+    slot=undefined
+    if (previous) closing=previous.connection.close().catch(()=>{})
+    return closing
+  }
+  signal.addEventListener('abort',()=>{void reset()},{once:true})
+  async function use(provider,owner,run) {
+    if (busy) throw Error('CUA_BUSY')
+    busy=true
+    clearTimeout(timer)
+    try {
+      await closing
+      signal.throwIfAborted()
+      if (slot && (!owner || slot.owner!==owner || slot.dir!==provider.dir || slot.key!==provider.runtimeKey))
+        await reset()
+      signal.throwIfAborted()
+      if (!slot) {
+        const connection=await connect(provider,signal)
+        slot={owner,dir:provider.dir,key:provider.runtimeKey,connection}
+      } else {
+        const stats=runtimes.get(signal)?.stats
+        if (stats) stats.nativeReuses++
+      }
+      signal.throwIfAborted()
+      const result=await run(slot.connection.call,slot)
+      signal.throwIfAborted()
+      if (!owner || result?.state==='blocked' || result?.state==='error') await reset()
+      else {
+        timer=setTimeout(()=>{void reset()},idle)
+        timer.unref()
+      }
+      return result
+    } catch (error) {
+      // No automatic replay, even if the native peer died before its receipt.
+      await reset()
+      throw error
+    } finally { busy=false }
+  }
+  return {use,reset}
+}
+
+function pairingRuntime(signal) {
+  const worker=pairedWindowWorker(signal)
+  const control=nativeSession(signal)
+  const runtime={worker,control,owner:undefined,stats:undefined}
+  runtimes.set(signal,runtime)
+  return runtime
+}
+
+function startStats() {
+  return {start:performance.now(),workerStarts:0,nativeStarts:0,nativeReuses:0,
+    workerStartMs:0,desktopMs:0,windowMs:0,nativeVerifyMs:0,nativeStartMs:0,nativeRpcMs:0,
+    nativeResolveMs:0,nativeObserveMs:0,nativeActionMs:0}
+}
+
+function desktopReply(signal,meta,data) {
+  const stats=runtimes.get(signal)?.stats
+  if (!stats) return encode(meta,data)
+  const {start,...timings}=stats
+  timings.helperMs=elapsed(start)
+  return encode({...meta,timings},data)
+}
+
 async function withCua(provider,signal,run) {
+  const runtime=runtimes.get(signal)
+  if (runtime) return runtime.control.use(provider,runtime.owner,run)
   const connection=await openCua(provider,signal)
   try { return await run(connection.call) }
   finally { await connection.close() }
@@ -426,7 +629,17 @@ function validAumid(id) {
 
 // Only the verified Win32 adapter supplies identities. A window's AUMID
 // is not a path, an authorization grant or a substitute for the exact HWND.
-export async function selectWindow(call,{path,aumid},windowId) {
+export async function selectWindow(call,{path,aumid},windowId,slot) {
+  // The freshly verified adapter identity includes PID, creation time and
+  // HWND. Only reuse the selector on this exact provider pipe. Revalidate
+  // HWND membership on every call, even when the previous app handle matches.
+  const hwnd=windowId.split(':')[2]
+  const last=slot?.selected
+  if (last && last.windowId===windowId && last.path===path && last.aumid===aumid) {
+    const windows=await call('listWindows',{appHandle:last.appHandle})
+    if (!windows.some(w=>w.windowId===hwnd)) throw Error('CUA_WINDOW')
+    return {appHandle:last.appHandle,windowId:hwnd}
+  }
   let selector=path
   if (aumid!=null) {
     if (!validAumid(aumid)) throw Error('CUA_APP')
@@ -437,9 +650,9 @@ export async function selectWindow(call,{path,aumid},windowId) {
   }
   const app=await call('getApp',{selector})
   if (app.running!==true || !app.appHandle) throw Error('CUA_APP')
-  const hwnd=windowId.split(':')[2]
   const windows=await call('listWindows',{appHandle:app.appHandle})
   if (!windows.some(w=>w.windowId===hwnd)) throw Error('CUA_WINDOW')
+  if (slot) slot.selected={windowId,path,aumid,appHandle:app.appHandle}
   return {appHandle:app.appHandle,windowId:hwnd}
 }
 
@@ -498,7 +711,7 @@ async function postedKeys(signal) {
 }
 
 async function connectInput(locations,signal) {
-  const provider=await findCua(locations)
+  const provider=await findCua(locations,signal)
   if (!provider.exe) throw Error(provider.reason)
   return openCua(provider,signal)
 }
@@ -567,6 +780,11 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
       await clear()
       return blocked('input_owner','缺少本次输入的对话标识，请更新插件后重新配对。')
     }
+    // A background click/drag has no held state. Use the same verified
+    // request path as a plain click and keep the provider open for this owner.
+    if (!current && !system && extended && (method==='click' || method==='drag') &&
+        connect===connectInput && runtimes.get(signal)?.owner===owner)
+      return windowMessage(action,signal,locations)
     const held=current?.held??[]
     const same=held.find(i=>i.method===method && i.control===control)
     const reject=async message=>{await clear();return blocked('input_sequence',message)}
@@ -702,19 +920,19 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
 
 async function windowMessage(action,signal,locations) {
   const {method,appId,windowId}=action
-  const provider=await findCua(locations)
+  const provider=await findCua(locations,signal)
   signal.throwIfAborted()
   if (!provider.exe) return {state:'blocked',executed:false,reason:provider.reason,
     message:provider.reason==='unsupported_arch'?'后台窗口输入仅支持 Windows x64。':
       '后台输入需要已校验的原生 CUA 0.3.0-rc.5。请在 Windows 助手按 D 断开、按 N 安装并重新配对。'}
   let submitted=false
   try {
-    return await withCua(provider,signal,async call=>{
+    return await withCua(provider,signal,async (call,slot)=>{
       const caps=await call('getCapabilities')
       if (caps.sessionLocked!==false || caps.permissions?.accessibility!==true) throw Error('ACCESS_DENIED')
       const before=await nativeWindow({method:'inspectMessageTarget',appId,windowId},signal)
       if (before.state!=='ok') return {...before,executed:false}
-      const target=await selectWindow(call,before,windowId)
+      const target=await selectWindow(call,before,windowId,slot)
       let reply
       if (method==='pressKey') {
         // The provider's pressKey calls SetFocus even in message mode. Reuse
@@ -727,6 +945,7 @@ async function windowMessage(action,signal,locations) {
         // The provider requires an observation on this pipe before using
         // coordinates. Read the root only. No tree content leaves the helper.
         const params=await inputPosition(call,target,action,before)
+        if (method==='click' || method==='drag') params.useSystemInput=false
         await action[checkActivity]?.()
         signal.throwIfAborted()
         submitted=true
@@ -844,7 +1063,7 @@ export async function nativeApplication(call,action,catalog,signal,bindings=curr
 }
 
 async function applicationAction(action,signal,locations,catalog) {
-  const provider=await findCua(locations)
+  const provider=await findCua(locations,signal)
   if (!provider.exe) return {state:'blocked',executed:false,reason:provider.reason,
     message:'应用发现和启动需要校验通过的原生 CUA 0.3.0-rc.5。请在 Windows x64 助手按 D 断开、按 N 安装后重新配对。'}
   let submitted=false
@@ -889,7 +1108,7 @@ export async function desktopComputer(action,signal,locations=cuaLocations,catal
   if (inputMethods.includes(method) && action.useSystemInput!==true)
     return inputBlock(action,true) ?? windowMessage(action,signal,locations)
   if (method!=='getCapabilities' && method!=='show' && method!=='activate') return nativeWindow(action,signal)
-  const provider=await findCua(locations)
+  const provider=await findCua(locations,signal)
   signal.throwIfAborted()
   let sent=false, checking=false, locked=false
   if (provider.exe) {
@@ -1051,7 +1270,7 @@ function accessibilitySession(signal,locations) {
     try {
       signal.throwIfAborted()
       if (!current) {
-        const provider=await findCua(locations)
+        const provider=await findCua(locations,signal)
         if (!provider.exe) return {state:'blocked',executed:false,reason:provider.reason,
           message:provider.reason==='unsupported_arch'?'原生辅助功能目前仅支持 Windows x64。':
             '未找到校验通过的原生 CUA 0.3.0-rc.5。请在 Windows 助手按 D 断开、按 N 安装后重新配对。'}
@@ -1393,18 +1612,18 @@ function windowSession(computer,signal,animation,trees,locations,inputs,activity
     if (accessibility) {
       const {treeData,geometry,...meta}=result
       if (geometry) frames.save({...geometry,appId,windowId,tree:true,snapshotId:meta.snapshotId},inputOwner)
-      return encode(meta,treeData)
+      return desktopReply(signal,meta,treeData)
     }
-    if (result.state!=='ok') return encode({...notices,state:result.state==='blocked'?'blocked':'error',
+    if (result.state!=='ok') return desktopReply(signal,{...notices,state:result.state==='blocked'?'blocked':'error',
       ...(result.reason && {reason:result.reason}),...(result.executed===false && {executed:false}),
       message:result.message || '无法完成窗口操作。'})
-    if (method!=='screenshot') return encode(result)
+    if (method!=='screenshot') return desktopReply(signal,result)
     const {width,height,png} = result
     const snapshotId = randomUUID()
     const treeRetained=!result.recentActivity && !result.activityUnavailable && trees.matches(inputOwner,action,result)
     if (!treeRetained) await trees.clear()
     frames.save({width,height,appId,windowId,snapshotId,aumid:result.aumid},inputOwner)
-    return encode({state:'ok',snapshotId,width,height,bounds:result.bounds,treeRetained,...notices},Buffer.from(png,'base64'))
+    return desktopReply(signal,{state:'ok',snapshotId,width,height,bounds:result.bounds,treeRetained,...notices},Buffer.from(png,'base64'))
   }
 }
 
@@ -1413,6 +1632,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
   const stop = new AbortController()
   socket.once('close',()=>stop.abort())
   socket.once('end',()=>stop.abort())
+  const runtime=pairingRuntime(stop.signal)
   const animation=animator ?? (computer===desktopComputer ? animationWorker(stop.signal,log) : undefined)
   const trees=accessibilitySession(stop.signal,nativeLocations)
   const inputs=inputSession(stop.signal,nativeLocations,log)
@@ -1422,6 +1642,9 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
   for await (const {meta, data} of packets(socket)) {
     if (socket.destroyed) break
     let result, acl
+    runtime.stats=meta.op==='computer_use'?startStats():undefined
+    const client=meta.action?.clientOwner
+    runtime.owner=runtime.stats && typeof client==='string' && /^[a-f0-9-]{36}$/.test(client)?client:undefined
     try {
       const {op} = meta
       const owner=typeof meta.cueOwner==='string' && /^[a-f0-9]{32}$/.test(meta.cueOwner) ? meta.cueOwner : undefined
@@ -1443,7 +1666,9 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
         if (partsOf(meta.remote)[0].toLowerCase() === '_dsh_results') throw new Error('任务记录目录不可传输。')
       }
       if (op === 'computer_use' || op === 'open' || op === 'exec' || op === 'workspaceExec') {
-        const status = await inspect().catch(() => null)
+        const status = await (inspect===desktopState && op==='computer_use'
+          ? runtime.worker.request()
+          : measure(stop.signal,'desktopMs',inspect)).catch(() => null)
         if (socket.destroyed) break
         const changed = paired && status && (paired.sessionId !== status.sessionId ||
           paired.user !== status.user || paired.integrity !== status.integrity || status.elevated !== false)
@@ -1453,8 +1678,10 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           await inputs.clear()
           await trees.clear()
           activity.reset()
+          runtime.worker.close()
+          await runtime.control.reset()
           log(message)
-          writePacket(socket, encode({state:'blocked',reason:'desktop_unavailable',message,executed:false}))
+          writePacket(socket, desktopReply(stop.signal,{state:'blocked',reason:'desktop_unavailable',message,executed:false}))
           if (op === 'open' || changed) {
             await new Promise(resolve => socket.end(resolve))
             return
@@ -1470,14 +1697,14 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           paired = {sessionId,user,integrity:status.integrity}
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
-            cueProtocol:1,computerProtocol:3,objectProtocol:1,pointerProtocol:1,elementProtocol:1,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
+            cueProtocol:1,computerProtocol:3,performanceProtocol:1,objectProtocol:1,pointerProtocol:1,elementProtocol:1,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
             computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
         }
       }
       if (op === 'computer_use') {
-        const {treeOwner,inputOwner,...request}=meta.action
+        const {treeOwner,inputOwner,clientOwner,...request}=meta.action
         const action = computerAction(request)
         const route=inputMethods.includes(action.method) ? (action.useSystemInput?' · 系统键鼠':' · 后台消息') : ''
         log('Computer Use · ' + action.method + route + ' · ' + project)
@@ -1498,7 +1725,11 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
         result = await run({meta,data},undefined,acl)
         log('已完成 ' + op)
       }
-    } catch (err) { await inputs.clear();result = encode({state:'error',message:err.message}) }
+    } catch (err) {
+      await inputs.clear()
+      if (meta.op==='computer_use') await runtime.control.reset()
+      result = desktopReply(stop.signal,{state:'error',message:err.message})
+    }
     if (!socket.destroyed) writePacket(socket,result)
   }
 }

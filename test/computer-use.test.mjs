@@ -169,6 +169,34 @@ test('native pointer coordinates account for DWM borders, refuse resize and neve
   assert.throws(()=>messageParams({...action,useSystemInput:true},before,visible),/CUA_ROUTE/)
 })
 
+test('timings use only bounded numeric fields and control ownership rotates with the calling session',async()=>{
+  const {scope,call,calls}=harness()
+  const send=scope.send
+  scope.desktop.machine={computerProtocol:3,performanceProtocol:1}
+  scope.send=async action=>{
+    const result=await send(action)
+    result.meta.timings={workerStarts:1,workerStartMs:2.3,helperMs:6,nativeStartMs:-5,
+      nativeRpcMs:'secret',path:'sensitive',nativeReuses:1.5,totalMs:-100}
+    return result
+  }
+  await call('getApps')
+  await call('getWindows')
+  const {timings}=await call('screenshot')
+  assert.equal(timings.workerStarts,1)
+  assert.equal(timings.workerStartMs,2.3)
+  assert.ok(timings.totalMs>=0 && timings.roundTripMs>=0 && timings.imageMs>=0)
+  assert.doesNotMatch(JSON.stringify(timings),/secret|sensitive|nativeReuses|nativeStartMs/)
+  const owner=calls[0].clientOwner
+  assert.match(owner,/^[a-f0-9-]{36}$/)
+  assert.ok(calls.every(a=>a.clientOwner===owner))
+  scope.exec.agent=caller()
+  await call('getApps',{clientOwner:owner})
+  assert.notEqual(calls.at(-1).clientOwner,owner)
+  scope.desktop.machine.performanceProtocol=0
+  assert.equal((await call('getApps')).timings,undefined)
+  assert.equal(calls.at(-1).clientOwner,undefined)
+})
+
 test('capabilities are scoped to the plugin and older pairings never receive unsupported methods',async()=>{
   const {scope,call,calls,prompts}=harness()
   scope.desktop.machine={computerProtocol:1,helperVersion:'0.2.2-beta.7'}

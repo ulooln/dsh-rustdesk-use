@@ -1,12 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { connect } from 'node:net'
-import { once } from 'node:events'
+import { once, EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 import { setTimeout as wait } from 'node:timers/promises'
 import { mkdtemp, readFile, cp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { desktopBlock, desktopState, serveDesktop, desktopComputer, prepareNativeCua, selectWindow, nativeApplication } from '../desktop-helper.mjs'
+import { pairedWindowWorker, nativeSession, desktopBlock, desktopState, serveDesktop, desktopComputer, prepareNativeCua, selectWindow, nativeApplication } from '../desktop-helper.mjs'
 import { execFile, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
@@ -28,6 +29,98 @@ test('noninteractive, locked, elevated and unverifiable desktops fail closed',()
   for(const change of [{sessionId:0},{interactive:false},{active:false},{user:''},{elevated:true},{active:undefined}])
     assert.match(desktopBlock({...active,...change}),/环境阻塞/)
   assert.match(desktopBlock(null),/环境阻塞/)
+})
+
+test('a pairing compiles its Win32 worker once, rechecks the desktop, and never replays an uncertain request',async t=>{
+  const controller=new AbortController(),workers=[]
+  t.after(()=>controller.abort())
+  let hang=false
+  const launch=()=>{
+    const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),calls:[]})
+    workers.push(child)
+    child.stdin.on('data',data=>{
+      const line=data.toString().trim()
+      child.calls.push(line)
+      if (child.calls.length===1) {
+        assert.match(JSON.parse(line).code,/class DshWindow/)
+        child.stdout.write('ready\n')
+      } else if (!hang) child.stdout.write(JSON.stringify(line==='?'?active:{state:'ok'})+'\n')
+    })
+    return child
+  }
+  const worker=pairedWindowWorker(controller.signal,{launch,timeout:100,idle:60,systemRoot:'test'})
+  assert.deepEqual(await worker.request(),active)
+  const action={method:'getWindows',appId:'fixture'}
+  assert.equal((await worker.request(action)).state,'ok')
+  assert.deepEqual(await worker.request(),active)
+  assert.equal(workers.length,1)
+  assert.deepEqual(workers[0].calls.slice(1),['?',JSON.stringify(action),'?'])
+  hang=true
+  const pending=worker.request(action)
+  await assert.rejects(worker.request(),/仍在执行/)
+  await assert.rejects(pending,/未重放/)
+  assert.ok(workers[0].stdin.destroyed)
+  assert.equal(workers[0].calls.length,5)
+  assert.equal(workers.length,1)
+  hang=false
+  await worker.request()
+  assert.equal(workers.length,2)
+  await wait(100)
+  assert.ok(workers[1].stdin.destroyed)
+  await worker.request()
+  assert.equal(workers.length,3)
+  controller.abort()
+  assert.ok(workers[2].stdin.destroyed)
+  await assert.rejects(worker.request(),/abort/i)
+})
+
+test('native control pipes are scoped to caller and verified provider, retire on errors, idle and disconnect',async t=>{
+  const controller=new AbortController()
+  t.after(()=>controller.abort())
+  const opened=[],closed=[]
+  const control=nativeSession(controller.signal,{idle:60,connect:async()=>{
+    const index=opened.push(true)
+    return {call:async()=>index,close:async()=>{closed.push(index)}}
+  }})
+  const first={dir:'a',runtimeKey:'test'}
+  const next={dir:'b',runtimeKey:'test'}
+  const use=(owner,provider=first)=>control.use(provider,owner,call=>call())
+  assert.equal(await use('a'),1)
+  assert.equal(await use('a'),1)
+  assert.equal(await use('b'),2)
+  assert.equal(await use('b',next),3)
+  let dispatched=0
+  await assert.rejects(control.use(next,'b',async()=>{dispatched++;throw Error('lost receipt')}),/lost receipt/)
+  assert.equal(dispatched,1)
+  assert.deepEqual(closed,[1,2,3])
+  assert.equal(await use('b',next),4)
+  await wait(100)
+  assert.equal(closed.at(-1),4)
+  assert.equal(await use(undefined),5)
+  assert.equal(closed.at(-1),5)
+  assert.equal(await use('a'),6)
+  controller.abort()
+  assert.deepEqual(closed,[1,2,3,4,5,6])
+  await assert.rejects(use('a'),/abort/i)
+})
+
+test('reused native app handles check the full verified window identity and confirm HWND membership',async()=>{
+  let resolves=0,hwnd='33'
+  const call=async method=>{
+    if (method==='getApp') return {running:true,appHandle:'a'+(++resolves)}
+    if (method==='listApps') return [{id:'pkg!App',isRunning:true}]
+    if (method==='listWindows') return [{windowId:hwnd}]
+    assert.fail(method)
+  }
+  const slot={}
+  const target=(windowId='11:22:33',path='demo',aumid=null)=>selectWindow(call,{path,aumid},windowId,slot)
+  assert.equal((await target()).appHandle,'a1')
+  assert.equal((await target()).appHandle,'a1')
+  assert.equal((await target('11:23:33')).appHandle,'a2')
+  assert.equal((await target('11:23:33','changed')).appHandle,'a3')
+  assert.equal((await target('11:23:33','changed','pkg!App')).appHandle,'a4')
+  hwnd='34'
+  await assert.rejects(target('11:23:33','changed','pkg!App'),/CUA_WINDOW/)
 })
 
 async function listen(t,options={}) {
@@ -274,6 +367,12 @@ test('native desktop worker roundtrips a binary, PowerShell environment, exit co
     const dir=await home()
     const state=await desktopState()
     assert.equal(desktopBlock(state),undefined)
+    const stop=new AbortController()
+    const worker=pairedWindowWorker(stop.signal)
+    try {
+      assert.deepEqual(await worker.request(),state)
+      assert.deepEqual(await worker.request(),state)
+    } finally { stop.abort() }
     const {enter}=await listen(t,{run:packet=>handle(packet,dir)})
     const request=await enter()
     const opened=(await request('open')).meta
@@ -789,6 +888,7 @@ test('paired native background input delivers exact positions, holds and split e
     const request=await enter()
     const {meta:machine}=await request('open')
     assert.equal(machine.windowMessageProtocol,1)
+    assert.equal(machine.performanceProtocol,1)
     const asked=[]
     const services={
       userQuestions:{async ask({questions:[q]}) {
@@ -821,6 +921,9 @@ test('paired native background input delivers exact positions, holds and split e
     assert.deepEqual(caps.pointerModifiers,['ctrl','shift','alt','win'])
     assert.deepEqual(caps.dragButtons,['left','right','middle'])
     assert.equal(caps.scrollDeltas.positiveX,'left')
+    assert.equal(caps.stageTimings,true)
+    assert.equal(caps.timings.workerStarts,1)
+    assert.equal(caps.timings.nativeStarts,1)
     assert.deepEqual(caps.requiresSystemInput,['scroll','typeText','paste'])
     await call('getApps')
     windowId=(await call('getWindows')).windows.find(w=>w.windowId.endsWith(':'+handle)).windowId
@@ -869,6 +972,9 @@ test('paired native background input delivers exact positions, holds and split e
       const result=await advanced(method,{...params,snapshotId:shot.snapshotId})
       assert.equal(result.provider,'dsh-cua-windows')
       assert.equal(result.inputDelivery,'window-message')
+      assert.equal(result.timings.workerStarts,0)
+      assert.equal(result.timings.nativeReuses,1)
+      assert.ok(result.timings.nativeRpcMs>0 && result.timings.totalMs>0)
     }
     assert.equal(await probe('gestures'),'1,1,1,1,1,1,1,False')
     const tree=await call('getAccessibilityTree')

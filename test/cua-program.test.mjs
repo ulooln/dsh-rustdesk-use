@@ -132,6 +132,18 @@ test('screenshot objects map only the DSH attachment and distinguish file dimens
   }
 })
 
+test('programs keep each step timing, including a blocked action',async()=>{
+  const {call}=fixture(async step=>{
+    await step({method:'getApps'})
+    await step({method:'getWindows',appId})
+  })
+  const result=await call({dispatch:async ({method})=>method==='getApps'
+    ? {state:'ok',apps:[],timings:{totalMs:55}}
+    : {state:'blocked',reason:'user_active',executed:false,timings:{totalMs:14}}})
+  assert.equal(result.state,'blocked')
+  assert.deepEqual(result.actions.map(a=>a.timings.totalMs),[55,14])
+})
+
 test('only inspected, host-issued screenshots become DSH attachments',async()=>{
   const {call}=fixture(async step=>{
     const result=await step({method:'screenshot',appId,windowId})
