@@ -215,7 +215,75 @@ test('accessibility actions accept only typed native fields and bounded JSON',()
     assert.throws(()=>computerAction({...common,...args}),/参数无效/)
 })
 
-test('tree snapshots belong to one window, caller and pairing, and never authorize pointer input',async()=>{
+test('element targets never mix with coordinates, and older helpers reject them before sending',async()=>{
+  const snap={snapshotId:randomUUID(),elementId:'42/99'}
+  for (const extra of [{x:2,y:4},{relative:true},{normalized:false},{modifiers:['ctrl']},
+    {button:'right',count:2},{elementId:'[42]'},{snapshotId:undefined}])
+    assert.throws(()=>computerAction({method:'click',...target,...snap,...extra}),/参数无效/)
+  assert.throws(()=>computerAction({method:'drag',...target,...snap,x:1,y:2,toX:3,toY:4}),/elementId/)
+  assert.throws(()=>computerAction({method:'getActionSchema',...target,action:'other'}),/action/)
+  assert.deepEqual(computerAction({method:'getActionSchema',...target,action:'Value.SetValue',argument:'omit'}),
+    {method:'getActionSchema',...target,action:'Value.SetValue'})
+  const {call,scope,calls}=harness()
+  scope.desktop.machine={computerProtocol:3,windowMessageProtocol:1,inputProtocol:1}
+  for (const method of ['listActions','click','mouseMove','getActionSchema']) {
+    const reply=await call(method,{...snap,action:'Value.SetValue'})
+    assert.equal(reply.reason,'helper_update_required')
+  }
+  assert.equal(calls.length,0)
+})
+
+test('coexisting pixel and AX observations preserve authorization, separate IDs and validate action receipts',async()=>{
+  const {call,scope,discover,prompts}=harness()
+  scope.desktop.machine={computerProtocol:3,elementProtocol:1,windowMessageProtocol:1,inputProtocol:1,activityProtocol:1}
+  const send=scope.send
+  const schema={type:'object',properties:{argument:{type:'string'}},required:['argument'],additionalProperties:false}
+  let fault=false
+  scope.send=async a=>{
+    const {method}=a
+    const meta={state:'ok',method,...target}
+    if (method==='getAccessibilityTree') return {meta:{...meta,snapshotId:randomUUID(),truncated:false,
+      hasUnreadableElements:false},data:Buffer.from('- [12] Button')}
+    if (method==='screenshot') {
+      const screenshot=await send(a)
+      screenshot.meta.treeRetained=!fault
+      return screenshot
+    }
+    if (method==='listActions') return {meta:{...meta,actions:fault?['bad action']:['Value.SetValue']}}
+    if (method==='getActionSchema') return {meta:{...meta,action:a.action,schema:fault?{...schema,private:'forged'}:schema}}
+    if (method==='mouseMove' || method==='click') {
+      assert.equal(a.x,undefined)
+      assert.ok(a.treeOwner && a.treeOwner===a.inputOwner)
+      return {meta:{...meta,dispatched:true,inputDelivery:a.useSystemInput?'system':'window-message',
+        hoverRoute:'window-message',systemPointerMoved:fault}}
+    }
+    return send(a)
+  }
+  await discover()
+  const {snapshotId}=await call('getAccessibilityTree')
+  const args={snapshotId,elementId:'12'}
+  const shot=await call('screenshot')
+  assert.equal(shot.treeRetained,true)
+  await assert.rejects(call('mouseMove',{...args,snapshotId:shot.snapshotId}),/快照/)
+  assert.deepEqual((await call('listActions',args)).actions,['Value.SetValue'])
+  assert.deepEqual((await call('getActionSchema',{action:'Value.SetValue'})).schema,schema)
+  const hover=await call('mouseMove',args)
+  assert.equal(hover.systemPointerMoved,false)
+  assert.equal(hover.authorization.systemInput,'not_required')
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion])
+  const click=await call('click',{...args,useSystemInput:true,holdMs:90})
+  assert.equal(click.authorization.systemInput,'approved_now')
+  assert.equal(click.holdMs,90)
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion,inputQuestion])
+  fault=true
+  await assert.rejects(call('listActions',args),/动作列表/)
+  await assert.rejects(call('getActionSchema',{action:'Value.SetValue'}),/参数定义/)
+  await assert.rejects(call('mouseMove',args),/悬停/)
+  assert.equal((await call('screenshot')).treeRetained,false)
+  await assert.rejects(call('click',args),/快照/)
+})
+
+test('legacy tree snapshots belong to one window, caller and pairing, and never authorize pointer input',async()=>{
   const {call,scope,discover,prompts}=harness()
   scope.desktop.machine={computerProtocol:3}
   const send=scope.send,owners=[]

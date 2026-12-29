@@ -369,6 +369,8 @@ public static class DshWindow {
             switch (a.method) {
                 case "screenshot": return "窗口截图";
                 case "getAccessibilityTree": return "读取辅助功能树";
+                case "listActions": return "查询控件动作";
+                case "getActionSchema": return "查询动作参数";
                 case "invoke": return "触发控件";
                 case "setValue": return "设置控件值";
                 case "selectText": return "选择文字";

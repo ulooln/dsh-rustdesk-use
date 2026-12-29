@@ -6,7 +6,8 @@ import { promisify } from 'node:util'
 import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
-import { computerAction, computerMethods, basicComputerMethods, appMethods, discoveryMethods, accessibilityMethods, pointerMethods,
+import { actionQuery, coordinateFrames, elementPointer, treeRequest, validActions, validActionSchema, validHover,
+  computerAction, computerMethods, basicComputerMethods, appMethods, discoveryMethods, pointerMethods,
   inputGap, recentActivityWindowMs, maxTreeBytes, treeLifetime, nativeInputMethods, eventMethods, holdTimeoutMs, maxClickHoldMs, inputMethods, inputBlock, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
 import { handle } from './runner.mjs'
@@ -376,7 +377,7 @@ async function openCua({dir,exe,runtimeKey},signal) {
         const code=reply.error.code
         const known=['STALE_SNAPSHOT','WINDOW_NOT_FOUND','ELEMENT_NOT_FOUND','UNSUPPORTED',
           'INVALID_ARGUMENT','INVALID_PARAMS','ACCESS_DENIED','TIMEOUT','ELEMENT_NOT_AVAILABLE','APP_NOT_FOUND','AMBIGUOUS_APP','APP_DISCOVERY_FAILED',
-          'CLIPBOARD_BUSY','CLIPBOARD_UNAVAILABLE','WINDOW_NOT_FOREGROUND',...Object.keys(gapErrors)]
+          'CLIPBOARD_BUSY','CLIPBOARD_UNAVAILABLE','WINDOW_NOT_FOREGROUND','WINDOW_OBSCURED','FOREGROUND_REQUIRED','WINDOW_CHANGED',...Object.keys(gapErrors)]
         throw Error(known.includes(code)?code:'CUA_REPLY')
       }
       if (!reply.result) throw Error('CUA_REPLY')
@@ -549,8 +550,9 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
       return inputBlock(action,true)
     }
     if (current && !current.held.length && (method==='click' || method==='paste')) await clear()
-    const extended=nativeInputMethods.includes(method) || action.holdMs!==undefined
-    const move=method==='mouseMove' && (current?.held.length || (!system && owner))
+    // Element IDs belong to the AX connection, not this coordinate input pipe.
+    const extended=!elementPointer(action) && (nativeInputMethods.includes(method) || action.holdMs!==undefined)
+    const move=!elementPointer(action) && method==='mouseMove' && (current?.held.length || (!system && owner))
     if (!extended && !move) {
       if (current && method!=='screenshot') {
         const held=current.held.length
@@ -1023,11 +1025,13 @@ function accessibilitySession(signal,locations) {
   async function run(action,owner) {
     const {appId,windowId,method,elementId}=action
     const reading=method==='getAccessibilityTree'
-    if (!accessibilityMethods.includes(method) || typeof owner!=='string' || !/^[a-f0-9-]{36}$/.test(owner)) return stale()
+    const schema=method==='getActionSchema'
+    const pointer=elementPointer(action)
+    if (!treeRequest(action) || typeof owner!=='string' || !/^[a-f0-9-]{36}$/.test(owner)) return stale()
     clearTimeout(timer)
     if (current && (current.owner!==owner || current.appId!==appId || current.windowId!==windowId ||
         Date.now()>=current.expires)) await clear()
-    if (!reading && (!current || action.snapshotId!==current.id)) {
+    if (!reading && !schema && (!current || !current.id || action.snapshotId!==current.id)) {
       await clear()
       return stale()
     }
@@ -1048,7 +1052,8 @@ function accessibilitySession(signal,locations) {
       if (caps.sessionLocked!==false || caps.permissions?.accessibility!==true) throw Error('ACCESS_DENIED')
       // The adapter checks account, elevation, session, PID, start time, HWND
       // and minimized state on every call. Never forward element content to it.
-      const before=await nativeWindow({method:'inspectMessageTarget',appId,windowId},signal)
+      const before=await nativeWindow({method:'inspectMessageTarget',appId,windowId,
+        useSystemInput:pointer && action.useSystemInput===true},signal)
       if (before.state!=='ok') {
         await clear()
         return {...before,executed:false}
@@ -1062,6 +1067,11 @@ function accessibilitySession(signal,locations) {
       }
       const target=session.target
       const base={state:'ok',method,appId,windowId}
+      if (schema) {
+        const definition=await call('getActionSchema',{action:action.action})
+        if (!validActionSchema(definition)) throw Error('CUA_SCHEMA')
+        return {...base,action:action.action,schema:definition}
+      }
       if (reading) {
         const {maxElements=2000,maxDepth=25,includeMenus=false,details=true,showDiff=false}=action
         const result=await call('getState',{...target,maxElements,maxDepth,includeMenus,details,
@@ -1083,6 +1093,8 @@ function accessibilitySession(signal,locations) {
         session.clipped=clipped
         session.geometry=elementGeometry(data.toString('utf8'),
           result.windows?.find(w=>w.windowId===target.windowId)?.bounds,before)
+        session.width=before.outer.width
+        session.height=before.outer.height
         session.nativeId=result.snapshotId
         session.id=randomUUID()
         session.expires=Date.now()+treeLifetime
@@ -1090,17 +1102,30 @@ function accessibilitySession(signal,locations) {
           truncated:clipped||result.truncated,
           hasUnreadableElements:result.hasUnreadableElements===true}
       }
+      if (Date.now()>=session.expires || before.outer.width!==session.width || before.outer.height!==session.height) {
+        await clear()
+        return stale()
+      }
       const params={...target,snapshotId:session.nativeId,elementId}
-      if (method==='performAction') {
-        const names=await call('listActions',params)
-        if (!Array.isArray(names) || !names.includes(action.action)) {
-          const offered=Array.isArray(names)?names.filter(n=>typeof n==='string' && /^[A-Za-z0-9_.]{1,129}$/.test(n)).slice(0,24):[]
+      if (method==='listActions' || method==='performAction') {
+        const actions=await call('listActions',params)
+        if (!validActions(actions)) throw Error('CUA_ACTIONS')
+        if (method==='listActions') return {...base,actions}
+        if (!actions.includes(action.action)) {
           await clear()
           return {state:'error',reason:'unsupported_action',executed:false,
-            message:'控件不支持此动作，请重新读树。可用动作：'+(offered.join('、')||'无')}
+            message:'控件不支持此动作，请重新读树。可用动作：'+(actions.slice(0,24).join('、')||'无')}
         }
         params.action=action.action
         if (action.argument!==undefined) params.argument=action.argument
+      }
+      if (pointer) {
+        params.useSystemInput=action.useSystemInput
+        if (method==='click') {
+          params.mouseButton=action.button
+          params.clickCount=action.count
+          if (action.holdMs!==undefined) params.holdMs=action.holdMs
+        }
       }
       if (method==='setValue') params.value=action.value
       if (method==='selectText') {
@@ -1114,13 +1139,26 @@ function accessibilitySession(signal,locations) {
         action[pointHint](elementHint(action,session.geometry,before,point),wait))
       const reply=await call(method,params,preview)
       if (typeof reply.dispatched!=='boolean') throw Error('CUA_REPLY')
+      if (pointer) {
+        base.inputDelivery=action.useSystemInput?'system':'window-message'
+        if (method==='mouseMove') {
+          if (!validHover(reply,action.useSystemInput)) throw Error('CUA_REPLY')
+          base.hoverRoute=reply.hoverRoute
+          base.systemPointerMoved=reply.systemPointerMoved
+        }
+      }
       return {...base,dispatched:reply.dispatched,
         foregroundChanged:typeof reply.foregroundChanged==='boolean'?reply.foregroundChanged:null}
     } catch (err) {
       await clear()
       signal.throwIfAborted()
+      const blocked=gapBlock(err)
+      if (blocked) return blocked
       const code=err.message
       const reasons={
+        CUA_SCHEMA:'无法核对原生动作参数定义',CUA_ACTIONS:'无法核对原生控件动作列表',
+        WINDOW_OBSCURED:'目标控件已被遮挡',WINDOW_CHANGED:'目标窗口已变化',
+        WINDOW_NOT_FOREGROUND:'系统输入要求目标窗口位于前台',FOREGROUND_REQUIRED:'此操作要求目标窗口位于前台',
         STALE_SNAPSHOT:'元素快照已失效',ELEMENT_NOT_FOUND:'控件已消失',ELEMENT_NOT_AVAILABLE:'控件暂不可用',
         WINDOW_NOT_FOUND:'目标窗口已关闭',CUA_WINDOW:'窗口不属于已授权的应用',CUA_APP:appMismatch,
         UNSUPPORTED:'控件不支持该操作',INVALID_ARGUMENT:'控件参数无效',INVALID_PARAMS:'控件参数无效',
@@ -1131,13 +1169,19 @@ function accessibilitySession(signal,locations) {
       return {state:'error',reason:'native_accessibility',...(!submitted && {executed:false}),
         message:detail+'。'+(submitted?'未重试，请先核对窗口结果。':'')+'请重新 getAccessibilityTree。'}
     } finally {
+      if (current && !current.id) await clear()
       if (current) {
         timer=setTimeout(()=>{void clear()},Math.max(0,current.expires-Date.now()))
         timer.unref()
       }
     }
   }
-  return {clear,run}
+  function matches(owner,action,shot) {
+    return !!current && current.owner===owner && current.windowId===action.windowId && current.appId===action.appId &&
+      Date.now()<current.expires && (!shot || (current.aumid===shot.aumid &&
+        current.width===shot.width && current.height===shot.height))
+  }
+  return {clear,run,matches}
 }
 
 export function scalePosition(action,frame) {
@@ -1204,7 +1248,7 @@ export function activitySession(signal,locations,{connect=connectInput,inspect=n
 
   async function run(action,owner,dispatch) {
     const {method,windowId,appId}=action
-    if (!windowId || !owner) return dispatch()
+    if (!windowId || !owner || actionQuery(method)) return dispatch()
     const reading=observed(method), release=eventMethods.includes(method) && action.direction==='up'
     const key=windowId+'|'+owner
     const restore=method==='show'
@@ -1292,20 +1336,20 @@ export function activitySession(signal,locations,{connect=connectInput,inspect=n
 
 function windowSession(computer,signal,animation,trees,locations,inputs,activity) {
   const catalog=new Map()
-  let frame
+  const frames=coordinateFrames()
   return async (args,owner,treeOwner,inputOwner)=>{
     const action = computerAction(args)
     const {method,appId,windowId} = action
     if (typeof inputOwner!=='string' || !/^[a-f0-9-]{36}$/.test(inputOwner)) inputOwner=undefined
-    if (pointerMethods.includes(method)) {
-      if (!frame || frame.snapshotId!==action.snapshotId || appId!==frame.appId || windowId!==frame.windowId ||
-          Date.now()>frame.expires)
-        throw new Error('截图已失效，请重新截图。')
+    if (pointerMethods.includes(method) && !elementPointer(action)) {
+      const frame=frames.select(action,inputOwner)
+      if (!frame) throw new Error('截图已失效，请重新截图。')
       scalePosition(action,frame)
     }
-    if (windowId || appMethods.includes(method)) frame = undefined
-    const accessibility=accessibilityMethods.includes(method)
-    if (!accessibility && method!=='getCapabilities') await trees.clear()
+    frames.before(action,inputOwner)
+    const accessibility=treeRequest(action)
+    if (!accessibility && method!=='getCapabilities' &&
+        (method!=='screenshot' || !trees.matches(inputOwner,action))) await trees.clear()
     if (owner && (windowId || method==='getWindows')) await animation?.hold(owner,action).catch(()=>{})
     if (owner && windowId && animation?.point) {
       action[pointHint]=(hint,wait)=>{
@@ -1325,13 +1369,15 @@ function windowSession(computer,signal,animation,trees,locations,inputs,activity
     const notices={...(result.recentActivity && {recentActivity:result.recentActivity}),
       ...(result.activityUnavailable && {activityUnavailable:true})}
     if (result.state!=='ok') {
+      frames.clear()
       await inputs.clear()
-      if (result.reason==='window_activity' || result.reason==='activity_unavailable') await trees.clear()
+      await trees.clear()
       if (windowId) { try { animation?.control?.(owner,'unpoint') } catch {} }
     }
+    if (result.recentActivity || result.activityUnavailable) frames.clear()
     if (accessibility) {
       const {treeData,geometry,...meta}=result
-      if (geometry) frame={...geometry,appId,windowId,tree:true,snapshotId:meta.snapshotId,expires:Date.now()+treeLifetime}
+      if (geometry) frames.save({...geometry,appId,windowId,tree:true,snapshotId:meta.snapshotId},inputOwner)
       return encode(meta,treeData)
     }
     if (result.state!=='ok') return encode({...notices,state:result.state==='blocked'?'blocked':'error',
@@ -1340,8 +1386,10 @@ function windowSession(computer,signal,animation,trees,locations,inputs,activity
     if (method!=='screenshot') return encode(result)
     const {width,height,png} = result
     const snapshotId = randomUUID()
-    frame = {width,height,appId,windowId,snapshotId,aumid:result.aumid,expires:Date.now()+120000}
-    return encode({state:'ok',snapshotId,width,height,...notices},Buffer.from(png,'base64'))
+    const treeRetained=!result.recentActivity && !result.activityUnavailable && trees.matches(inputOwner,action,result)
+    if (!treeRetained) await trees.clear()
+    frames.save({width,height,appId,windowId,snapshotId,aumid:result.aumid},inputOwner)
+    return encode({state:'ok',snapshotId,width,height,treeRetained,...notices},Buffer.from(png,'base64'))
   }
 }
 
@@ -1407,7 +1455,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           paired = {sessionId,user,integrity:status.integrity}
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
-            cueProtocol:1,computerProtocol:3,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
+            cueProtocol:1,computerProtocol:3,elementProtocol:1,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
             computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)

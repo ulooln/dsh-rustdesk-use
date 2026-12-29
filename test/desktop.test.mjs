@@ -634,6 +634,105 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     assert.deepEqual(asked,['rustdesk-cua-app-access'])
   })
 
+test('paired native AX keeps element IDs through screenshots, advertises actions and dispatches element hover and click',
+  {skip:process.platform!=='win32'||!process.env.VM_TEST_NATIVE_CUA,timeout:180000},async t=>{
+    const dir=await home()
+    const exe=join(dir,'CuaElementSample.exe')
+    await promisify(execFile)(join(process.env.SystemRoot,'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),[
+      '/nologo','/target:exe','/out:'+exe,'/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll',
+      fileURLToPath(new URL('./show-window.cs',import.meta.url))],{windowsHide:true})
+    const child=spawn(exe,['Dsh.Cua.Element.'+process.pid,'messages'],{windowsHide:true})
+    t.after(()=>child.stdin.end())
+    const rows=createInterface({input:child.stdout})[Symbol.asyncIterator]()
+    const handle=(await rows.next()).value
+    assert.match(handle,/^\d+$/)
+    const messages=async command=>{
+      child.stdin.write(command+'\n')
+      return (await rows.next()).value
+    }
+    const source=resolve(process.env.VM_TEST_NATIVE_CUA)
+    const points=[]
+    const animator={hold:async()=>{},point:(_owner,{method},hint,wait)=>points.push({method,hint,wait})}
+    let locations=[source]
+    const {enter}=await listen(t,{run:async()=>encode({state:'ready'}),sandbox:async()=>null,
+      animator,nativeLocations:[source],computer:(action,signal,_,catalog)=>desktopComputer(action,signal,locations,catalog)})
+    const request=await enter()
+    const {meta:machine}=await request('open')
+    assert.equal(machine.computerProtocol,3)
+    assert.equal(machine.applicationProtocol,1)
+    assert.equal(machine.elementProtocol,1)
+    const asked=[]
+    const services={
+      userQuestions:{async ask({questions:[q]}) {
+        asked.push(q.id)
+        assert.equal(q.id,'rustdesk-cua-app-access')
+        return {answers:[{id:q.id,selected:[q.intent.approve]}]}
+      }},
+      llm:{resolveModelInfo:()=>({inputModalities:['image']}),imageRequestTarget:()=>'original'},
+      attachments:{saveImages:async([{data}])=>[{width:data.readUInt32BE(16),height:data.readUInt32BE(20)}],
+        readImageRequest:async image=>image}
+    }
+    const perform=createComputerUse({get:name=>services[name]})
+    const agent={session:{id:'probe'},options:{model:'test',provider:'test'}}
+    const cueOwner='c'.repeat(32)
+    const scope={desktop:{machine},revision:'1',exec:{agent},signal,host:'test',check:async()=>{},
+      send:action=>request('computer_use',{action,cueOwner})}
+    const appId=sha256(Buffer.from(exe)).slice(0,24)
+    let windowId
+    const call=(method,args={})=>perform({...scope,action:computerAction({appId,windowId,method,...args})})
+    const caps=await call('getCapabilities')
+    assert.ok(caps.methods.includes('listActions') && caps.methods.includes('getActionSchema'))
+    assert.ok(caps.independentSnapshots)
+    assert.deepEqual(caps.elementPointerMethods,['mouseMove','click'])
+    await call('getApps')
+    windowId=(await call('getWindows')).windows.find(w=>w.windowId.endsWith(':'+handle)).windowId
+    const shown=await call('show')
+    assert.equal(shown.restored,true,shown.message)
+    assert.equal(await messages('controls'),'ready')
+    const tree=await call('getAccessibilityTree')
+    assert.equal(tree.state,'ok',tree.message)
+    const button={elementId:tree.tree.match(/\[([^\]]+)\] Button/)[1],snapshotId:tree.snapshotId}
+    const shot=await call('screenshot')
+    assert.equal(shot.state,'ok',shot.message)
+    assert.equal(shot.treeRetained,true)
+    assert.notEqual(shot.snapshotId,tree.snapshotId)
+    await assert.rejects(call('click',{...button,snapshotId:shot.snapshotId}),/快照/)
+    const list=await call('listActions',button)
+    assert.equal(list.state,'ok',list.message)
+    assert.ok(list.actions.includes('Invoke.Invoke'),JSON.stringify(list.actions))
+    const schema=await call('getActionSchema',{action:'Value.SetValue'})
+    assert.equal(schema.state,'ok',schema.message)
+    assert.equal(schema.schema.type,'object')
+    assert.ok(schema.schema.properties.argument)
+    assert.equal(await messages('arm'),'0,0,0,Ready,False')
+    const hover=await call('mouseMove',button)
+    assert.equal(hover.dispatched,true,hover.message)
+    assert.equal(hover.systemPointerMoved,false)
+    assert.equal(hover.inputDelivery,'window-message')
+    const moved=await messages('messages')
+    assert.match(moved,/^[1-9]\d*,0,0,Ready,False$/)
+    const click=await call('click',button)
+    assert.equal(click.dispatched,true,click.message)
+    assert.equal(click.inputDelivery,'window-message')
+    assert.deepEqual(asked,['rustdesk-cua-app-access'])
+    assert.ok(points.some(p=>p.method==='click' && p.hint))
+    const delivered=await messages('messages')
+    // A real WinForms button may focus its form when it handles WM_LBUTTONDOWN.
+    // Check exact delivery and the application's response separately.
+    assert.match(delivered,/^[1-9]\d*,1,1,Invoked,(True|False)$/)
+    t.diagnostic('WinForms activation after native click: '+delivered.split(',').at(-1)+
+      ', foregroundChanged reported by provider: '+click.foregroundChanged)
+    const next=await call('getAccessibilityTree')
+    assert.equal(next.state,'ok',next.message)
+    assert.match(next.tree,/Text "Invoked"/)
+    await assert.rejects(call('mouseMove',button),/快照/)
+    const second=await call('screenshot')
+    const observed=await call('getAccessibilityTree')
+    const move=await call('mouseMove',{snapshotId:second.snapshotId,x:32,y:46})
+    assert.equal(move.dispatched,true,move.message)
+    await assert.rejects(call('listActions',{...button,snapshotId:observed.snapshotId}),/快照/)
+  })
+
 test('paired native background input delivers exact positions, holds and split events without activating the test window',
   {skip:process.platform!=='win32'||!process.env.VM_TEST_NATIVE_CUA,timeout:180000},async t=>{
     const exe=join(await home(),'CuaMessageSample.exe')

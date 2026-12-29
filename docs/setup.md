@@ -206,7 +206,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 2. 在 **完全权限 → 跟随会话** 下，配对后可直接通过 dsh 对话授权应用，无需先开放远程命令。默认授权限当前对话和配对。勾选 **记住对此应用的选择** 后，允许或拒绝仅在同一工作区、主机、桌面账户和程序路径生效。可在 **RustDesk 连接 → 远程操作权限 → Computer Use 应用权限** 移除。系统键鼠仍需单独确认。只读和工作区限制继续生效。工作区模式下需要区外审批，`never` 无法逐次批准。
 3. `getCapabilities` 不需要参数。`methods` 为插件实际动作，`native.available` 表示原生通道是否通过握手，`native.permissions` 仅反映组件报告的权限。旧助手返回原有动作并提示更新。`getApps` 列出运行中的普通应用和 `appId`。`getWindows` 带上选定的 `appId`，批准后返回标题和 `windowId`。窗口级操作带这两个 ID。窗口最小化时先用 `show` 还原，查看 `restored`、`foreground` 和实际使用的 `provider`。已还原的窗口返回 `restored=false`。若还需要前台操作，可尝试 `activate`。Windows 可能拒绝切换前台。
 4. `screenshot` 只请求目标窗口的图像。从 `0.2.2-beta.5` 起，助手会沿前台目标窗口的可见边缘绘制蓝光。连续操作间保持高亮，状态条约 10 秒后消失，当前轮次结束后边框淡出。未收到轮次开始事件时，最后一次操作后最多保持 60 秒再淡出。图片作为 dsh 附件发送，模型需支持图片输入。硬件加速或受保护内容可能显示黑屏。窗口截图上限为 16777216 像素和 16 MiB。
-5. 默认使用返回图片的像素坐标，左上角为原点。`mouseMove`、`click`、`drag`、`scroll` 均需最近一次截图的 `snapshotId` 和 `x`、`y`。`drag` 还要指定 `toX`、`toY`。`scroll` 的 `lines` 正数向下。截图两分钟后失效，操作后重新截图。键盘使用 `pressKey`（如 `ctrl+a`）或 `typeText`（单次最多 1000 个字符）。焦点、窗口大小或遮挡变化时应重新观察，勿直接重放操作。
+5. 默认使用返回图片的像素坐标，左上角为原点。使用像素坐标时，`mouseMove`、`click`、`drag`、`scroll` 均需最近一次截图的 `snapshotId` 和 `x`、`y`。`drag` 还要指定 `toX`、`toY`。`scroll` 的 `lines` 正数向下。截图两分钟后失效，操作后重新截图。键盘使用 `pressKey`（如 `ctrl+a`）或 `typeText`（单次最多 1000 个字符）。焦点、窗口大小或遮挡变化时应重新观察，勿直接重放操作。
 
 ### 查找、启动和还原应用
 
@@ -310,9 +310,39 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 {"method":"setValue","appId":"<appId>","windowId":"<windowId>","snapshotId":"<snapshotId>","elementId":"42/123","value":"示例文字"}
 ```
 
-- 树快照限当前配对、对话和窗口，最长两分钟。只有最新一次读树返回的标识有效。重新选择应用、截图或使用键鼠等其他窗口操作后需要重新读树。截图标识不能用于元素操作。
+- 树快照限当前配对、对话和窗口，最长两分钟。只有最新一次读树返回的标识有效。切换应用窗口或按坐标操作后需重新读树。截图标识不能用于元素操作。
 - `showDiff=true` 请求原生差异，没有可比较的观察时可能返回完整树。树上限 256 KiB，`truncated` 表示截断，`hasUnreadableElements` 表示有无法读取的控件。树内容可能包含敏感信息或不可信文字。
 - `dispatched` 表示组件是否已派发动作。部分控件会改变焦点。读树复核实际效果，超时后不要直接重复提交。元素操作遵循应用授权，不自动使用系统键鼠。截图只需应用授权。
+
+### 按控件悬停、点击和查询动作
+
+需要插件和 Windows 助手同时更新至 `0.2.3-beta.10` 或更高版本。助手按 **D** 断开、按 **U** 更新，按 **P** 重新配对。检查 `getCapabilities` 中的 `elementPointerMethods`、`independentSnapshots` 和 `methods`。原生组件仍使用已校验的 `0.3.0-rc.5`。旧助手可以继续使用原有功能，不能处理新请求时会提示更新。
+
+在 `vm_cua_run_code` 中，下面的 `w` 是已经选择的窗口。示例只观察一个有名为 Count 的按钮的测试窗口，并找出该按钮支持的动作。
+
+```js
+const tree = await w.getAccessibilityTree()
+const shot = await w.getScreenshot()
+const matches = [...tree.matchAll(/\[([^\]]+)\] Button "Count"/g)]
+if (!shot.treeRetained || matches.length !== 1) throw new Error('请重新观察并核对目标')
+const id = matches[0][1]
+const names = await w.listActions(id)
+inspect(shot, names)
+if (names.includes('Invoke.Invoke')) inspect(await w.getActionSchema('Invoke.Invoke'))
+```
+
+需要测试实际鼠标消息时，用 `await w.mouseMove(id)` 悬停、`await w.click(id)` 点击。悬停可能展开菜单或改变布局，界面变化时先重新读树并核对元素。支持 `mouseButton`、`clickCount` 和 `holdMs`，双击限左键。只想执行默认动作时，优先使用 `w.invoke(id)`。后台操作不会自动切换为系统键鼠，目标应用处理消息时仍可能自行激活。使用系统键鼠要显式传 `{useSystemInput:true}`，单独授权并确认目标在前台。
+
+使用 `vm_computer_use` 时，每次传入同一个 `appId`、`windowId`，再加上表中参数。
+
+| 方法 | 额外参数 | 返回内容 |
+| --- | --- | --- |
+| `listActions` | 树的 `snapshotId`、`elementId` | `actions` 列出该控件声明的动作，可能为空 |
+| `getActionSchema` | 区分大小写的 `action`，例如 `Value.SetValue` | `schema` 描述 `argument` 的类型和必填要求，查询本身不执行动作 |
+| `mouseMove` | 树的 `snapshotId`、`elementId`，不传坐标 | `hoverRoute` 和 `systemPointerMoved` 表示悬停途径及系统指针是否移动 |
+| `click` | 树的 `snapshotId`、`elementId`，可传 `button`、`count`、`holdMs` | `dispatched` 是派发回执，需重新观察确认应用响应 |
+
+同窗截图与读树可以按任意顺序进行。新截图替换旧截图，新树替换旧树。截图返回 `treeRetained:true` 时原树仍可用。切换窗口、应用身份变化、检测到外部活动或快照过期时，重新观察再操作。元素定位失败不会改点估计坐标。
 
 ### 按截图坐标滚动
 
@@ -344,7 +374,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ### 在对话中连续操作窗口
 
-从 `0.2.3-beta.9` 开始，在交互桌面或双通道中可用 `vm_cua_run_code`。插件复用 dsh 的 Node PTC 运行时。它需要宿主提供持久进程、当前对话的本地沙箱策略和工作目录。Windows 沿用已配对助手的能力，已有 beta.8 助手可以继续使用。若运行时不可用，单步 `vm_computer_use` 仍可用。
+从 `0.2.3-beta.9` 开始，在交互桌面或双通道中可用 `vm_cua_run_code`。插件复用 dsh 的 Node PTC 运行时。它需要宿主提供持久进程、当前对话的本地沙箱策略和工作目录。Windows 沿用已配对助手的能力，旧助手可运行已有方法，按元素点击、悬停和查询动作需 beta.10。若运行时不可用，单步 `vm_computer_use` 仍可用。
 
 代码在 **dsh 所在机器** 运行。当前对话选择完全权限时，代码也有相应的本机权限。请仅在可信工作区使用。按需审批时，dsh 会先显示本次代码。完全权限加 `never` 时先在面板中授权本次连接。第一次访问应用和首次请求系统键鼠仍各自需要授权。代码环境按对话和桌面配对隔离，侧聊可以共享连接，但不能读取其他对话的变量。
 
@@ -375,8 +405,8 @@ inspect(tree.slice(0, 1200), await w.getScreenshot())
 | --- | --- |
 | 能力与应用 | `cua.getCapabilities()`、`cua.getState()`、`cua.listApps()`、`cua.findApps(name)`、`cua.getApp(id)`。旧助手可用 `cua.getApps()` |
 | 应用和窗口 | `app.launch()`、`app.show()`、`app.activate()`、`app.getWindows()`、`app.getWindow(windowId)`、`w.show()`、`w.activate()`。启动后若 `windowReady=false`，请重新列出应用 |
-| 控件 | `w.getAccessibilityTree(options)` 返回字符串，`w.lastTree` 保存完整观察。读树后可用 `w.invoke(id)`、`w.setValue(id,value)`、`w.selectText(id,text,options)`、`w.performAction(id,name,argument)` |
-| 指针 | `w.getScreenshot()`、`w.mouseMove([x,y])`、`w.click([x,y],{clickCount:1,holdMs:50})`、`w.drag(from,to)`、`w.toggleMouse(button,direction,options)`。相对坐标用 `{relative:true}` 和 0–999 的整数 |
+| 控件 | `w.getAccessibilityTree(options)` 返回字符串，`w.lastTree` 保存完整观察。读树后可用 `w.invoke(id)`、`w.setValue(id,value)`、`w.selectText(id,text,options)`、`w.performAction(id,name,argument)`、`w.listActions(id)` 和 `w.getActionSchema(name)` |
+| 指针 | `w.getScreenshot()`、`w.mouseMove(id)`、`w.click(id)`、`w.mouseMove([x,y])`、`w.click([x,y],{clickCount:1,holdMs:50})`、`w.drag(from,to)`、`w.toggleMouse(button,direction,options)`。相对坐标用 `{relative:true}` 和 0–999 的整数 |
 | 键盘 | `w.pressKey('a',['ctrl'])`、`w.sendKeyEvent(key,direction,options)`。按住后及时用相同目标发送 `up` |
 | 系统输入 | `w.typeText(text,{useSystemInput:true})`、`w.paste(text,{useSystemInput:true})`、`w.scroll({x,y,deltaLinesY:3,useSystemInput:true})`。只支持纵向滚动，粘贴覆盖剪贴板 |
 

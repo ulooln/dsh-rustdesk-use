@@ -88,12 +88,29 @@ public class CuaShowSample : Form {
     void ReportProbe() {
         Console.WriteLine(String.Join(",",moved,clicked,dragged,pressed,chord,activated));
     }
+    // Background button messages can reach the control even when WinForms
+    // declines Click because the hardware cursor is elsewhere. Report actual
+    // in-bounds delivery, including duplicates, separately from that event.
+    sealed class MessageButton : Button {
+        internal int moves, downs, ups;
+        protected override void WndProc(ref Message m) {
+            if (m.Msg>=0x200 && m.Msg<=0x202) {
+                int xy=unchecked((int)m.LParam.ToInt64());
+                if (ClientRectangle.Contains((short)xy,(short)(xy>>16))) {
+                    if (m.Msg==0x200) moves++;
+                    if (m.Msg==0x201) downs++;
+                    if (m.Msg==0x202) ups++;
+                }
+            }
+            base.WndProc(ref m);
+        }
+    }
     [STAThread] static void Main(string[] args) {
         if (args.Length==2) SetProcessDpiAwarenessContext(new IntPtr(-4));
         var form = new CuaShowSample { Text="DSH CUA restore test", Width=335, Height=190,
             StartPosition=FormStartPosition.Manual, Left=16, Top=60, ShowInTaskbar=true, WindowState=FormWindowState.Minimized };
         var box = new TextBox { Name="editor", AccessibleName="Memo", Text="hello world", Top=5, Width=260 };
-        var button = new Button { Text="Count", Top=38, Width=120 };
+        var button = new MessageButton { Text="Count", Top=38, Width=120 };
         var check = new CheckBox { Text="Test option", Top=70, Width=160 };
         var label = new Label { Text="Ready", Top=104, Width=260 };
         button.Click += delegate { label.Text="Invoked"; };
@@ -121,7 +138,16 @@ public class CuaShowSample : Form {
                         form.Controls.AddRange(new Control[] {box, button, check, label});
                     }));
                     Console.WriteLine("ready");
-                    if (Console.ReadLine()=="rename") {
+                    while ((command=Console.ReadLine())=="messages" || command=="arm") {
+                        form.Invoke(new System.Action(delegate {
+                            if (command=="arm") {
+                                button.moves=button.downs=button.ups=0;
+                                form.activated=false;
+                            }
+                            Console.WriteLine(String.Join(",",button.moves,button.downs,button.ups,label.Text,form.activated));
+                        }));
+                    }
+                    if (command=="rename") {
                         form.Invoke(new System.Action(delegate {
                             SetId(form.Handle,"Dsh.Cua.New."+Guid.NewGuid().ToString("N"));
                         }));

@@ -109,6 +109,13 @@ Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目�
 
 自动化测试用两个原生客户端在同一专用窗口验证跨客户端活动，用模拟通知覆盖外部输入、监视异常和按键释放。Win32 时间边界测试传入合成时钟，无需移动真实鼠标。
 
+## 验证元素指针和两种快照
+
+1. 更新助手并重新配对，确认 `getCapabilities` 含 `independentSnapshots:true`、`elementPointerMethods`、`listActions` 和 `getActionSchema`。在旧助手上，使用新接口应提示更新，避免派发坐标输入。
+2. 在专用窗口执行读树、截图、查询控件动作和参数定义、按元素悬停和点击。检查原始控件收到的鼠标移动、按下和抬起消息，以及点击后的控件状态。区分应用自行激活与系统输入授权。
+3. 先截图再读树，用截图 ID 和像素坐标悬停。交换两类 ID、混用控件和坐标、使用旧树或跨对话操作均应被拒绝。
+4. 单独运行 Windows 实测可用 `node --test --test-name-pattern="paired native AX keeps" test/desktop.test.mjs`。需要设置 `VM_TEST_NATIVE_CUA`，并在测试时保持桌面空闲。
+
 ## 验证持久桌面程序
 
 1. 设置 `DSH_TOOLS_ENTRY` 指向装有 Node PTC 的 dsh 环境中 `@deepseek-ai/dsh-tools` 的入口文件。执行 `node --test test/cua-program.test.mjs test/modes.test.mjs`。运行时测试使用真实 Node 子进程和模拟的桌面回执。未设置时跳过该集成项。

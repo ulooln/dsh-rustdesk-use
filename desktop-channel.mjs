@@ -141,8 +141,8 @@ export function newerHelper(candidate, current) {
 // Shared validation. Only these fields can reach the fixed Windows adapter.
 export const legacyComputerMethods = ['getApps','getWindows','activate','screenshot','mouseMove','click','scroll','drag','pressKey','typeText']
 export const basicComputerMethods = ['getCapabilities',...legacyComputerMethods,'show']
-export const elementMethods = ['invoke','setValue','selectText','performAction']
-export const accessibilityMethods = ['getAccessibilityTree',...elementMethods]
+export const elementMethods = ['invoke','setValue','selectText','performAction','listActions']
+export const accessibilityMethods = ['getAccessibilityTree','getActionSchema',...elementMethods]
 export const discoveryMethods = ['listApps','findApps']
 export const appMethods = [...discoveryMethods,'app.launch','app.show']
 export const eventMethods = ['sendKeyEvent','toggleMouse']
@@ -185,6 +185,53 @@ function nativeValue(value,depth=0) {
   const keys=Object.keys(value)
   return keys.length<=64 && keys.every(key=>key.length<=128 && !['__proto__','prototype','constructor'].includes(key) &&
     nativeValue(key,depth+1) && nativeValue(value[key],depth+1))
+}
+
+const actionPattern=/^[A-Za-z][A-Za-z0-9_]{0,63}\.[A-Za-z][A-Za-z0-9_]{0,63}$/
+export const actionQuery = method=>method==='listActions' || method==='getActionSchema'
+export const elementPointer = a=>a.elementId!==undefined && (a.method==='mouseMove' || a.method==='click')
+export const treeRequest = a=>accessibilityMethods.includes(a.method) || elementPointer(a)
+export function validHover(result,system) {
+  return ['window-message','accessibility','system-pointer'].includes(result.hoverRoute) &&
+    typeof result.systemPointerMoved==='boolean' &&
+    (system || (!result.systemPointerMoved && result.hoverRoute!=='system-pointer'))
+}
+export function validActions(names) {
+  return Array.isArray(names) && names.length<=256 && names.every(name=>typeof name==='string' && actionPattern.test(name))
+}
+export function validActionSchema(schema) {
+  const {properties,required}=schema??{}
+  const argument=properties?.argument
+  return schema?.type==='object' && schema.additionalProperties===false && Object.keys(schema).length===4 &&
+    properties && Object.keys(properties).length===1 && argument && typeof argument==='object' && !Array.isArray(argument) &&
+    Array.isArray(required) && (!required.length || (required.length===1 && required[0]==='argument')) &&
+    nativeValue(schema) && Buffer.byteLength(JSON.stringify(schema))<=32768
+}
+
+// Both ends retain a pixel mapping and an AX-relative mapping independently.
+// Neither is the native element snapshot, which lives on the Windows AX pipe.
+export function coordinateFrames() {
+  let shot, tree
+  const same = (frame,action,owner)=>frame && frame.owner===owner && frame.appId===action.appId &&
+    frame.windowId===action.windowId && Date.now()<frame.expires
+  return {
+    clear() { shot=tree=undefined },
+    before(action,owner,coexist=true) {
+      const {method}=action
+      if (method==='getCapabilities') return
+      if (!same(shot,action,owner) || !coexist || (method!=='getAccessibilityTree' && !actionQuery(method))) shot=undefined
+      if (!same(tree,action,owner) || !coexist || (method!=='screenshot' && !actionQuery(method))) tree=undefined
+    },
+    save(frame,owner) {
+      const item={...frame,owner,expires:Date.now()+treeLifetime}
+      if (frame.tree) tree=item
+      else shot=item
+    },
+    select(action,owner) {
+      const frame=action.snapshotId===shot?.snapshotId ? shot : tree
+      if (same(frame,action,owner) && frame.snapshotId===action.snapshotId) return frame
+    }
+  }
 }
 
 export function computerAction(args) {
@@ -269,10 +316,14 @@ export function computerAction(args) {
     }
     return action
   }
-  if (elementMethods.includes(method)) {
+  if (method==='getActionSchema') {
+    token('action',actionPattern)
+    return action
+  }
+  if (elementMethods.includes(method) || elementPointer(args)) {
     token('snapshotId',/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/)
     token('elementId',/^[^\s\x00-\x1f\x7f\[\]]{1,1024}$/u)
-    if (method==='performAction') token('action',/^[A-Za-z][A-Za-z0-9_]{0,63}\.[A-Za-z][A-Za-z0-9_]{0,63}$/)
+    if (method==='performAction') token('action',actionPattern)
     if (method==='setValue' || (method==='performAction' && args.argument!==undefined)) {
       const key=method==='setValue'?'value':'argument'
       need(nativeValue(args[key]) && Buffer.byteLength(JSON.stringify(args[key]))<=32768,key)
@@ -290,17 +341,24 @@ export function computerAction(args) {
         action.selectionType=args.selectionType
       }
     }
-    return action
+    if (!elementPointer(action)) return action
   }
   if (pointerMethods.includes(method)) {
-    token('snapshotId',/^[a-f0-9-]{36}$/)
-    for (const k of method === 'drag' ? ['x','y','toX','toY'] : ['x','y']) {
-      need(Number.isInteger(args[k]) && args[k]>=0 && args[k]<(action.normalized?1000:32768),k)
-      action[k] = args[k]
+    if (elementPointer(action)) {
+      need(['x','y','toX','toY','relative','normalized'].every(k=>args[k]===undefined),'elementId 不能与坐标或相对定位混用')
+      need(args.modifiers===undefined,'modifiers')
+    } else {
+      need(args.elementId===undefined,'elementId')
+      token('snapshotId',/^[a-f0-9-]{36}$/)
+      for (const k of method === 'drag' ? ['x','y','toX','toY'] : ['x','y']) {
+        need(Number.isInteger(args[k]) && args[k]>=0 && args[k]<(action.normalized?1000:32768),k)
+        action[k] = args[k]
+      }
     }
     if (method === 'click') {
       action.button = args.button ?? 'left'
       action.count = args.count ?? 1
+      if (elementPointer(action)) need(action.button==='left' || action.count===1,'仅支持左键双击')
       if (action.holdMs) need(action.count===1 || action.holdMs<=maxClickHoldMs/2,'holdMs × count')
       need(['left','right','middle'].includes(action.button) && [1,2].includes(action.count),'button / count')
     } else if (method === 'scroll') {

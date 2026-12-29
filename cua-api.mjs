@@ -27,16 +27,19 @@ export function installCua() {
     return result
   }
   function point(p) {
-    if (!Array.isArray(p) || p.length!==2) throw new Error('请提供 [x,y]，按元素操作请用 invoke。')
+    if (!Array.isArray(p) || p.length!==2) throw new Error('请提供 [x,y]，click 和 mouseMove 也接受元素 ID。')
     return {x:p[0],y:p[1]}
   }
   function windowHandle(appId,windowId) {
     const call = (method,params) => step(method,{...params,appId,windowId})
-    let frame, tree
+    let frame, tree, latest
     const element = (method,elementId,params) => call(method,{...params,elementId,snapshotId:tree?.snapshotId})
     function pointer(method,p,options,params) {
       if (options?.modifiers?.length) throw new Error('指针操作不支持 modifiers。')
-      return call(method,{...options,...params,...point(p),snapshotId:frame})
+      if (typeof p==='string' && (method==='click' || method==='mouseMove'))
+        return element(method,p,{...options,...params})
+      const snapshotId=options?.relative || options?.normalized ? latest : frame
+      return call(method,{...options,...params,...point(p),snapshotId})
     }
     return {
       appId,windowId,
@@ -44,15 +47,18 @@ export function installCua() {
       activate:()=>call('activate'),
       async getScreenshot() {
         const result = await call('screenshot')
-        frame = result.snapshotId
+        frame = latest = result.snapshotId
+        if (!result.treeRetained) tree=undefined
         return result
       },
       async getAccessibilityTree(options) {
         tree = await call('getAccessibilityTree',options)
-        frame = tree.snapshotId
+        latest = tree.snapshotId
         return tree.tree
       },
       get lastTree() { return tree },
+      listActions:async id=>(await element('listActions',id)).actions,
+      getActionSchema:async action=>(await call('getActionSchema',{action})).schema,
       invoke:id=>element('invoke',id),
       setValue:(id,value)=>element('setValue',id,{value}),
       selectText:(id,text,options)=>element('selectText',id,{...options,text}),

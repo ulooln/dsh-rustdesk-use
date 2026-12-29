@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { createCuaPrograms, programArgs, programOutput } from '../cua-program.mjs'
 
 const appId='b'.repeat(24), windowId='123:456:789'
-const snapshotId=randomUUID()
+const snapshotId=randomUUID(), screenshotId=randomUUID()
 const image={id:'trusted-attachment',width:800,height:400}
 const reply = action=>{
   const {method} = action
@@ -14,7 +14,9 @@ const reply = action=>{
   if (method==='listApps') return {...ok,apps:[{appId,name:'Demo',isRunning:true}]}
   if (method==='getWindows') return {...ok,windows:[{windowId,title:'Test'}]}
   if (method==='getAccessibilityTree') return {...ok,tree:'[42] Refresh',snapshotId}
-  if (method==='screenshot') return {...ok,attachment:image,snapshotId,pixelWidth:800,pixelHeight:400}
+  if (method==='screenshot') return {...ok,attachment:image,snapshotId:screenshotId,treeRetained:true,pixelWidth:800,pixelHeight:400}
+  if (method==='listActions') return {...ok,actions:['Invoke.Invoke']}
+  if (method==='getActionSchema') return {...ok,schema:{type:'object',properties:{argument:{}},required:[],additionalProperties:false}}
   return {...ok,dispatched:true}
 }
 function fixture(run) {
@@ -170,6 +172,29 @@ test('real DSH Node REPL keeps variables, objects, AX and screenshot handles acr
     assert.equal(actions[3].snapshotId,snapshotId)
     assert.equal(actions[5].count,2)
     assert.equal(actions[5].useSystemInput,false)
+    assert.equal(actions[5].snapshotId,screenshotId)
+    const elements=await run(`
+      await w.getAccessibilityTree()
+      await w.getScreenshot()
+      const names=await w.listActions('42')
+      const schema=await w.getActionSchema(names[0])
+      await w.mouseMove('42')
+      await w.click('42',{mouseButton:'right',holdMs:80})
+      schema.type
+    `)
+    assert.equal(elements.value,'object',elements.message)
+    assert.equal(actions.at(-4).snapshotId,snapshotId)
+    assert.equal(actions.at(-3).action,'Invoke.Invoke')
+    assert.deepEqual(actions.at(-2),{appId,windowId,method:'mouseMove',snapshotId,elementId:'42',useSystemInput:false})
+    assert.deepEqual(actions.at(-1),{appId,windowId,method:'click',snapshotId,elementId:'42',useSystemInput:false,
+      button:'right',count:1,holdMs:80})
+    const reverse=await run(`
+      await w.getScreenshot()
+      await w.getAccessibilityTree()
+      await w.mouseMove([20,30])
+    `)
+    assert.equal(reverse.state,'ok',reverse.message)
+    assert.equal(actions.at(-1).snapshotId,screenshotId)
     const third=await run(`
       for (const k of ['a','c']) await w.pressKey(k,['ctrl'])
       inspect(screen)
