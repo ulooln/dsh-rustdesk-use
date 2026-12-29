@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
-import { actionQuery, coordinateFrames, elementPointer, treeRequest, validActions, validActionSchema, validHover,
+import { nativeGesture, actionQuery, coordinateFrames, elementPointer, treeRequest, validActions, validActionSchema, validHover,
   computerAction, computerMethods, basicComputerMethods, appMethods, discoveryMethods, pointerMethods,
   inputGap, recentActivityWindowMs, maxTreeBytes, treeLifetime, nativeInputMethods, eventMethods, holdTimeoutMs, maxClickHoldMs, inputMethods, inputBlock, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
@@ -449,7 +449,7 @@ const appMismatch='原生 CUA 未匹配到此窗口的应用标识'
 // not scale across a resize or clamp a click into the nearest visible control.
 export function messageParams(action,before,bounds) {
   const {method,x,y,toX,toY,button,count}=action
-  if (!['mouseMove','click','drag'].includes(method) || action.useSystemInput===true) throw Error('CUA_ROUTE')
+  if (!['mouseMove','click','drag','scroll'].includes(method) || action.useSystemInput===true) throw Error('CUA_ROUTE')
   const {outer,visible}=before
   if (action.frameAumid!==before.aumid || action.width!==outer.width || action.height!==outer.height ||
       ![outer,visible].some(r=>matchesBounds(bounds,r)))
@@ -462,9 +462,11 @@ export function messageParams(action,before,bounds) {
   }
   const from=point(x,y)
   if (method==='mouseMove') return {...from,useSystemInput:false}
-  if (method==='click') return {...from,mouseButton:button,clickCount:count,...(action.holdMs!==undefined && {holdMs:action.holdMs})}
+  if (method==='scroll') return {...from,deltaLinesX:action.deltaLinesX,deltaLinesY:action.deltaLinesY}
+  const options={...(button!==undefined && {mouseButton:button}),...(action.modifiers && {modifiers:action.modifiers})}
+  if (method==='click') return {...from,...options,clickCount:count,...(action.holdMs!==undefined && {holdMs:action.holdMs})}
   const to=point(toX,toY)
-  return {fromX:from.x,fromY:from.y,toX:to.x,toY:to.y,durationMs:300,steps:20}
+  return {fromX:from.x,fromY:from.y,toX:to.x,toY:to.y,durationMs:300,steps:20,...options}
 }
 
 // One background keyboard recipient per gesture. Closing stdin also releases
@@ -545,13 +547,13 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
       await clear()
       if (held) return blocked('input_changed','按住期间目标、对话或有效期已变化，已请求释放，请核对后再操作。')
     }
-    if (method==='paste' && !system) {
+    if ((method==='paste' || method==='scroll') && !system) {
       await clear()
       return inputBlock(action,true)
     }
-    if (current && !current.held.length && (method==='click' || method==='paste')) await clear()
+    if (current && !current.held.length && (method==='click' || method==='paste' || nativeGesture(action))) await clear()
     // Element IDs belong to the AX connection, not this coordinate input pipe.
-    const extended=!elementPointer(action) && (nativeInputMethods.includes(method) || action.holdMs!==undefined)
+    const extended=!elementPointer(action) && (nativeInputMethods.includes(method) || action.holdMs!==undefined || nativeGesture(action))
     const move=!elementPointer(action) && method==='mouseMove' && (current?.held.length || (!system && owner))
     if (!extended && !move) {
       if (current && method!=='screenshot') {
@@ -630,7 +632,9 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
           params={text:action.text,format:action.format,maxClipboardBytes:32*1024*1024,pasteReadTimeoutMs:1000,
             maxElements:2000,maxDepth:25}
         } else {
-          params={...await inputPosition(call,target,action,before),useSystemInput:system}
+          params=await inputPosition(call,target,action,before)
+          // Windows scroll is always system input and has no route flag in CUA.
+          if (method!=='scroll') params.useSystemInput=system
         }
         if (!releasing) await action[checkActivity]?.()
         assertLive()
@@ -685,7 +689,8 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
         unsupported_arch:'原生输入需要 Windows x64。',INPUT_TIMEOUT:'按住已超时。',CUA_FRAME:'窗口尺寸或位置已变化，请重新观察。',
         CLIPBOARD_BUSY:'剪贴板正被其他程序使用。',CLIPBOARD_UNAVAILABLE:'无法写入剪贴板。',
         ACCESS_DENIED:'请检查桌面解锁状态和窗口权限。',UNSUPPORTED:'此窗口不支持该输入方式。',
-        WINDOW_NOT_FOREGROUND:'请核对前台窗口。'}
+        INVALID_ARGUMENT:'原生 CUA 不支持该输入参数。',INVALID_PARAMS:'原生 CUA 不接受本次参数。',
+        WINDOW_OBSCURED:'鼠标目标被遮挡，请检查窗口。',WINDOW_NOT_FOREGROUND:'请核对前台窗口。'}
       return {state:'error',reason:'native_input',...(!submitted && {executed:false}),
         message:(Object.hasOwn(reasons,error.message)?reasons[error.message]:'无法确认原生输入状态。')+
           (submitted?'请先核对窗口及键鼠状态，勿直接重发。':'未派发输入。')}
@@ -878,7 +883,7 @@ export async function desktopComputer(action,signal,locations=cuaLocations,catal
   const {method,windowId}=action
   if (method==='app.show') return showApplication(action.appId,signal,locations)
   if (appMethods.includes(method)) return applicationAction(action,signal,locations,catalog)
-  if (action.holdMs!==undefined || action.normalized) throw Error('此操作需要配对的输入会话。')
+  if (action.holdMs!==undefined || action.normalized || nativeGesture(action)) throw Error('此操作需要配对的输入会话。')
   if (!basicComputerMethods.includes(method)) throw Error('元素操作需要配对的原生 CUA 会话。')
   if (inputMethods.includes(method) && action.useSystemInput!==true)
     return inputBlock(action,true) ?? windowMessage(action,signal,locations)
@@ -992,17 +997,18 @@ export function animationWorker(signal,log,launch=spawn,systemRoot=process.env.S
         send({code})
       }
       if (!action.windowId) return // Pre-warm on authorized window selection.
-      const {method,appId,windowId,x,y,toX,toY,button,count,lines,direction,useSystemInput}=action
-      send({owner,method,appId,windowId,x,y,toX,toY,button,count,lines,direction,useSystemInput})
+      const {method,appId,windowId,x,y,toX,toY,button,count,lines,deltaLinesX,deltaLinesY,direction,useSystemInput}=action
+      send({owner,method,appId,windowId,x,y,toX,toY,button,count,lines,deltaLinesX,deltaLinesY,direction,useSystemInput})
     },
-    point(owner,{method,appId,windowId,direction,count,holdMs,useSystemInput},{x,y,toX,toY,width,height,held},wait) {
+    point(owner,{method,appId,windowId,direction,button,count,holdMs,lines,deltaLinesX,deltaLinesY,useSystemInput},{x,y,toX,toY,width,height,held},wait) {
       if (!child || signal.aborted || child.stdin.destroyed) return
       settle()
       const ticket=wait && !useSystemInput ? ++serial : 0
       // Native input waits at most 2 s. Fail open for visual feedback only.
       // Never delay a release, wait on a non-waiting frame, or write user data.
       const ready=ticket ? new Promise(resolve=>{ pending={resolve,ticket,timer:setTimeout(settle,850)} }) : undefined
-      send({point:true,owner,appId,windowId,method,direction,count,holdMs,useSystemInput,x,y,toX,toY,width,height,held,ticket})
+      send({point:true,owner,appId,windowId,method,direction,button,count,holdMs,lines,deltaLinesX,deltaLinesY,
+        useSystemInput,x,y,toX,toY,width,height,held,ticket})
       return ready
     },
     control(owner,method) { send({owner,method}) }
@@ -1122,6 +1128,7 @@ function accessibilitySession(signal,locations) {
       if (pointer) {
         params.useSystemInput=action.useSystemInput
         if (method==='click') {
+          if (action.modifiers) params.modifiers=action.modifiers
           params.mouseButton=action.button
           params.clickCount=action.count
           if (action.holdMs!==undefined) params.holdMs=action.holdMs
@@ -1455,17 +1462,18 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           paired = {sessionId,user,integrity:status.integrity}
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
-            cueProtocol:1,computerProtocol:3,elementProtocol:1,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
+            cueProtocol:1,computerProtocol:3,pointerProtocol:1,elementProtocol:1,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
             computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
         }
       }
       if (op === 'computer_use') {
-        const action = computerAction(meta.action)
+        const {treeOwner,inputOwner,...request}=meta.action
+        const action = computerAction(request)
         const route=inputMethods.includes(action.method) ? (action.useSystemInput?' · 系统键鼠':' · 后台消息') : ''
         log('Computer Use · ' + action.method + route + ' · ' + project)
-        result = await windows(action,owner ?? 'legacy',meta.action.treeOwner,meta.action.inputOwner)
+        result = await windows(action,owner ?? 'legacy',treeOwner,inputOwner)
       }
       if (op==='exec' || op==='workspaceExec') await inputs.clear()
       if (op === 'workspaceExec') {

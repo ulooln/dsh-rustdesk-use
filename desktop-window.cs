@@ -19,7 +19,7 @@ using System.Windows.Forms;
 public static class DshWindow {
     public class Action {
         public string method, appId, windowId, snapshotId, key, text, button, owner;
-        public int width, height, x, y, toX, toY, lines, count;
+        public int width, height, x, y, toX, toY, lines, deltaLinesX, deltaLinesY, count;
         public bool useSystemInput,point,held;
         public int holdMs,ticket;
         public string expectedAumid, direction;
@@ -385,8 +385,11 @@ public static class DshWindow {
                 case "mouseMove": return "移动指针";
                 case "click": return a.count==2 ? "双击" : a.button=="right" ? "右键单击" :
                     a.button=="middle" ? "中键单击" : "单击";
-                case "scroll": return a.lines>0 ? "向下滚动" : "向上滚动";
-                case "drag": return "拖动";
+                case "scroll":
+                    if (a.deltaLinesX!=0 && a.deltaLinesY!=0) return "双向滚动";
+                    if (a.deltaLinesX!=0) return a.deltaLinesX>0 ? "向左滚动" : "向右滚动";
+                    return a.lines>0 || a.deltaLinesY<0 ? "向下滚动" : "向上滚动";
+                case "drag": return a.button=="right" ? "右键拖动" : a.button=="middle" ? "中键拖动" : "拖动";
                 default: return "";
             }
         }

@@ -37,10 +37,20 @@ public class CuaShowSample : Form {
     // to its own HWND. Consume them before WinForms tries to focus a control.
     bool probe, activated, moved, clicked, pressed, dragged, chord;
     int startHold, duration, buttonDown, buttonUp, keyDown, keyUp;
+    int ctrlDown, ctrlUp, rightDown, rightMove, rightUp, middleDown, middleUp;
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     protected override void WndProc(ref Message m) {
         if (probe) {
             int xy=unchecked((int)m.LParam.ToInt64());
+            int flags=unchecked((int)m.WParam.ToInt64()) & 31;
+            if (m.Msg==0x201 && xy==(79 | (42<<16)) && flags==9) ctrlDown++;
+            if (m.Msg==0x202 && xy==(79 | (42<<16)) && flags==8) ctrlUp++;
+            if (m.Msg==0x204 && xy==(31 | (45<<16)) && flags==6) rightDown++;
+            if (m.Msg==0x200 && xy==(113 | (65<<16)) && flags==6) rightMove++;
+            if (m.Msg==0x205 && xy==(113 | (65<<16)) && flags==4) rightUp++;
+            if (m.Msg==0x207 && xy==(34 | (47<<16)) && flags==16) middleDown++;
+            if (m.Msg==0x208 && xy==(115 | (63<<16)) && flags==0) middleUp++;
+            if (m.Msg>=0x204 && m.Msg<=0x209) return;
             if (m.Msg==0x200 && xy==(53 | (44<<16))) moved=true;
             if (m.Msg==0x202 && xy==(64 | (40<<16))) clicked=true;
             if (m.Msg==0x202 && xy==(97 | (66<<16))) dragged=true;
@@ -92,17 +102,43 @@ public class CuaShowSample : Form {
     // declines Click because the hardware cursor is elsewhere. Report actual
     // in-bounds delivery, including duplicates, separately from that event.
     sealed class MessageButton : Button {
-        internal int moves, downs, ups;
+        internal int moves, downs, ups, ctrlClicks;
         protected override void WndProc(ref Message m) {
             if (m.Msg>=0x200 && m.Msg<=0x202) {
                 int xy=unchecked((int)m.LParam.ToInt64());
                 if (ClientRectangle.Contains((short)xy,(short)(xy>>16))) {
                     if (m.Msg==0x200) moves++;
-                    if (m.Msg==0x201) downs++;
+                    if (m.Msg==0x201) {
+                        downs++;
+                        if ((m.WParam.ToInt64()&8)!=0) ctrlClicks++;
+                    }
                     if (m.Msg==0x202) ups++;
                 }
             }
             base.WndProc(ref m);
+        }
+    }
+    // Opt-in scroll test. Observe only this form's UI thread, never consume
+    // another application's input. Restore the cursor only if still at our point.
+    sealed class WheelProbe : IMessageFilter {
+        readonly System.Drawing.Point before=Cursor.Position;
+        internal readonly System.Drawing.Point target;
+        internal int horizontal, vertical;
+        internal WheelProbe(Form owner) {
+            target=new System.Drawing.Point(owner.Left+84,owner.Top+81);
+        }
+        public bool PreFilterMessage(ref Message m) {
+            if (m.Msg!=0x20A && m.Msg!=0x20E) return false;
+            int delta=unchecked((short)(m.WParam.ToInt64()>>16));
+            if (m.Msg==0x20A) vertical+=delta;
+            else horizontal+=delta;
+            return true;
+        }
+        internal void Finish() {
+            Application.RemoveMessageFilter(this);
+            var p=Cursor.Position;
+            if (Math.Abs(p.X-target.X)<=1 && Math.Abs(p.Y-target.Y)<=1) Cursor.Position=before;
+            Console.WriteLine(String.Join(",",horizontal,vertical));
         }
     }
     [STAThread] static void Main(string[] args) {
@@ -127,6 +163,10 @@ public class CuaShowSample : Form {
                     while ((command=Console.ReadLine())!=null) {
                         if (command=="report") form.Invoke(new System.Action(form.ReportProbe));
                         else if (command=="pointer") form.Invoke(new System.Action(form.ReportPointer));
+                        else if (command=="gestures") form.Invoke(new System.Action(delegate {
+                            Console.WriteLine(String.Join(",",form.ctrlDown,form.ctrlUp,form.rightDown,
+                                form.rightMove,form.rightUp,form.middleDown,form.middleUp,form.activated));
+                        }));
                         else if (command=="events") form.Invoke(new System.Action(delegate {
                             Console.WriteLine(String.Join(",",form.duration,form.buttonDown,form.buttonUp,
                                 form.keyDown,form.keyUp,form.activated ? 1 : 0));
@@ -138,7 +178,11 @@ public class CuaShowSample : Form {
                         form.Controls.AddRange(new Control[] {box, button, check, label});
                     }));
                     Console.WriteLine("ready");
-                    while ((command=Console.ReadLine())=="messages" || command=="arm") {
+                    while ((command=Console.ReadLine())=="messages" || command=="arm" || command=="ctrl") {
+                        if (command=="ctrl") {
+                            form.Invoke(new System.Action(delegate { Console.WriteLine(button.ctrlClicks); }));
+                            continue;
+                        }
                         form.Invoke(new System.Action(delegate {
                             if (command=="arm") {
                                 button.moves=button.downs=button.ups=0;
@@ -146,6 +190,18 @@ public class CuaShowSample : Form {
                             }
                             Console.WriteLine(String.Join(",",button.moves,button.downs,button.ups,label.Text,form.activated));
                         }));
+                    }
+                    if (command=="wheel") {
+                        WheelProbe wheel=null;
+                        form.Invoke(new System.Action(delegate {
+                            form.Activate();
+                            wheel=new WheelProbe(form);
+                            Application.AddMessageFilter(wheel);
+                            Console.WriteLine(Form.ActiveForm==form ? "active" : "inactive");
+                        }));
+                        Console.ReadLine();
+                        form.Invoke(new System.Action(wheel.Finish));
+                        Console.ReadLine();
                     }
                     if (command=="rename") {
                         form.Invoke(new System.Action(delegate {

@@ -35,7 +35,10 @@ export function installCua() {
     let frame, tree, latest
     const element = (method,elementId,params) => call(method,{...params,elementId,snapshotId:tree?.snapshotId})
     function pointer(method,p,options,params) {
-      if (options?.modifiers?.length) throw new Error('指针操作不支持 modifiers。')
+      if (options!==undefined && (!options || typeof options!=='object' || Array.isArray(options)))
+        throw new Error('指针操作的选项必须是对象。')
+      for (const key of ['method','appId','windowId','snapshotId','elementId','toX','toY',...(method==='scroll'?[]:['x','y'])])
+        if (Object.hasOwn(options??{},key)) throw new Error('请勿在选项中覆盖 '+key+'。')
       if (typeof p==='string' && (method==='click' || method==='mouseMove'))
         return element(method,p,{...options,...params})
       const snapshotId=options?.relative || options?.normalized ? latest : frame
@@ -64,14 +67,9 @@ export function installCua() {
       selectText:(id,text,options)=>element('selectText',id,{...options,text}),
       performAction:(id,action,argument)=>element('performAction',id,{action,argument}),
       mouseMove:(p,options)=>pointer('mouseMove',p,options),
-      click:(p,options={})=>pointer('click',p,options,{
-        button:options.mouseButton ?? options.button,count:options.clickCount ?? options.count
-      }),
+      click:(p,options)=>pointer('click',p,options),
       drag:(from,to,options)=>pointer('drag',from,options,{toX:point(to).x,toY:to[1]}),
-      scroll(options) {
-        if (options.deltaLinesX) throw new Error('只支持纵向滚动。')
-        return pointer('scroll',[options.x,options.y],options,{lines:options.deltaLinesY ?? options.lines})
-      },
+      scroll:options=>pointer('scroll',[options?.x,options?.y],options),
       pressKey(key,modifiers=[],options) {
         if (!Array.isArray(modifiers)) throw new Error('按键格式为 pressKey(key, modifiers[], options)。')
         return call('pressKey',{...options,key:[...modifiers,key].join('+')})

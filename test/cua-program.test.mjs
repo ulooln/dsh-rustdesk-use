@@ -188,6 +188,21 @@ test('real DSH Node REPL keeps variables, objects, AX and screenshot handles acr
     assert.deepEqual(actions.at(-2),{appId,windowId,method:'mouseMove',snapshotId,elementId:'42',useSystemInput:false})
     assert.deepEqual(actions.at(-1),{appId,windowId,method:'click',snapshotId,elementId:'42',useSystemInput:false,
       button:'right',count:1,holdMs:80})
+    const gestures=await run(`
+      await w.getAccessibilityTree()
+      await w.click('42',{modifiers:['control','shift']})
+      await w.getScreenshot()
+      await w.drag([1,2],[7,8],{mouseButton:'right',modifiers:['alt']})
+      await w.getScreenshot()
+      await w.scroll({x:50,y:40,deltaLinesX:-3,useSystemInput:true})
+    `)
+    assert.equal(gestures.state,'ok',gestures.message)
+    assert.deepEqual(actions.at(-5).modifiers,['ctrl','shift'])
+    assert.equal(actions.at(-5).elementId,'42')
+    assert.deepEqual(actions.at(-3),{appId,windowId,method:'drag',snapshotId:screenshotId,x:1,y:2,toX:7,toY:8,
+      button:'right',modifiers:['alt'],useSystemInput:false})
+    assert.deepEqual(actions.at(-1),{appId,windowId,method:'scroll',snapshotId:screenshotId,x:50,y:40,
+      deltaLinesX:-3,deltaLinesY:0,useSystemInput:true})
     const reverse=await run(`
       await w.getScreenshot()
       await w.getAccessibilityTree()

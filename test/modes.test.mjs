@@ -306,7 +306,7 @@ test('full access can request native application consent without granting shell 
   assert.equal((await use()).reason,'full_mode_required')
   await change('execution',{mode:'full',code:'a'.repeat(32)})
   assert.equal((await tool('status')).capabilities.computerUse,true)
-  await assert.rejects(tool('computer_use',{method:'scroll',lines:2}),/scroll 需要 appId、windowId、snapshotId、x、y、lines/)
+  await assert.rejects(tool('computer_use',{method:'scroll',lines:2}),/scroll 需要 appId、windowId、snapshotId、x、y、滚动量/)
   await use()
   await assert.rejects(tool('exec',{command:'whoami'}),/never/)
   await assert.rejects(tool('read',{path:'doc.txt'}),/never/)

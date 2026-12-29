@@ -160,6 +160,64 @@ export const computerMethods = [...basicComputerMethods,...accessibilityMethods,
 export const maxTreeBytes = 256*1024
 export const treeLifetime = 120000
 export const pointerMethods = ['mouseMove','click','scroll','drag']
+export const pointerModifiers = ['ctrl','shift','alt','win']
+export const mouseButtons = ['left','right','middle']
+export const nativeGesture = action => action.modifiers!==undefined ||
+  (action.method==='drag' && action.button!==undefined) || action.deltaLinesX!==undefined
+const pointerFields = {
+  mouseMove:['elementId'],
+  click:['elementId','button','mouseButton','count','clickCount','modifiers','holdMs'],
+  drag:['toX','toY','button','mouseButton','modifiers'],
+  scroll:['lines','deltaLinesX','deltaLinesY']
+}
+const basePointerFields = new Set(['method','appId','windowId','snapshotId','x','y','relative','normalized','useSystemInput'])
+
+// A dropped modifier or button can turn a selection into an open or a copy into a move.
+function gestureOptions(args,action,need) {
+  const {method}=action
+  for (const key of Object.keys(args)) {
+    if (args[key]!==undefined) need(basePointerFields.has(key) || pointerFields[method].includes(key),key)
+  }
+  function option(name,alias,fallback) {
+    const value=args[name], other=args[alias]
+    need(value===undefined || other===undefined || value===other,name+' / '+alias)
+    return value!==undefined ? value : other!==undefined ? other : fallback
+  }
+  if (method==='click' || method==='drag') {
+    if (args.modifiers!==undefined) {
+      const keys=args.modifiers
+      need(Array.isArray(keys) && keys.length<=pointerModifiers.length,'modifiers')
+      const normalized=Array.from(keys,k=>typeof k==='string'?k.toLowerCase():'').map(k=>k==='control'?'ctrl':k)
+      need(normalized.every(k=>pointerModifiers.includes(k)) && new Set(normalized).size===normalized.length,'modifiers')
+      if (normalized.length) action.modifiers=normalized
+    }
+    const button=option('button','mouseButton',method==='click'?'left':undefined)
+    if (button!==undefined) {
+      need(mouseButtons.includes(button),'button / mouseButton')
+      action.button=button
+    }
+    if (method==='click') {
+      action.count=option('count','clickCount',1)
+      need([1,2].includes(action.count),'count / clickCount')
+      need(button==='left' || action.count===1,'仅支持左键双击')
+      if (action.holdMs) need(action.count===1 || action.holdMs<=maxClickHoldMs/2,'holdMs × count')
+    }
+  } else if (method==='scroll') {
+    if (args.deltaLinesX!==undefined || args.deltaLinesY!==undefined) {
+      need(args.lines===undefined,'lines 不能与 deltaLinesX/Y 混用')
+      for (const key of ['deltaLinesX','deltaLinesY']) {
+        const value=args[key]===undefined?0:args[key]
+        need(Number.isInteger(value) && Math.abs(value)<=10,key)
+        action[key]=value
+      }
+      need(action.deltaLinesX!==0 || action.deltaLinesY!==0,'deltaLinesX/Y 不能同时为零')
+    } else {
+      need(Number.isInteger(args.lines) && args.lines && Math.abs(args.lines)<=20,'lines')
+      action.lines=args.lines
+    }
+  }
+}
+
 export const inputMethods = [...pointerMethods,'pressKey','typeText',...nativeInputMethods]
 export const windowMessageMethods = ['mouseMove','click','drag','pressKey',...eventMethods]
 
@@ -239,6 +297,11 @@ export function computerAction(args) {
   function need(ok, name) { if (!ok) throw new Error('Computer Use 参数无效或缺少 ' + name) }
   need(computerMethods.includes(method),'method')
   const action = {method}
+  if (!pointerMethods.includes(method)) {
+    for (const key of ['modifiers','mouseButton','clickCount','count','lines','deltaLinesX','deltaLinesY','toX','toY'])
+      need(args[key]===undefined,key)
+    if (method!=='toggleMouse') need(args.button===undefined,'button')
+  }
   if (args.useSystemInput!==undefined)
     need(inputMethods.includes(method) && typeof args.useSystemInput==='boolean','useSystemInput')
   if (inputMethods.includes(method)) action.useSystemInput=Object.hasOwn(args,'useSystemInput') && args.useSystemInput===true
@@ -346,7 +409,6 @@ export function computerAction(args) {
   if (pointerMethods.includes(method)) {
     if (elementPointer(action)) {
       need(['x','y','toX','toY','relative','normalized'].every(k=>args[k]===undefined),'elementId 不能与坐标或相对定位混用')
-      need(args.modifiers===undefined,'modifiers')
     } else {
       need(args.elementId===undefined,'elementId')
       token('snapshotId',/^[a-f0-9-]{36}$/)
@@ -355,16 +417,7 @@ export function computerAction(args) {
         action[k] = args[k]
       }
     }
-    if (method === 'click') {
-      action.button = args.button ?? 'left'
-      action.count = args.count ?? 1
-      if (elementPointer(action)) need(action.button==='left' || action.count===1,'仅支持左键双击')
-      if (action.holdMs) need(action.count===1 || action.holdMs<=maxClickHoldMs/2,'holdMs × count')
-      need(['left','right','middle'].includes(action.button) && [1,2].includes(action.count),'button / count')
-    } else if (method === 'scroll') {
-      need(Number.isInteger(args.lines) && args.lines && Math.abs(args.lines)<=20,'lines')
-      action.lines = args.lines
-    }
+    gestureOptions(args,action,need)
   }
   if (method === 'typeText') {
     need(typeof args.text === 'string' && args.text.length && args.text.length <= 1000 &&

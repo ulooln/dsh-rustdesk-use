@@ -850,8 +850,9 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         args = programArgs(args)
         detail = '在 dsh 本机 Node PTC 中执行代码，使用当前本地沙箱及对话变量，可操作工作区外的远程桌面。\n'+args.code
       } else {
-        if (args.method==='scroll' && ['appId','windowId','snapshotId','x','y','lines'].some(k=>args[k]==null))
-          throw new Error('scroll 需要 appId、windowId、snapshotId、x、y、lines 和 useSystemInput: true。请先截图，再提供滚动区域内的像素坐标。')
+        if (args.method==='scroll' && (['appId','windowId','snapshotId','x','y'].some(k=>args[k]==null) ||
+            ['lines','deltaLinesX','deltaLinesY'].every(k=>args[k]===undefined)))
+          throw new Error('scroll 需要 appId、windowId、snapshotId、x、y、滚动量（lines 或 deltaLinesX/Y）和 useSystemInput: true。请先观察滚动区域。')
         action = computerAction(args)
         detail = 'Computer Use 在工作区范围外访问 Windows 桌面 · ' + action.method +
           (action.windowId ? ' · 窗口 ' + action.windowId : '') +

@@ -661,11 +661,13 @@ test('paired native AX keeps element IDs through screenshots, advertises actions
     assert.equal(machine.computerProtocol,3)
     assert.equal(machine.applicationProtocol,1)
     assert.equal(machine.elementProtocol,1)
+    assert.equal(machine.pointerProtocol,1)
     const asked=[]
+    let wheel=false
     const services={
       userQuestions:{async ask({questions:[q]}) {
         asked.push(q.id)
-        assert.equal(q.id,'rustdesk-cua-app-access')
+        assert.equal(q.id,wheel?'rustdesk-cua-system-input':'rustdesk-cua-app-access')
         return {answers:[{id:q.id,selected:[q.intent.approve]}]}
       }},
       llm:{resolveModelInfo:()=>({inputModalities:['image']}),imageRequestTarget:()=>'original'},
@@ -711,12 +713,13 @@ test('paired native AX keeps element IDs through screenshots, advertises actions
     assert.equal(hover.inputDelivery,'window-message')
     const moved=await messages('messages')
     assert.match(moved,/^[1-9]\d*,0,0,Ready,False$/)
-    const click=await call('click',button)
+    const click=await call('click',{...button,modifiers:['ctrl']})
     assert.equal(click.dispatched,true,click.message)
     assert.equal(click.inputDelivery,'window-message')
     assert.deepEqual(asked,['rustdesk-cua-app-access'])
     assert.ok(points.some(p=>p.method==='click' && p.hint))
     const delivered=await messages('messages')
+    assert.equal(await messages('ctrl'),'1')
     // A real WinForms button may focus its form when it handles WM_LBUTTONDOWN.
     // Check exact delivery and the application's response separately.
     assert.match(delivered,/^[1-9]\d*,1,1,Invoked,(True|False)$/)
@@ -731,6 +734,21 @@ test('paired native AX keeps element IDs through screenshots, advertises actions
     const move=await call('mouseMove',{snapshotId:second.snapshotId,x:32,y:46})
     assert.equal(move.dispatched,true,move.message)
     await assert.rejects(call('listActions',{...button,snapshotId:observed.snapshotId}),/快照/)
+    if (process.env.VM_TEST_SCROLL==='1') {
+      assert.equal(await messages('wheel'),'active')
+      wheel=true
+      const frame=await call('screenshot')
+      assert.equal(frame.state,'ok',frame.message)
+      const result=await call('scroll',{snapshotId:frame.snapshotId,x:84,y:81,deltaLinesX:-4,deltaLinesY:3,useSystemInput:true})
+      await wait(180)
+      const [horizontal,vertical]=(await messages('finish')).split(',').map(Number)
+      assert.equal(result.dispatched,true,result.message)
+      assert.equal(result.inputDelivery,'system')
+      assert.equal(result.provider,'dsh-cua-windows')
+      assert.deepEqual(asked,['rustdesk-cua-app-access','rustdesk-cua-system-input'])
+      t.diagnostic('Native horizontal and vertical wheel deltas: '+horizontal+', '+vertical)
+      assert.ok(horizontal>0 && vertical>0)
+    }
   })
 
 test('paired native background input delivers exact positions, holds and split events without activating the test window',
@@ -781,6 +799,9 @@ test('paired native background input delivers exact positions, holds and split e
     assert.equal(caps.maxClickHoldMs,5000)
     assert.equal(caps.holdTimeoutMs,15000)
     assert.equal(caps.pasteReplacesClipboard,true)
+    assert.deepEqual(caps.pointerModifiers,['ctrl','shift','alt','win'])
+    assert.deepEqual(caps.dragButtons,['left','right','middle'])
+    assert.equal(caps.scrollDeltas.positiveX,'left')
     assert.deepEqual(caps.requiresSystemInput,['scroll','typeText','paste'])
     await call('getApps')
     windowId=(await call('getWindows')).windows.find(w=>w.windowId.endsWith(':'+handle)).windowId
@@ -816,6 +837,17 @@ test('paired native background input delivers exact positions, holds and split e
       assert.equal(result.authorization.systemInput,'not_required')
       return result
     }
+    for (const [method,params] of [
+      ['click',{...position(79,42),modifiers:['control']}],
+      ['drag',{...position(31,45),toX:left+113,toY:top+65,mouseButton:'right',modifiers:['shift']}],
+      ['drag',{...position(34,47),toX:left+115,toY:top+63,button:'middle'}]
+    ]) {
+      const shot=await call('screenshot')
+      const result=await advanced(method,{...params,snapshotId:shot.snapshotId})
+      assert.equal(result.provider,'dsh-cua-windows')
+      assert.equal(result.inputDelivery,'window-message')
+    }
+    assert.equal(await probe('gestures'),'1,1,1,1,1,1,1,False')
     const tree=await call('getAccessibilityTree')
     assert.equal(tree.state,'ok',tree.message)
     await advanced('click',{snapshotId:tree.snapshotId,normalized:true,x:500,y:500,holdMs:180})

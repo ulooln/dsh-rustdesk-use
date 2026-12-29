@@ -162,7 +162,7 @@ test('native pointer coordinates account for DWM borders, refuse resize and neve
   assert.deepEqual(messageParams(action,before,visible),{x:31,y:55,clickCount:2,mouseButton:'right'})
   assert.deepEqual(messageParams({...action,method:'mouseMove'},before,outer),{x:40,y:55,useSystemInput:false})
   const drag={...action,method:'drag',toX:409,toY:228}
-  assert.deepEqual(messageParams(drag,before,visible),{fromX:31,fromY:55,toX:400,toY:228,durationMs:300,steps:20})
+  assert.deepEqual(messageParams(drag,before,visible),{fromX:31,fromY:55,toX:400,toY:228,durationMs:300,steps:20,mouseButton:'right'})
   for(const extra of [{x:8},{height:235},{frameAumid:'other'},{toX:410},{toY:229}])
     assert.throws(()=>messageParams({...drag,...extra},before,visible),/CUA_FRAME/)
   assert.throws(()=>messageParams(action,before,{...visible,x:-520}),/CUA_FRAME/)
@@ -217,7 +217,7 @@ test('accessibility actions accept only typed native fields and bounded JSON',()
 
 test('element targets never mix with coordinates, and older helpers reject them before sending',async()=>{
   const snap={snapshotId:randomUUID(),elementId:'42/99'}
-  for (const extra of [{x:2,y:4},{relative:true},{normalized:false},{modifiers:['ctrl']},
+  for (const extra of [{x:2,y:4},{relative:true},{normalized:false},{modifiers:['bad']},
     {button:'right',count:2},{elementId:'[42]'},{snapshotId:undefined}])
     assert.throws(()=>computerAction({method:'click',...target,...snap,...extra}),/参数无效/)
   assert.throws(()=>computerAction({method:'drag',...target,...snap,x:1,y:2,toX:3,toY:4}),/elementId/)
@@ -227,7 +227,7 @@ test('element targets never mix with coordinates, and older helpers reject them 
   const {call,scope,calls}=harness()
   scope.desktop.machine={computerProtocol:3,windowMessageProtocol:1,inputProtocol:1}
   for (const method of ['listActions','click','mouseMove','getActionSchema']) {
-    const reply=await call(method,{...snap,action:'Value.SetValue'})
+    const reply=await call(method,method==='getActionSchema'?{action:'Value.SetValue'}:snap)
     assert.equal(reply.reason,'helper_update_required')
   }
   assert.equal(calls.length,0)
@@ -796,9 +796,94 @@ test('native system key and click receipts use one verified target and never res
     maxElements:2000,maxDepth:25,maxClipboardBytes:32*1024*1024,pasteReadTimeoutMs:1000})
 })
 
+test('pointer options survive two validation passes or fail before any dispatch',()=>{
+  const point={...target,snapshotId:randomUUID(),x:15,y:50}
+  const drag={method:'drag',...point,toX:78,toY:77}
+  const click={method:'click',...point}
+  const scroll={method:'scroll',...point,useSystemInput:true}
+  const clickOptions={modifiers:['CTRL','alt','WIN','shift'],mouseButton:'middle'}
+  const normalized=computerAction({...click,...clickOptions})
+  assert.deepEqual(normalized.modifiers,['ctrl','alt','win','shift'])
+  assert.equal(normalized.button,'middle')
+  for (const input of [normalized,{...drag,button:'right',modifiers:['control','shift']},
+      {...scroll,deltaLinesX:-10},{...scroll,deltaLinesY:10},{...scroll,lines:-20},
+      {...click,mouseButton:'left',button:'left',clickCount:2,count:2}]) {
+    const action=computerAction(input)
+    assert.deepEqual(computerAction(action),action)
+  }
+  for (const value of [null,'ctrl',{},['command'],['control','ctrl'],['alt','ALT'],['ctrl',false],Array(1)])
+    assert.throws(()=>computerAction({...click,modifiers:value}),/modifiers/)
+  for (const extra of [
+    {...click,button:'right',mouseButton:'left'},{...click,count:2,clickCount:1},
+    {...click,clickCount:2,button:'middle'},{...click,modifer:['ctrl']},{...click,deltaLinesX:2},
+    {...drag,button:null},{...drag,mouseButton:'x1'},{...drag,count:2},{...drag,holdMs:30},
+    {...drag,method:'mouseMove'},{...point,method:'mouseMove',modifiers:['alt']},
+    {...scroll,button:'left',lines:1},{...scroll,lines:1,deltaLinesY:1},
+    {...scroll,deltaLinesX:0,deltaLinesY:0},{...scroll,deltaLinesX:1.2},
+    {...scroll,deltaLinesX:11},{...scroll,deltaLinesY:-11},{...scroll,deltaLinesX:null},
+    {method:'pressKey',...target,key:'a',modifiers:['ctrl']}
+  ]) assert.throws(()=>computerAction(extra),/参数无效/)
+})
+
+test('older helpers cannot silently drop modifiers, drag buttons or native wheel axes',async()=>{
+  const {call,calls,prompts,scope}=harness()
+  scope.desktop.machine={computerProtocol:3,windowMessageProtocol:1,inputProtocol:1,elementProtocol:1}
+  const p={snapshotId:randomUUID(),x:1,y:2}
+  for(const [method,args] of [
+    ['click',{...p,modifiers:['ctrl']}],['click',{snapshotId:p.snapshotId,elementId:'42',modifiers:['shift']}],
+    ['drag',{...p,toX:4,toY:8,button:'right'}],['scroll',{...p,deltaLinesX:-2,useSystemInput:true}]
+  ]){
+    const result=await call(method,args)
+    assert.equal(result.reason,'helper_update_required')
+    assert.equal(result.executed,false)
+  }
+  assert.equal(prompts.length,0)
+  assert.equal(calls.length,0)
+})
+
+test('dual-axis scrolling needs explicit system access and preserves scaled coordinates',async()=>{
+  const {call,calls,prompts,scope,discover}=harness()
+  scope.desktop.machine={computerProtocol:3,windowMessageProtocol:1,inputProtocol:1,pointerProtocol:1}
+  const original=scope.send
+  scope.send=async action=>{
+    const reply=await original(action)
+    if (action.method==='scroll') Object.assign(reply.meta,{...target,method:'scroll',inputDelivery:'system',dispatched:true})
+    return reply
+  }
+  await discover()
+  const {snapshotId}=await call('screenshot')
+  const p={snapshotId,x:12,y:23,deltaLinesX:-1,deltaLinesY:3}
+  assert.equal((await call('scroll',p)).reason,'system_input_required')
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion])
+  const reply=await call('scroll',{...p,useSystemInput:true})
+  assert.equal(reply.provider,'dsh-cua-windows')
+  assert.equal(reply.authorization.systemInput,'approved_now')
+  const {inputOwner,...action}=calls.at(-1)
+  assert.ok(inputOwner)
+  assert.deepEqual(action,{...target,...p,method:'scroll',useSystemInput:true,x:25,y:47})
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion,inputQuestion])
+})
+
+test('native pointer dispatch preserves drag options and both wheel axes without replay',async()=>{
+  const rig=gestureRig()
+  const point={x:22,y:33,width:500,height:300}
+  const bound={appHandle:'bound',windowId:'789'}
+  const drag={method:'drag',...point,toX:48,toY:60,button:'right',modifiers:['ctrl','shift'],useSystemInput:true}
+  assert.equal((await rig.act(drag)).dispatched,true)
+  assert.deepEqual(rig.calls.at(-1),{...bound,method:'drag',fromX:22,fromY:33,toX:48,toY:60,
+    mouseButton:'right',modifiers:['ctrl','shift'],durationMs:300,steps:20,useSystemInput:true})
+  const scroll={method:'scroll',...point,deltaLinesX:-5,deltaLinesY:3}
+  assert.equal((await rig.act(scroll)).reason,'system_input_required')
+  rig.fail('scroll','TIMEOUT')
+  const failed=await rig.act({...scroll,useSystemInput:true})
+  assert.equal(failed.state,'error')
+  assert.equal(failed.executed,undefined)
+  assert.deepEqual(rig.calls.filter(c=>c.method==='scroll'),[{...bound,method:'scroll',x:22,y:33,deltaLinesX:-5,deltaLinesY:3}])
+})
+
 test('scroll requires a snapshot, both pixel coordinates and a nonzero line count',async()=>{
   const [,description,schema]=computerSpec
-  assert.match(description,/scroll 必填 appId、windowId、snapshotId、x、y、lines/)
+  assert.match(description,/scroll 必填 appId、windowId、snapshotId、x、y、useSystemInput/)
   for (const name of ['snapshotId','x','y','lines']) assert.match(schema[name].description,/scroll.*必填/)
   const {call,discover,calls,prompts}=harness()
   await discover()
