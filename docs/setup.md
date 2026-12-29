@@ -206,7 +206,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 2. 在 **完全权限 → 跟随会话** 下，配对后可直接通过 dsh 对话授权应用，无需先开放远程命令。默认授权限当前对话和配对。勾选 **记住对此应用的选择** 后，允许或拒绝仅在同一工作区、主机、桌面账户和程序路径生效。可在 **RustDesk 连接 → 远程操作权限 → Computer Use 应用权限** 移除。系统键鼠仍需单独确认。只读和工作区限制继续生效。工作区模式下需要区外审批，`never` 无法逐次批准。
 3. `getCapabilities` 不需要参数。`methods` 为插件实际动作，`native.available` 表示原生通道是否通过握手，`native.permissions` 仅反映组件报告的权限。旧助手返回原有动作并提示更新。`getApps` 列出运行中的普通应用和 `appId`。`getWindows` 带上选定的 `appId`，批准后返回标题和 `windowId`。窗口级操作带这两个 ID。窗口最小化时先用 `show` 还原，查看 `restored`、`foreground` 和实际使用的 `provider`。已还原的窗口返回 `restored=false`。若还需要前台操作，可尝试 `activate`。Windows 可能拒绝切换前台。
 4. `screenshot` 只请求目标窗口的图像。从 `0.2.2-beta.5` 起，助手会沿前台目标窗口的可见边缘绘制蓝光。连续操作间保持高亮，状态条约 10 秒后消失，当前轮次结束后边框淡出。未收到轮次开始事件时，最后一次操作后最多保持 60 秒再淡出。图片作为 dsh 附件发送，模型需支持图片输入。硬件加速或受保护内容可能显示黑屏。窗口截图上限为 16777216 像素和 16 MiB。
-5. 默认使用返回图片的像素坐标，左上角为原点。使用像素坐标时，`mouseMove`、`click`、`drag`、`scroll` 均需最近一次截图的 `snapshotId` 和 `x`、`y`。`drag` 还要指定 `toX`、`toY`。`scroll` 的 `lines` 正数向下。截图两分钟后失效，操作后重新截图。键盘使用 `pressKey`（如 `ctrl+a`）或 `typeText`（单次最多 1000 个字符）。焦点、窗口大小或遮挡变化时应重新观察，勿直接重放操作。
+5. 默认使用返回图片的像素坐标，左上角为原点。使用像素坐标时，`mouseMove`、`click`、`drag`、`scroll` 均需最近一次截图的 `snapshotId` 和 `x`、`y`。`drag` 还要指定 `toX`、`toY`。`scroll` 的 `lines` 正数向下。截图两分钟后失效。点击、拖动、滚动或输入后重新观察。键盘使用 `pressKey`（如 `ctrl+a`）或 `typeText`（单次最多 1000 个字符）。焦点、窗口大小或遮挡变化时应重新观察，勿直接重放操作。
 
 ### 查找、启动和还原应用
 
@@ -310,7 +310,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 {"method":"setValue","appId":"<appId>","windowId":"<windowId>","snapshotId":"<snapshotId>","elementId":"42/123","value":"示例文字"}
 ```
 
-- 树快照限当前配对、对话和窗口，最长两分钟。只有最新一次读树返回的标识有效。切换应用窗口或按坐标操作后需重新读树。截图标识不能用于元素操作。
+- 树快照限当前配对、对话和窗口，最长两分钟。只有最新一次读树返回的标识有效。未启用多窗口观察时，切换应用窗口后需重新读树。按坐标点击或拖动后也需重新读树。截图标识不能用于元素操作。
 - `showDiff=true` 请求原生差异，没有可比较的观察时可能返回完整树。树上限 256 KiB，`truncated` 表示截断，`hasUnreadableElements` 表示有无法读取的控件。树内容可能包含敏感信息或不可信文字。
 - `dispatched` 表示组件是否已派发动作。部分控件会改变焦点。读树复核实际效果，超时后不要直接重复提交。元素操作遵循应用授权，不自动使用系统键鼠。截图只需应用授权。
 
@@ -342,11 +342,11 @@ if (names.includes('Invoke.Invoke')) inspect(await w.getActionSchema('Invoke.Inv
 | `mouseMove` | 树的 `snapshotId`、`elementId`，不传坐标 | `hoverRoute` 和 `systemPointerMoved` 表示悬停途径及系统指针是否移动 |
 | `click` | 树的 `snapshotId`、`elementId`，可传 `button`、`count`、`holdMs` | `dispatched` 是派发回执，需重新观察确认应用响应 |
 
-同窗截图与读树可以按任意顺序进行。新截图替换旧截图，新树替换旧树。截图返回 `treeRetained:true` 时原树仍可用。切换窗口、应用身份变化、检测到外部活动或快照过期时，重新观察再操作。元素定位失败不会改点估计坐标。
+同窗截图与读树可以按任意顺序进行。新截图替换旧截图，新树替换旧树。截图返回 `treeRetained:true` 时原树仍可用。应用身份变化、检测到外部活动或快照过期时，重新观察再操作。元素定位失败不会改点估计坐标。
 
 ### 修饰键、拖拽和双轴滚动
 
-将插件更新至 `0.2.3-beta.13` 后，在 Windows 助手按 **D** 断开、按 **U** 更新到同版，再按 **P** 重新配对。运行 `getCapabilities` 检查 `pointerModifiers`、`dragButtons` 和 `scrollDeltas`。需要已校验的 Windows x64 原生 CUA `0.3.0-rc.5`。缺少支持时新操作会停止，不会改发普通单击或左键拖拽。
+将插件更新至 `0.2.3-beta.14` 后，在 Windows 助手按 **D** 断开、按 **U** 更新到同版，再按 **P** 重新配对。运行 `getCapabilities` 检查 `pointerModifiers`、`dragButtons` 和 `scrollDeltas`。需要已校验的 Windows x64 原生 CUA `0.3.0-rc.5`。缺少支持时新操作会停止，不会改发普通单击或左键拖拽。
 
 - `click`（元素或坐标）和 `drag` 支持 `modifiers` 数组。可选 `ctrl`（别名 `control`）、`shift`、`alt`、`win`。每项只传一次，修饰键只用于本次操作。不同应用对后台组合键的响应可能不同，请重新观察验证。
 - 拖拽和点击用 `mouseButton`（别名 `button`）指定 `left`、`right`、`middle`，默认左键。仅左键支持 `clickCount:2`（别名 `count`）。不要给同一选项传入不同值。
@@ -394,7 +394,26 @@ await w.scroll({x:120, y:140, deltaLinesX:-3, deltaLinesY:2, useSystemInput:true
 | `remembered` | 复用了已记住的应用授权 |
 | `not_required` | 此操作无需这项授权 |
 
-这些字段记录 dsh 返回的授权结果。要确认卡片在具体客户端的显示效果，请在对话中查看。未记住的应用和键鼠决定仅保留在当前调用方和本次配对内。需要重新选择时可断开后重新配对。插件通过现有桌面通道调用 Windows 窗口接口，操作范围为选定的窗口，暂未提供全屏截图或无障碍树。
+这些字段记录 dsh 返回的授权结果。要确认卡片在具体客户端的显示效果，请在对话中查看。未记住的应用和键鼠决定仅保留在当前调用方和本次配对内。需要重新选择时可断开后重新配对。插件通过现有桌面通道调用 Windows 窗口接口，操作范围为选定的窗口，支持窗口截图和辅助功能树，暂未提供全屏截图。
+
+### 多窗口观察
+
+插件和助手都更新至 `0.2.3-beta.14` 后重新配对。调用 `getCapabilities`，核对 `multiWindowObservations: true`、`observationLimit: 4` 和 `observationLifetimeMs: 120000`。未返回该能力时，切换窗口后请重新观察。
+
+同一配对最多保留四组观察，按对话、应用、窗口区分。每组可同时保留一张截图与一棵控件树，两者分别从采集时起计时，复用不会延长有效期。超出容量时先回收最久未使用的一组。刷新应用或窗口列表时，仍有效的目标可继续使用。单步工具只需保存各自的 `appId`、`windowId` 和对应的 `snapshotId`，不要跨窗口或跨对话混用。
+
+在 `vm_cua_run_code` 中，假定已通过各自应用的 `getWindow` 选好窗口 `a` 和 `b`。以下代码只请求一次截图和一次读树。
+
+```js
+await a.getScreenshot()
+await b.getAccessibilityTree()
+if (a.lastScreenshot) inspect(a.lastScreenshot)
+if (b.lastTree) inspect(b.lastTree.tree)
+```
+
+- `lastScreenshot` 和 `lastTree` 只读当前代码环境上次已知的观察，可能为空。显式调用 `getScreenshot()` 或 `getAccessibilityTree()` 始终重新采集。程序以外的操作、异步刷新或弹窗可能改变画面，不能靠旧图确认当前状态。
+- 普通后台悬停后，界面未改变时可直接用同一截图点击。若悬停打开菜单、移动了控件或改变了布局，先重新观察。使用系统鼠标、按住键鼠移动、点击、拖动、滚动和输入后，请用新观察核对结果。
+- 重新枚举发现窗口关闭、最小化或尺寸改变时会移除对应观察。助手检测到锁屏或配对结束后清理观察。应用权限、近期活动检查和系统输入授权仍逐步执行。出现冲突先暂停，勿自动重放。
 
 ### Computer Use 耗时统计
 

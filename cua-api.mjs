@@ -5,9 +5,33 @@ export function installCua() {
     if (globalThis.cua.remoteWindows!==true) throw new Error('当前 PTC 有其他 cua 对象，不能用于远程操作。')
     return
   }
-  const step = (method, params) => globalThis.vmBridge.step(
-    Object.fromEntries(Object.entries({...params,method}).filter(([,v])=>v!==undefined))
-  )
+  // Only keep values that this program actually read. The host sends IDs,
+  // never another caller's data. A read always requests a fresh observation.
+  let observations
+  const keyOf=(a,w)=>a+'/'+w
+  async function step(method,params) {
+    const {observations:live,...result}=await globalThis.vmBridge.step(
+      Object.fromEntries(Object.entries({...params,method}).filter(([,v])=>v!==undefined))
+    )
+    if (Array.isArray(live)) {
+      const next=new Map(), now=Date.now()
+      for (const row of live) {
+        const key=keyOf(row.appId,row.windowId)
+        const prior=observations?.get(key)
+        const shot=method==='screenshot' && result.snapshotId===row.screenshotId ? result : prior?.shot
+        const tree=method==='getAccessibilityTree' && result.snapshotId===row.treeId ? result : prior?.tree
+        next.set(key,{
+          shot:shot?.snapshotId===row.screenshotId?shot:undefined,shotUntil:now+row.shotMs,
+          tree:tree?.snapshotId===row.treeId?tree:undefined,treeUntil:now+row.treeMs,
+          relativeTreeId:row.relativeTreeId,
+          latest:method==='screenshot' || method==='getAccessibilityTree'
+            ? (key===keyOf(params.appId,params.windowId)?result.snapshotId:prior?.latest) : prior?.latest
+        })
+      }
+      observations=next
+    }
+    return result
+  }
   const apps = new Map()
   const selectedApps = new Map()
   function remember(app) {
@@ -35,8 +59,11 @@ export function installCua() {
   }
   function windowHandle(appId,windowId,info,shown) {
     const call = (method,params) => step(method,{...params,appId,windowId})
-    let frame, tree, latest
-    const element = (method,elementId,params) => call(method,{...params,elementId,snapshotId:tree?.snapshotId})
+    let legacyTree, legacyFrame, legacyLatest
+    const view=()=>observations?.get(keyOf(appId,windowId))
+    const lastTree=()=>!observations?legacyTree:Date.now()<view()?.treeUntil?view().tree:undefined
+    const lastScreenshot=()=>Date.now()<view()?.shotUntil?view().shot:undefined
+    const element = (method,elementId,params) => call(method,{...params,elementId,snapshotId:lastTree()?.snapshotId})
     function pointer(method,p,options,params) {
       if (options!==undefined && (!options || typeof options!=='object' || Array.isArray(options)))
         throw new Error('指针操作的选项必须是对象。')
@@ -44,6 +71,8 @@ export function installCua() {
         if (Object.hasOwn(options??{},key)) throw new Error('请勿在选项中覆盖 '+key+'。')
       if (typeof p==='string' && (method==='click' || method==='mouseMove'))
         return element(method,p,{...options,...params})
+      const frame=observations?lastScreenshot()?.snapshotId:legacyFrame
+      const latest=observations ? (view()?.latest===view()?.relativeTreeId?lastTree()?.snapshotId:frame) : legacyLatest
       const snapshotId=options?.relative || options?.normalized ? latest : frame
       return call(method,{...options,...params,...point(p),snapshotId})
     }
@@ -58,16 +87,22 @@ export function installCua() {
       activate:()=>call('activate'),
       async getScreenshot() {
         const result = await call('screenshot')
-        frame = latest = result.snapshotId
-        if (!result.treeRetained) tree=undefined
+        if (!observations) {
+          legacyFrame = legacyLatest = result.snapshotId
+          if (!result.treeRetained) legacyTree=undefined
+        }
         return result
       },
       async getAccessibilityTree(options) {
-        tree = await call('getAccessibilityTree',options)
-        latest = tree.snapshotId
+        const tree = await call('getAccessibilityTree',options)
+        if (!observations) {
+          legacyTree=tree
+          legacyLatest=tree.snapshotId
+        }
         return tree.tree
       },
-      get lastTree() { return tree },
+      get lastTree() { return lastTree() },
+      get lastScreenshot() { return lastScreenshot() },
       listActions:async id=>(await element('listActions',id)).actions,
       getActionSchema:async action=>(await call('getActionSchema',{action})).schema,
       invoke:id=>element('invoke',id),

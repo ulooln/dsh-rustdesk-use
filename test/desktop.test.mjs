@@ -735,6 +735,16 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     assert.match(other.tree,/hello world/)
     assert.match(other.tree,/Text "Ready"/)
     assert.match(other.tree,/CheckBox .*"false"/)
+    assert.equal(caps.multiWindowObservations,true)
+    assert.equal(caps.observationLimit,4)
+    // A native app selector and the process-path selector refer to
+    // different fixtures. Both AX pipes must survive discovery and switching.
+    const first=await tree({appId:scoped})
+    await call('getApps')
+    await list()
+    const check=await call('listActions',{appId:scoped,windowId:ids[0],snapshotId:first.snapshotId,
+      elementId:first.tree.match(/\[([^\]]+)\] Button/)[1]})
+    assert.ok(check.actions?.includes('Invoke.Invoke'),check.message)
     const edit=other.tree.match(/\[([^\]]+)\] Edit/)[1]
     const update=await call('performAction',{appId,windowId:ids[1],snapshotId:other.snapshotId,elementId:edit,
       action:'Value.SetValue',argument:'原生控件测试'})
@@ -869,7 +879,12 @@ test('paired native AX keeps element IDs through screenshots, advertises actions
     const observed=await call('getAccessibilityTree')
     const move=await call('mouseMove',{snapshotId:second.snapshotId,x:32,y:46})
     assert.equal(move.dispatched,true,move.message)
-    await assert.rejects(call('listActions',{...button,snapshotId:observed.snapshotId}),/快照/)
+    const retained=await call('listActions',{...button,snapshotId:observed.snapshotId})
+    assert.equal(retained.state,'ok',retained.message)
+    await call('getWindows')
+    const again=await call('mouseMove',{snapshotId:second.snapshotId,x:30,y:45})
+    assert.equal(again.dispatched,true,again.message)
+    assert.equal(again.systemPointerMoved,false)
     if (process.env.VM_TEST_SCROLL==='1') {
       assert.equal(await messages('wheel'),'active')
       wheel=true
@@ -1051,6 +1066,36 @@ test('paired native background input delivers exact positions, holds and split e
     await expectCursor('absent')
     assert.deepEqual(asked,['rustdesk-cua-app-access'])
   })
+
+test('paired multi-window screenshot IDs stay local to their target, caller and unlocked desktop',async t=>{
+  let state=active
+  const calls=[]
+  const {enter}=await listen(t,{inspect:async()=>state,sandbox:async()=>null,nativeLocations:[],
+    run:async()=>encode({state:'ready'}),computer:async action=>{
+      calls.push(action)
+      return action.method==='screenshot'?{state:'ok',width:400,height:200,png:'aGk='}:{state:'ok'}
+    }})
+  const request=await enter()
+  assert.equal((await request('open')).meta.observationProtocol,1)
+  const first={appId:'c'.repeat(24),windowId:'123:222:111'}, sibling={...first,windowId:'123:222:112'}
+  const other={appId:'d'.repeat(24),windowId:'424:566:773'}
+  const owner='a'.repeat(36)
+  const use=async(action,clientOwner=owner)=>(await request('computer_use',{action:{
+    observationProtocol:1,clientOwner,inputOwner:clientOwner,...action}})).meta
+  const read=async target=>({...target,x:7,y:8,method:'click',snapshotId:(await use({...target,method:'screenshot'})).snapshotId})
+  const a=await read(first), b=await read(sibling), c=await read(other)
+  assert.equal((await use({...a,...sibling})).state,'error')
+  assert.equal((await use(a,'b'.repeat(36))).state,'error')
+  assert.equal((await use({...a,inputOwner:'b'.repeat(36)})).state,'error')
+  assert.equal((await use(a)).state,'ok')
+  assert.equal((await use(a)).state,'error')
+  assert.equal((await use(c)).state,'ok')
+  state={...active,active:false,connected:true}
+  assert.equal((await use(b)).reason,'desktop_unavailable')
+  state=active
+  assert.equal((await use(b)).state,'error')
+  assert.deepEqual(calls.map(a=>a.method),['screenshot','screenshot','screenshot','click','click'])
+})
 
 test('paired Computer Use sends PNG bytes once, rejects replay and locked or switched desktops',async t=>{
   const target={appId:'d'.repeat(24),windowId:'111:202:303'}

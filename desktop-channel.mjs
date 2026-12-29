@@ -274,6 +274,13 @@ export function coordinateFrames() {
     frame.windowId===action.windowId && Date.now()<frame.expires
   return {
     clear() { shot=tree=undefined },
+    forgetTree() { tree=undefined },
+    ids(now) {
+      return {
+        ...(shot?.expires>now && {screenshotId:shot.snapshotId,shotMs:shot.expires-now}),
+        ...(tree?.expires>now && {relativeTreeId:tree.snapshotId})
+      }
+    },
     before(action,owner,coexist=true) {
       const {method}=action
       if (method==='getCapabilities' || (method==='getActionSchema' && !action.windowId)) return
@@ -290,6 +297,77 @@ export function coordinateFrames() {
       if (same(frame,action,owner) && frame.snapshotId===action.snapshotId) return frame
     }
   }
+}
+
+// A pairing may have multiple callers. A window ID alone cannot identify
+// the caller, app permission, or AX connection that produced the snapshot.
+export const observationLimit=4
+export function observationStore() {
+  const slots=new Set()
+  function drop(predicate) {
+    for (const slot of slots) {
+      if (!predicate(slot)) continue
+      slots.delete(slot)
+      slot.frames.clear()
+      slot.tree=null
+      void slot.ax?.clear()
+    }
+  }
+  function lookup({appId,windowId},owner) {
+    for (const slot of slots) {
+      if (slot.owner===owner && slot.appId===appId && slot.windowId===windowId) return slot
+    }
+    return {owner,appId,windowId,frames:coordinateFrames()}
+  }
+  function touch(slot,{method,useSystemInput}) {
+    if (!slot.windowId) return
+    const reading=method==='screenshot' || method==='getAccessibilityTree'
+    // The same HWND can be discovered by path and by native app selector.
+    // Once input may have changed it, an alias must not replay stale pixels.
+    if (!reading && !actionQuery(method) && !(method==='mouseMove' && !useSystemInput))
+      drop(s=>s!==slot && s.windowId===slot.windowId)
+    if (!slots.delete(slot) && !reading) return
+    if (slots.size>=observationLimit) {
+      const now=Date.now()
+      drop(s=>!s.frames.ids(now).screenshotId && !(s.tree?.expires>now) && !s.ax?.matches(s.owner,s))
+    }
+    slots.add(slot)
+    if (slots.size>observationLimit) {
+      const oldest=slots.values().next().value
+      drop(other=>other===oldest)
+    }
+  }
+  function reconcile({method,appId},owner,reply) {
+    if (method==='getWindows') {
+      const visible=new Map(reply.windows.map(w=>[w.windowId,w]))
+      drop(s=>{
+        if (s.owner!==owner || s.appId!==appId) return false
+        const w=visible.get(s.windowId)
+        return !w || w.minimized || w.isOnScreen===false || !!(w.outerSize && s.size &&
+          (s.size.width!==w.outerSize.width || s.size.height!==w.outerSize.height))
+      })
+    } else if (method==='getApps') {
+      const running=new Set(reply.apps.map(a=>a.appId))
+      // getApps lists path-based IDs. It cannot revoke a native selector
+      // issued by listApps or findApps, even for the very same executable.
+      drop(s=>s.owner===owner && !s.native && !running.has(s.appId))
+    } else if (method==='app.launch') {
+      drop(s=>s.owner===owner && (s.appId===appId || s.appId===reply.app?.appId))
+    } else if (method==='app.show' && reply.restored) {
+      drop(s=>s.windowId===reply.windowId)
+    }
+  }
+  function describe(owner) {
+    const now=Date.now(), observations=[]
+    for (const s of slots) {
+      if (s.owner!==owner) continue
+      const ids=s.frames.ids(now)
+      if (s.tree?.expires>now) Object.assign(ids,{treeId:s.tree.id,treeMs:s.tree.expires-now})
+      if (ids.screenshotId || ids.treeId) observations.push({appId:s.appId,windowId:s.windowId,...ids})
+    }
+    return observations
+  }
+  return {lookup,touch,reconcile,describe,drop,clear:()=>drop(()=>true)}
 }
 
 export function computerAction(args) {

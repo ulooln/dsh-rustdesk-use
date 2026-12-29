@@ -274,6 +274,42 @@ test('real DSH Node REPL keeps variables, objects, AX and screenshot handles acr
       ;[state.browsers.length,state.apps[0].isRunning,byName===app,restored.dispatched,afterShow,current===w,w.bounds.x]
     `)
     assert.deepEqual(refreshed.value,[0,true,true,true,42,true,-600],refreshed.message)
+    // Upgrade to negotiated observation metadata. Each step carries only
+    // IDs and remaining lifetimes. Reading a cached object makes no RPC.
+    const sibling='123:456:790'
+    const live=new Map()
+    let captures=0
+    base.dispatch=async action=>{
+      const result=reply(action)
+      const {method,windowId:key}=action
+      if (method==='getWindows') result.windows.push({...result.windows[0],windowId:sibling})
+      const row={appId,windowId:key,...live.get(key)}
+      if (method==='screenshot') {
+        captures++
+        result.snapshotId=randomUUID()
+        live.set(key,{...row,screenshotId:result.snapshotId,shotMs:120000})
+      }
+      if (method==='getAccessibilityTree') live.set(key,{...row,treeId:snapshotId,treeMs:120000,relativeTreeId:snapshotId})
+      if (method==='click') live.delete(key)
+      return {...result,observations:[...live.values()]}
+    }
+    const saved=await run(`
+      const alt = await app.getWindow((await app.getWindows())[1])
+      const mainPic = await w.getScreenshot()
+      await w.getAccessibilityTree()
+      const altPic = await alt.getScreenshot()
+      await app.getWindows()
+      await w.mouseMove([18,19])
+      ;[w.lastScreenshot===mainPic,alt.lastScreenshot===altPic,w.lastTree.tree]
+    `)
+    assert.deepEqual(saved.value,[true,true,'[42] Refresh'],saved.message)
+    const reused=await run('inspect(w.lastScreenshot); w.lastTree.snapshotId')
+    assert.equal(reused.steps,0)
+    assert.equal(reused.value,snapshotId,reused.message)
+    assert.equal(reused.attachments[0],image)
+    const cleared=await run('await w.click([18,19]); [!w.lastTree,!w.lastScreenshot,alt.lastScreenshot===altPic]')
+    assert.deepEqual(cleared.value,[true,true,true],cleared.message)
+    assert.equal(captures,2)
     base.dispatch=async action=>action.method==='getCapabilities'?{state:'ok',methods:['getApps']}:
       action.method==='getApps'?{state:'ok',apps:[{name:'Legacy',appId}]}:reply(action)
     const fallback=await run('const oldState=await cua.getState(); oldState.apps[0].displayName')

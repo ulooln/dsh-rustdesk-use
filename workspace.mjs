@@ -955,7 +955,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (isComputer) {
       if (desktopBusy.has(desktop)) throw new Error('桌面有正在进行的操作或授权，请等待完成。')
       desktopBusy.add(desktop)
-      const dispatch = (step,current) => computerUse({desktop,revision,callerVersion,exec,signal:current,
+      const dispatch = (step,current) => computerUse({desktop,revision,callerVersion,exec,program,signal:current,
         check:async()=>{await checkWorkspace();current.throwIfAborted()},action:step,
         host:t.name + ' · ' + desktop.machine.user,permissions:desktop.permissions,
         send:a=>request({op:'computer_use',project,action:a,

@@ -267,6 +267,119 @@ test('element targets never mix with coordinates, and older helpers reject them 
   assert.equal(calls.length,0)
 })
 
+function multiFixture() {
+  const fixture=harness()
+  const {scope}=fixture
+  scope.program=true
+  scope.desktop.machine={computerProtocol:3,elementProtocol:1,windowMessageProtocol:1,inputProtocol:1,
+    activityProtocol:1,performanceProtocol:1,observationProtocol:1}
+  const second={appId:'e'.repeat(24),name:'Other.exe',path:'C:\\Other.exe'}
+  const windows=[windowId,'123:456:800','123:456:801','123:456:802','123:456:803'].map(windowId=>
+    ({windowId,outerSize:{width:1600,height:800}}))
+  const send=scope.send
+  scope.send=async a=>{
+    const {method,appId,windowId}=a
+    const meta={state:'ok',method,appId,windowId}
+    assert.equal(a.clientOwner!==undefined,true)
+    assert.equal(a.observationProtocol,1)
+    if (windowId) assert.equal(a.clientOwner,a.inputOwner)
+    if (method==='getApps') return {meta:{...meta,apps:[app,second]}}
+    if (method==='getWindows') return {meta:{...meta,windows}}
+    if (method==='getAccessibilityTree') return {meta:{...meta,snapshotId:randomUUID(),truncated:false,
+      hasUnreadableElements:false,screenshotRetained:true,outerSize:{width:1600,height:800}},data:Buffer.from('[9] Button')}
+    if (method==='listActions') return {meta:{...meta,actions:['Invoke.Invoke']}}
+    if (method==='click'||method==='mouseMove') return {meta:{...meta,dispatched:true,inputDelivery:'window-message'}}
+    return send(a)
+  }
+  return {...fixture,windows,second:{appId:second.appId,windowId:windows[2].windowId}}
+}
+
+test('multi-window observations survive discovery and passive hover without more images or approvals',async()=>{
+  const {scope,discover,call,second,images,windows,prompts}=multiFixture()
+  await discover()
+  const sibling={windowId:windows[1].windowId}
+  const shot=await call('screenshot')
+  const tree=await call('getAccessibilityTree')
+  const next=await call('screenshot',sibling)
+  await call('getWindows',second)
+  const other=await call('getAccessibilityTree',second)
+  await discover()
+  const element={elementId:'9',snapshotId:tree.snapshotId}
+  const point={x:41,y:8,snapshotId:shot.snapshotId}
+  assert.deepEqual((await call('listActions',element)).actions,['Invoke.Invoke'])
+  await assert.rejects(call('click',{...point,...sibling}),/重新对目标窗口截图/)
+  await assert.rejects(call('listActions',{...element,...second}),/快照/)
+  const hover=await call('mouseMove',point)
+  assert.equal(hover.observations.length,3)
+  const first=hover.observations.find(o=>o.appId===appId && o.windowId===windowId)
+  assert.equal(first.screenshotId,shot.snapshotId)
+  assert.equal(first.treeId,tree.snapshotId)
+  assert.equal((await call('click',point)).dispatched,true)
+  await assert.rejects(call('click',point),/重新对目标窗口截图/)
+  assert.equal((await call('listActions',{...element,...second,snapshotId:other.snapshotId})).state,'ok')
+  assert.equal((await call('click',{...point,...sibling,snapshotId:next.snapshotId})).dispatched,true)
+  assert.equal(images.length,2)
+  assert.deepEqual(prompts.map(q=>q.id),[appQuestion,appQuestion])
+  const original=scope.exec.agent
+  scope.exec.agent=caller()
+  await discover()
+  assert.deepEqual((await call('getWindows',second)).observations,[])
+  await assert.rejects(call('listActions',{...element,...second,snapshotId:other.snapshotId}),/快照/)
+  scope.exec.agent=original
+  assert.equal((await call('listActions',{...element,...second,snapshotId:other.snapshotId})).state,'ok')
+  scope.permissions={version:2,get:()=>undefined}
+  await discover()
+  await call('getWindows',second)
+  await assert.rejects(call('listActions',{...element,...second,snapshotId:other.snapshotId}),/快照/)
+})
+
+test('duplicate app selectors cannot replay a consumed observation on the same window',async()=>{
+  const {call,discover,second}=multiFixture()
+  await discover()
+  await call('getWindows',second)
+  const alias={appId:second.appId,windowId}
+  const first=await call('screenshot')
+  const secondShot=await call('screenshot',alias)
+  const result=await call('click',{x:6,y:7,snapshotId:first.snapshotId})
+  assert.deepEqual(result.observations,[])
+  await assert.rejects(call('click',{...alias,x:6,y:7,snapshotId:secondShot.snapshotId}),/重新对目标窗口截图/)
+})
+
+test('observations expire independently and are never renewed by passive reuse',async t=>{
+  t.mock.timers.enable({apis:['Date']})
+  const {call,discover,windows}=multiFixture()
+  await discover()
+  const a=await call('screenshot')
+  t.mock.timers.tick(90000)
+  const b=await call('screenshot',{windowId:windows[1].windowId})
+  const point={snapshotId:a.snapshotId,x:5,y:6}
+  await call('mouseMove',point)
+  t.mock.timers.tick(30001)
+  await assert.rejects(call('click',point),/重新对目标窗口截图/)
+  const rows=await call('getWindows')
+  assert.deepEqual(rows.observations.map(o=>o.screenshotId),[b.snapshotId])
+})
+
+test('per-pair LRU, resize, minimize and disappearance invalidate only affected observations',async()=>{
+  const {call,discover,windows}=multiFixture()
+  await discover()
+  const shots=[]
+  for (const {windowId} of windows.slice(0,4)) shots.push(await call('screenshot',{windowId}))
+  const point=i=>({windowId:windows[i].windowId,snapshotId:shots[i].snapshotId,x:1,y:2})
+  await call('mouseMove',point(0))
+  const last=await call('screenshot',{windowId:windows[4].windowId})
+  assert.equal(last.observations.length,4)
+  await assert.rejects(call('click',point(1)),/重新对目标窗口截图/)
+  windows[2].outerSize.width++
+  windows[3].minimized=true
+  windows.pop()
+  const active=await call('getWindows')
+  assert.deepEqual(active.observations.map(o=>o.screenshotId),[shots[0].snapshotId])
+  await assert.rejects(call('click',point(2)),/重新对目标窗口截图/)
+  await assert.rejects(call('click',point(3)),/重新对目标窗口截图/)
+  assert.equal((await call('click',point(0))).dispatched,true)
+})
+
 test('coexisting pixel and AX observations preserve authorization, separate IDs and validate action receipts',async()=>{
   const {call,scope,discover,prompts}=harness()
   scope.desktop.machine={computerProtocol:3,elementProtocol:1,windowMessageProtocol:1,inputProtocol:1,activityProtocol:1}

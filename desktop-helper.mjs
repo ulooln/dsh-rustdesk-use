@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
-import { nativeGesture, actionQuery, coordinateFrames, elementPointer, treeRequest, validActions, validActionSchema, validHover,
+import { nativeGesture, actionQuery, coordinateFrames, observationStore, elementPointer, treeRequest, validActions, validActionSchema, validHover,
   computerAction, computerMethods, basicComputerMethods, appMethods, discoveryMethods, pointerMethods,
   inputGap, recentActivityWindowMs, maxTreeBytes, treeLifetime, nativeInputMethods, eventMethods, holdTimeoutMs, maxClickHoldMs, inputMethods, inputBlock, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
@@ -1247,7 +1247,6 @@ function accessibilitySession(signal,locations) {
     current=undefined
     if (previous) await previous.connection.close().catch(()=>{})
   }
-  signal.addEventListener('abort',()=>{void clear()},{once:true})
   const stale=()=>({state:'error',reason:'stale_snapshot',executed:false,
     message:'元素快照已过期或目标已改变，请重新 getAccessibilityTree。'})
   async function run(action,owner) {
@@ -1568,21 +1567,39 @@ export function activitySession(signal,locations,{connect=connectInput,inspect=n
   return {run,reset}
 }
 
-function windowSession(computer,signal,animation,trees,locations,inputs,activity) {
+function windowSession(computer,signal,animation,locations,inputs,activity) {
   const catalog=new Map()
-  const frames=coordinateFrames()
-  return async (args,owner,treeOwner,inputOwner)=>{
+  const views=observationStore()
+  const legacy={frames:coordinateFrames(),ax:accessibilitySession(signal,locations)}
+  const clear=()=>{
+    views.clear()
+    legacy.frames.clear()
+    return legacy.ax.clear()
+  }
+  signal.addEventListener('abort',clear,{once:true})
+  async function run(args,owner,treeOwner,inputOwner,multi) {
     const action = computerAction(args)
     const {method,appId,windowId} = action
+    const client=runtimes.get(signal)?.owner
+    const accessibility=treeRequest(action)
+    if (multi && (!client || (windowId && client!==inputOwner) || (accessibility && client!==treeOwner)))
+      throw Error('观察所属对话无效，请重新选择窗口。')
+    const view=multi?views.lookup(action,client):legacy
+    const {frames}=view
+    const trees=view.ax??=accessibilitySession(signal,locations)
     if (typeof inputOwner!=='string' || !/^[a-f0-9-]{36}$/.test(inputOwner)) inputOwner=undefined
     if (pointerMethods.includes(method) && !elementPointer(action)) {
       const frame=frames.select(action,inputOwner)
       if (!frame) throw new Error('截图已失效，请重新截图。')
       scalePosition(action,frame)
     }
-    frames.before(action,inputOwner)
-    const accessibility=treeRequest(action)
-    if (!accessibility && method!=='getCapabilities' &&
+    if (multi) {
+      view.native=catalog.has(appId)
+      views.touch(view,action)
+    }
+    const hover=multi && method==='mouseMove' && !action.useSystemInput
+    if (!hover) frames.before(action,inputOwner)
+    if (!hover && !accessibility && method!=='getCapabilities' &&
         (method!=='screenshot' || !trees.matches(inputOwner,action))) await trees.clear()
     if (owner && (windowId || method==='getWindows')) await animation?.hold(owner,action).catch(()=>{})
     if (owner && windowId && animation?.point) {
@@ -1608,10 +1625,23 @@ function windowSession(computer,signal,animation,trees,locations,inputs,activity
       await trees.clear()
       if (windowId) { try { animation?.control?.(owner,'unpoint') } catch {} }
     }
-    if (result.recentActivity || result.activityUnavailable) frames.clear()
+    if (multi && result.state==='ok') views.reconcile(action,client,result)
+    if (result.recentActivity || result.activityUnavailable || (hover && result.heldInputs?.length)) {
+      frames.clear()
+      if (method!=='getAccessibilityTree') await trees.clear()
+    }
     if (accessibility) {
       const {treeData,geometry,...meta}=result
-      if (geometry) frames.save({...geometry,appId,windowId,tree:true,snapshotId:meta.snapshotId},inputOwner)
+      if (geometry) {
+        if (multi) {
+          const {width,height,aumid}=geometry
+          if (view.size && (view.size.width!==width || view.size.height!==height || view.size.aumid!==aumid)) frames.clear()
+          view.size=geometry
+          meta.outerSize={width,height}
+          meta.screenshotRetained=!!frames.ids(Date.now()).screenshotId
+        }
+        frames.save({...geometry,appId,windowId,tree:true,snapshotId:meta.snapshotId},inputOwner)
+      }
       return desktopReply(signal,meta,treeData)
     }
     if (result.state!=='ok') return desktopReply(signal,{...notices,state:result.state==='blocked'?'blocked':'error',
@@ -1621,10 +1651,15 @@ function windowSession(computer,signal,animation,trees,locations,inputs,activity
     const {width,height,png} = result
     const snapshotId = randomUUID()
     const treeRetained=!result.recentActivity && !result.activityUnavailable && trees.matches(inputOwner,action,result)
-    if (!treeRetained) await trees.clear()
+    if (!treeRetained) {
+      await trees.clear()
+      frames.forgetTree()
+    }
+    if (multi) view.size={width,height,aumid:result.aumid}
     frames.save({width,height,appId,windowId,snapshotId,aumid:result.aumid},inputOwner)
     return desktopReply(signal,{state:'ok',snapshotId,width,height,bounds:result.bounds,treeRetained,...notices},Buffer.from(png,'base64'))
   }
+  return {run,clear}
 }
 
 export async function serveDesktop(socket, { inspect = desktopState, run = handle, sandbox = localSandbox,
@@ -1634,10 +1669,9 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
   socket.once('end',()=>stop.abort())
   const runtime=pairingRuntime(stop.signal)
   const animation=animator ?? (computer===desktopComputer ? animationWorker(stop.signal,log) : undefined)
-  const trees=accessibilitySession(stop.signal,nativeLocations)
   const inputs=inputSession(stop.signal,nativeLocations,log)
   const activity=activitySession(stop.signal,nativeLocations)
-  const windows = windowSession(computer,stop.signal,animation,trees,nativeLocations,inputs,activity)
+  const windows = windowSession(computer,stop.signal,animation,nativeLocations,inputs,activity)
   let project, paired
   for await (const {meta, data} of packets(socket)) {
     if (socket.destroyed) break
@@ -1676,7 +1710,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           desktopBlock(status, op === 'computer_use' || op === 'open' || meta.interactive !== false)
         if (message) {
           await inputs.clear()
-          await trees.clear()
+          await windows.clear()
           activity.reset()
           runtime.worker.close()
           await runtime.control.reset()
@@ -1697,18 +1731,18 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           paired = {sessionId,user,integrity:status.integrity}
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
-            cueProtocol:1,computerProtocol:3,performanceProtocol:1,objectProtocol:1,pointerProtocol:1,elementProtocol:1,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
+            cueProtocol:1,computerProtocol:3,performanceProtocol:1,observationProtocol:1,objectProtocol:1,pointerProtocol:1,elementProtocol:1,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
             computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
         }
       }
       if (op === 'computer_use') {
-        const {treeOwner,inputOwner,clientOwner,...request}=meta.action
+        const {treeOwner,inputOwner,clientOwner,observationProtocol,...request}=meta.action
         const action = computerAction(request)
         const route=inputMethods.includes(action.method) ? (action.useSystemInput?' · 系统键鼠':' · 后台消息') : ''
         log('Computer Use · ' + action.method + route + ' · ' + project)
-        result = await windows(action,owner ?? 'legacy',treeOwner,inputOwner)
+        result = await windows.run(action,owner ?? 'legacy',treeOwner,inputOwner,observationProtocol===1)
       }
       if (op==='exec' || op==='workspaceExec') await inputs.clear()
       if (op === 'workspaceExec') {

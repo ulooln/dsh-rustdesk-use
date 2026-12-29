@@ -273,8 +273,11 @@ public static class DshWindow {
                 var title = new StringBuilder(1025);
                 GetWindowText(h,title,title.Capacity);
                 bool minimized = IsIconic(h);
+                Rect outer=new Rect();
+                bool measured=!minimized && GetWindowRect(h,out outer);
                 // Identify already excludes invisible and DWM-cloaked windows.
                 windows.Add(new { t.windowId, appName=t.name, title=title.ToString(),
+                    outerSize=measured ? new {width=outer.right-outer.left,height=outer.bottom-outer.top} : null,
                     bounds=ScreenRect(VisibleFrame(h)), isOnScreen=!minimized, onCurrentSpace=(bool?)null,
                     foreground=h==GetForegroundWindow(), minimized });
             }
