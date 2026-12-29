@@ -9,6 +9,10 @@
 | [rdcli v0.2.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.2.0) | 自动模式在 Linux 主控端按需从上游获取独立进程。上游采用 [AGPL-3.0](https://github.com/4nkitd/rustdesk-cli/blob/v0.2.0/LICENSE)，见[对应源码](https://github.com/4nkitd/rustdesk-cli/tree/v0.2.0)。未随此仓库、插件包或 Windows 包分发。 |
 | [OpenSSH](https://www.openssh.com/) 和 [Node.js](https://nodejs.org/) | 主控端需有 OpenSSH 和 Node.js。Windows 缺少 node.exe 时默认由 Linux 端通过 SSH 部署，也可选择让 Windows 直接下载并校验。仓库及标准脚本包不含二进制文件。 |
 
+## DeepSeek Harness Node PTC
+
+`vm_cua_run_code` 通过宿主的 `@deepseek-ai/dsh-ptc-runtime-node` 或兼容的持久 Node PTC 服务运行。[原生 CUA 工具注册与对象 API](https://github.com/deepseek-ai/deepseek-harness/tree/main/packages/computer-use/cua/src) 用作接口参考。插件自行实现远程对象适配，不捆绑运行时，也不会把运行时安装到 Windows 助手目录。
+
 ## DeepSeek Harness Computer Use
 
 Windows 助手可复用 [@deepseek-ai/dsh-cua-windows 0.3.0-rc.5](https://www.npmjs.com/package/@deepseek-ai/dsh-cua-windows/v/0.3.0-rc.5) 的原生组件（MIT）。本插件根据其 `native-runtime.ts` 和 `native-transport.ts` 实现了限定操作的协议适配。组件及依赖由桌面用户选择从 npm 获取或使用已有安装，未打入插件与助手安装包。

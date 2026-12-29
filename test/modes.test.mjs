@@ -5,11 +5,12 @@ import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { sha256 } from '../wire.mjs'
 import { createWorkspace } from '../workspace.mjs'
+import { createCuaPrograms } from '../cua-program.mjs'
 import { createComputerUse } from '../computer-use.mjs'
 import { registry } from './registry.mjs'
 
 const signal = new AbortController().signal
-async function fixture(t, {sandbox=true, beforeSend, computerUse, sandboxIssue, desktopExtras}={}) {
+async function fixture(t, {sandbox=true, beforeSend, computerUse, programs, sandboxIssue, desktopExtras}={}) {
   const dir=await mkdtemp(join(resolve(process.env.VM_TEST_DIR || tmpdir()),'mode-'))
   const sessions=new Map(['main','side'].map(id=>[id,{id,header:{}}]))
   const host={name:'test',user:'A',port:22012,rustdeskId:'123456789',identityFile:join(dir,'key'),exchangeDir:dir}
@@ -33,7 +34,7 @@ async function fixture(t, {sandbox=true, beforeSend, computerUse, sandboxIssue, 
   }
   const ssh=transport('A')
   const vm=createWorkspace(dir,{
-    sessions,computerUse,workspaceRegistry:registry(['main','side']),
+    sessions,computerUse,programs,workspaceRegistry:registry(['main','side']),
     policyOf:()=>({policy:'never',preset:'danger-full-access',sandbox:'danger-full-access'}),
     send:(_,m,data)=>ssh(m,data),
     pair:async()=>({machine:{hostname:'win',root:'B-root',user:'B',sessionId:2,sandboxIssue,computerUse:!!computerUse,workspaceExec:sandbox,commandsWhenLocked:sandbox},
@@ -237,6 +238,65 @@ test('paired turns keep one window owner until turn/end and sidebar revocation r
   assert.deepEqual(prompts,['rustdesk-cua-app-access','rustdesk-cua-app-access'])
   assert.equal(approvals.length,0)
   vm.endTurn(session)
+})
+
+test('programs require local code approval and reuse app and input gates without changing the remote protocol',async t=>{
+  const appId='c'.repeat(24),windowId='42:300:999',prompts=[],sent=[],released=[]
+  const running=Promise.withResolvers(),resume=Promise.withResolvers()
+  let pause=true
+  const runtime={programFormat:'repl',isolation:'process',retainsState:true,language:'typescript',
+    resolve:spec=>spec,release:async owner=>released.push(owner),run:async spec=>{
+      const {step}=spec.bindings[0].functions
+      await step({method:'getApps'})
+      if(pause) {
+        pause=false
+        running.resolve()
+        await resume.promise
+      }
+      await step({method:'getWindows',appId})
+      await step({method:'typeText',appId,windowId,text:'demo',useSystemInput:true})
+      return {logs:[]}
+    }}
+  const services={ptcRuntime:runtime,sandboxPolicy:{resolve:()=>({mode:'danger-full-access',workspaceRoot:process.cwd()})},
+    userQuestions:{ask:async({questions:[q]})=>{
+      prompts.push(q.id)
+      return {answers:[{id:q.id,selected:[q.intent.approve]}]}
+    }}}
+  const ctx={get:key=>services[key]}
+  const {tool,change,vm,sessions,stop}=await fixture(t,{
+    computerUse:createComputerUse(ctx),programs:createCuaPrograms(ctx),desktopExtras:{
+      request:async m=>{
+        sent.push(m)
+        return {meta:{state:'ok',apps:[{name:'Demo',path:'C:\\Demo.exe',appId}],windows:[{windowId}]}}
+      }
+    }})
+  const run=()=>tool('cua_run_code',{code:'/* private code */ 42'})
+  assert.equal((await run()).reason,'full_mode_required')
+  await change('execution',{mode:'full',code:'a'.repeat(32)})
+  await assert.rejects(run(),/never/)
+  assert.equal(sent.length,0)
+  await change('access',{setting:'grant'})
+  const first=run()
+  await running.promise
+  await assert.rejects(tool('computer_use',{method:'getApps'}),/正在进行/)
+  resume.resolve()
+  const done=await first
+  assert.equal(done.steps,3,done.message)
+  assert.equal(done.state,'ok')
+  assert.deepEqual(prompts,['rustdesk-cua-app-access','rustdesk-cua-system-input'])
+  assert.equal(sent.every(m=>m.op==='computer_use'&&!JSON.stringify(m).includes('private code')),true)
+  vm.endTurn(sessions.get('side'))
+  assert.equal((await run()).resumed,true)
+  assert.equal(prompts.length,2)
+  await change('access',{setting:'readonly'})
+  assert.equal(released.length,1)
+  await assert.rejects(run(),/只读/)
+  await change('access',{setting:'follow'})
+  await change('access',{setting:'grant'})
+  assert.equal((await run()).resumed,false)
+  stop.abort()
+  assert.equal(released.length,2)
+  assert.equal((await run()).reason,'desktop_disconnected')
 })
 
 test('full access can request native application consent without granting shell or file access',async t=>{

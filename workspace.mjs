@@ -2,6 +2,7 @@ import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep, win32 } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
+import { programArgs } from './cua-program.mjs'
 import { textOperation } from './text-tools.mjs'
 import { identifier, loadFile, partsOf, saveFile, sha256 } from './wire.mjs'
 import { targetFor, openTunnel, rustdeskPeer, loginUser } from './transport.mjs'
@@ -78,7 +79,7 @@ function profile(t) {
 }
 
 export function createWorkspace(home, { send = createTransport(home), tunnel = openTunnel, manage = startManaged,
-  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, prepareKit, computerUse, workspaceRegistry, sessions, policyOf } = {}) {
+  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, prepareKit, computerUse, programs, workspaceRegistry, sessions, policyOf } = {}) {
   const file = join(home, 'targets.json')
   const links = new Map()
   const pending = new Map()
@@ -172,7 +173,9 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   // Mirror dsh-cua-animations' turn ownership. Send random owner tokens, not
   // DSH session IDs. Old helpers never receive unsupported lifecycle packets.
   const turns=new WeakSet()
+  const desktopBusy=new WeakSet()
   function release(link,session) {
+    if (!session && link.desktop) programs?.invalidate(link.desktop)
     for (const [caller,cue] of link.cues ?? []) {
       if (session && caller!==session) continue
       clearInterval(cue.timer)
@@ -831,21 +834,29 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     const high = !desktop && highSSH(l) && !listing
     const context = {mode,channel:route,execution:route,user:desktop ? machine.user : t.user,
       sessionId:machine.sessionId,integrity:machine.integrity || 'unknown',elevated:desktop ? false : machine.elevated}
+    const program = op==='cua_run_code'
+    const isComputer = op==='computer_use' || program
     const signal = AbortSignal.any([exec.signal, l.abort.signal, shutdown.signal,
-      ...(op==='computer_use' && desktop ? [desktop.signal] : [])])
+      ...(isComputer && desktop ? [desktop.signal] : [])])
     const meta = { op:op === 'process' ? 'status' : op, project }
     let detail, data, localDir, file, action, outside = false
-    if (op === 'computer_use') {
+    if (isComputer) {
       if (!desktop) return {state:'blocked',reason:'full_mode_required',executed:false,message:'Computer Use 需要配对交互桌面通道或双通道。'}
       if (!computerUse || desktop.machine.computerUse!==true)
         return {state:'blocked',reason:'helper_update_required',executed:false,message:'请更新桌面助手并重新配对。'}
-      if (args.method==='scroll' && ['appId','windowId','snapshotId','x','y','lines'].some(k=>args[k]==null))
-        throw new Error('scroll 需要 appId、windowId、snapshotId、x、y、lines 和 useSystemInput: true。请先截图，再提供滚动区域内的像素坐标。')
-      action = computerAction(args)
       outside = true
-      detail = 'Computer Use 在工作区范围外访问 Windows 桌面 · ' + action.method +
-        (action.windowId ? ' · 窗口 ' + action.windowId : '') +
-        (inputMethods.includes(action.method) ? (action.useSystemInput ? ' · 系统键鼠' : ' · 请求后台窗口消息') : '')
+      if (program) {
+        if (!programs) return blocked('ptc_unavailable','未加载 dsh Node PTC，请使用 vm_computer_use。')
+        args = programArgs(args)
+        detail = '在 dsh 本机 Node PTC 中执行代码，使用当前本地沙箱及对话变量，可操作工作区外的远程桌面。\n'+args.code
+      } else {
+        if (args.method==='scroll' && ['appId','windowId','snapshotId','x','y','lines'].some(k=>args[k]==null))
+          throw new Error('scroll 需要 appId、windowId、snapshotId、x、y、lines 和 useSystemInput: true。请先截图，再提供滚动区域内的像素坐标。')
+        action = computerAction(args)
+        detail = 'Computer Use 在工作区范围外访问 Windows 桌面 · ' + action.method +
+          (action.windowId ? ' · 窗口 ' + action.windowId : '') +
+          (inputMethods.includes(action.method) ? (action.useSystemInput ? ' · 系统键鼠' : ' · 请求后台窗口消息') : '')
+      }
     } else if (op === 'exec') {
       if (args.interactive !== undefined && typeof args.interactive !== 'boolean') throw new Error('interactive 必须是布尔值。')
       if (args.interactive && !desktop) return {state:'blocked',reason:'full_mode_required',executed:false,
@@ -913,10 +924,10 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       (high ? '警告：本次操作使用高权限 SSH 令牌（' + context.integrity + '），请核对命令、文件和影响范围。\n' : '') + detail
     const { recheck, confined, canAsk, revision, callerVersion } = await l.access.authorize(session, approval, { agent: exec.agent, toolName,
       callId: exec.callId, signal, reason }, outside, high)
-    const appRevision=action && desktop.permissions?.version
+    const appRevision=isComputer && desktop.permissions?.version
     async function checkWorkspace() {
       signal.throwIfAborted()
-      if (action && desktop.permissions?.version!==appRevision) throw new Error('应用权限已变化，请重新选择应用。')
+      if (isComputer && desktop.permissions?.version!==appRevision) throw new Error('应用权限已变化，请重新选择应用。')
       if (l.desktop !== paired || modeOf(l) !== mode || l.pairing || l.replacing) throw new Error('执行环境已变化，请重新确认。')
       if (exec.agent.session !== session || (await workspaceOf(session.id, session))?.id !== id)
         throw new Error('dsh 工作区已变化，请重新确认主机。')
@@ -928,21 +939,36 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       await checkWorkspace()
     }
     if (op === 'process' && !meta.job) return {state:'listed',jobs:[...(l.jobs?.values() ?? [])].reverse()}
-    async function request(message, payload) {
+    async function request(message, payload, current=signal) {
       try { await checkWorkspace() }
       catch (err) {
         if (message.op === 'exec' || message.op === 'workspaceExec') err.beforeLaunch = true
         throw err
       }
       const reply = desktop
-        ? await desktop.request(message, payload, signal)
+        ? await desktop.request(message, payload, current)
         : await sendSSH(id, l, message, payload, signal, checkWorkspace)
       await checkWorkspace()
       return reply
     }
-    if (action) return computerUse({desktop,revision,callerVersion,exec,signal,check:checkWorkspace,action,
-      host:t.name + ' · ' + desktop.machine.user,permissions:desktop.permissions,
-      send:a=>request({...meta,action:a,...(a.windowId && desktop.cue && {cueOwner:cueOwner(l,session,desktop)})})})
+    if (isComputer) {
+      if (desktopBusy.has(desktop)) throw new Error('桌面有正在进行的操作或授权，请等待完成。')
+      desktopBusy.add(desktop)
+      const dispatch = (step,current) => computerUse({desktop,revision,callerVersion,exec,signal:current,
+        check:async()=>{await checkWorkspace();current.throwIfAborted()},action:step,
+        host:t.name + ' · ' + desktop.machine.user,permissions:desktop.permissions,
+        send:a=>request({op:'computer_use',project,action:a,
+          ...(a.windowId && desktop.cue && {cueOwner:cueOwner(l,session,desktop)})},undefined,current)})
+      try {
+        if (!program) return await dispatch(action,signal)
+        const result = await programs.run({session,desktop,revision,callerVersion,signal,check:checkWorkspace,dispatch,args})
+        if (result.state!=='ok') release(l,session)
+        return result
+      } catch (error) {
+        if (program) release(l,session)
+        throw error
+      } finally { desktopBusy.delete(desktop) }
+    }
     if (file) {
       const result = await file.perform((operation,payload) => request({...operation,project},payload))
       return {...result,...context}
@@ -1002,6 +1028,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   }
 
   function invalidateAccess(session) {
+    programs?.invalidate(undefined,session)
     for (const link of links.values()) {
       release(link,session)
       link.access.invalidate(session)
@@ -1010,6 +1037,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
 
   return { ui, tool, takeKit, invalidateAccess, beginTurn:session=>turns.add(session), endTurn, dispose() {
     shutdown.abort()
+    programs?.invalidate()
     for (const id of links.keys()) detach(id)
     for (const id of pending.keys()) detach(id)
   } }

@@ -1,0 +1,194 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import { randomUUID } from 'node:crypto'
+import { createCuaPrograms, programArgs, programOutput } from '../cua-program.mjs'
+
+const appId='b'.repeat(24), windowId='123:456:789'
+const snapshotId=randomUUID()
+const image={id:'trusted-attachment',width:800,height:400}
+const reply = action=>{
+  const {method} = action
+  const ok={state:'ok'}
+  if (method==='listApps') return {...ok,apps:[{appId,name:'Demo',isRunning:true}]}
+  if (method==='getWindows') return {...ok,windows:[{windowId,title:'Test'}]}
+  if (method==='getAccessibilityTree') return {...ok,tree:'[42] Refresh',snapshotId}
+  if (method==='screenshot') return {...ok,attachment:image,snapshotId,pixelWidth:800,pixelHeight:400}
+  return {...ok,dispatched:true}
+}
+function fixture(run) {
+  const released=[],calls=[]
+  const runtime={retainsState:true,language:'typescript',isolation:'process',programFormat:'scoped-repl',
+    resolve:spec=>spec,release:async owner=>released.push(owner),
+    run:async spec=>run(spec.bindings[0].functions.step,spec)}
+  const policy={mode:'workspace-write',workspaceRoot:process.cwd()}
+  const services={ptcRuntime:runtime,sandboxPolicy:{resolve:()=>policy}}
+  const programs=createCuaPrograms({get:name=>services[name]})
+  const base={session:{},desktop:{},revision:1,signal:new AbortController().signal,
+    check:async()=>{},dispatch:async action=>{calls.push(action);return reply(action)}}
+  const call=(extra={})=>programs.run({...base,args:programArgs({code:'42'}),...extra})
+  return {programs,call,services,policy,runtime,base,released,calls}
+}
+
+test('programs require a persistent process provider, host policy and bounded code',async()=>{
+  for (const args of [{},{code:''},{code:'0'.repeat(16001)},{code:'0',timeoutMs:0},{code:'0',reset:'yes'}])
+    assert.throws(()=>programArgs(args))
+  const {runtime,services,call}=fixture(()=>assert.fail())
+  await assert.rejects(call({session:{header:{origin:'subagent'}}}),/主对话/)
+  runtime.retainsState=false
+  await assert.rejects(call(),/PTC/)
+  runtime.retainsState=true
+  services.sandboxPolicy=undefined
+  await assert.rejects(call(),/沙箱/)
+})
+
+test('private state owners follow the caller, sandbox, pairing, access changes and explicit reset',async()=>{
+  const owners=[]
+  const {programs,call,released,policy,base}=fixture(async (step,spec)=>{
+    assert.deepEqual(spec.sandboxPolicy,policy)
+    assert.deepEqual(spec.bindings.map(b=>Object.keys(b.functions)),[['step']])
+    owners.push(spec.stateOwner)
+    return {value:2}
+  })
+  await call()
+  assert.equal((await call()).resumed,true)
+  assert.equal(owners[0],owners[1])
+  const other={}
+  await call({session:other})
+  assert.notEqual(owners[1],owners[2])
+  await call({revision:2})
+  assert.deepEqual(released,[owners[0]])
+  assert.notEqual(owners[1],owners[3])
+  policy.mode='read-only'
+  await call({revision:2})
+  assert.equal(released[1],owners[3])
+  await call({desktop:{}})
+  assert.equal(released[2],owners[4])
+  assert.equal((await call({args:programArgs({reset:true})})).state,'reset')
+  assert.equal(released[3],owners[5])
+  programs.invalidate(base.desktop)
+  assert.equal(released[4],owners[2])
+})
+
+test('a refused step stops even a catching program, and forged methods cannot reach the desktop',async()=>{
+  let tries=0
+  const {call,released,calls}=fixture(async step=>{
+    await step({method:'getApps',command:'ignored'})
+    await step({method:tries++?'exec':'getWindows',appId}).catch(()=>{})
+    await step({method:'getApps'}).catch(()=>{})
+    return {value:'pretend success'}
+  })
+  const denied=await call({dispatch:async action=>{
+    calls.push(action)
+    return action.method==='getWindows'?{state:'blocked',reason:'user_active',executed:false}:reply(action)
+  }})
+  assert.equal(denied.reason,'user_active')
+  assert.equal(denied.value,undefined)
+  assert.equal(denied.steps,2)
+  assert.deepEqual(calls,[{method:'getApps'},{method:'getWindows',appId}])
+  assert.equal((await call()).reason,'step_failed')
+  assert.equal(calls.length,3)
+  assert.equal(released.length,2)
+})
+
+test('step limit, concurrent operations and stale callbacks fail closed',async()=>{
+  let late
+  const {call,calls}=fixture(async step=>{
+    late=step
+    for(let i=0;i<65;i++) await step({method:'getApps'})
+  })
+  assert.equal((await call()).reason,'step_limit')
+  await assert.rejects(late({method:'getApps'}))
+  assert.equal(calls.length,64)
+  const parallel=fixture(async step=>{
+    await Promise.allSettled([step({method:'getApps'}),step({method:'getApps'})])
+    return {}
+  })
+  assert.match((await parallel.call()).message,/并行/)
+  assert.ok(parallel.calls.length<=1)
+})
+
+test('only inspected, host-issued screenshots become DSH attachments',async()=>{
+  const {call}=fixture(async step=>{
+    const result=await step({method:'screenshot',appId,windowId})
+    assert.equal(result.attachment,undefined)
+    return {output:[{type:'image',attachment:{path:'untrusted'}},{type:'text',text:result.imageId.slice(0,9)},
+      {type:'text',text:result.imageId.slice(9)+' __vm_image__'+randomUUID()}],
+      value:{attachments:[{path:'untrusted'}]}}
+  })
+  const result=await call()
+  const parts=programOutput.render(null,result)
+  assert.equal(parts.length,2)
+  assert.equal(parts[1].attachment,image)
+  assert.match(result.output,/截图 1.*过期/)
+})
+
+test('real DSH Node REPL keeps variables, objects, AX and screenshot handles across calls',
+  {skip:!process.env.DSH_TOOLS_ENTRY,timeout:30000},async t=>{
+    const {registerHooks}=await import('node:module')
+    const hook=registerHooks({resolve(spec,context,next){
+      return spec==='@deepseek-ai/dsh-tools'?{url:pathToFileURL(process.env.DSH_TOOLS_ENTRY).href,shortCircuit:true}:next(spec,context)
+    }})
+    t.after(()=>hook.deregister())
+    const require=createRequire(process.env.DSH_TOOLS_ENTRY)
+    const mod=async name=>import(pathToFileURL(require.resolve('@deepseek-ai/'+name)).href)
+    const ctx=new (await mod('cordis')).Context()
+    const policy={mode:'danger-full-access',workspaceRoot:process.env.VM_TEST_DIR||process.cwd()}
+    ctx.provide('sandbox',{})
+    ctx.provide('sandboxPolicy',{resolve:()=>policy})
+    ctx.plugin((await mod('dsh-fs-local')).default,{})
+    ctx.plugin((await mod('dsh-subprocess-local')).default,{})
+    const owner=createCuaPrograms(ctx)
+    t.after(()=>owner.invalidate())
+    const actions=[]
+    const base={session:{},desktop:{},revision:1,signal:new AbortController().signal,check:async()=>{},
+      dispatch:async action=>{actions.push(action);return reply(action)}}
+    const run=(code,options)=>owner.run({...base,args:programArgs({code,...options})})
+    const result=await run(`
+      const entries = await cua.listApps()
+      const app = await cua.getApp(entries[0].id)
+      const targets = await app.getWindows()
+      const w = await app.getWindow(targets[0].windowId)
+      const tree: string = await w.getAccessibilityTree()
+      inspect(tree)
+      targets.length
+    `)
+    assert.equal(result.value,1,result.message)
+    assert.equal(result.steps,3)
+    assert.match(result.output,/Refresh/)
+    const next=await run(`
+      await w.invoke('42')
+      const screen = await w.getScreenshot()
+      await w.click([40,50],{clickCount:2})
+      inspect(app.displayName,screen)
+      screen.pixelWidth
+    `)
+    assert.equal(next.value,800,next.message)
+    assert.equal(next.resumed,true)
+    assert.deepEqual(next.attachments,[image])
+    assert.equal(actions[3].snapshotId,snapshotId)
+    assert.equal(actions[5].count,2)
+    assert.equal(actions[5].useSystemInput,false)
+    const third=await run(`
+      for (const k of ['a','c']) await w.pressKey(k,['ctrl'])
+      inspect(screen)
+    `)
+    assert.equal(third.steps,2,third.message)
+    assert.equal(third.attachments[0],image)
+    assert.equal(actions.at(-1).key,'ctrl+c')
+    assert.equal((await run('typeof w',{reset:true})).value,'undefined')
+    const timeout=await run('await new Promise(()=>{})',{timeoutMs:1000})
+    assert.equal(timeout.reason,'timeout',timeout.message)
+    assert.equal(timeout.retained,false)
+    base.dispatch=async action=>{
+      actions.push(action)
+      return {state:'blocked',reason:'user_active',executed:false,message:'用户正在输入'}
+    }
+    const count=actions.length
+    const failed=await run('try {await cua.getApps()} catch {}\nawait cua.getApps()')
+    assert.equal(failed.state,'blocked')
+    assert.equal(failed.reason,'user_active')
+    assert.equal(failed.retained,false)
+    assert.equal(actions.length,count+1)
+  })

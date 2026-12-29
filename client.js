@@ -819,6 +819,7 @@ window.__ModuleLoader__.load({
           h('dt', null, '远端目录'), h('dd', null, active.root),
           h('dt', null, '本地工作区'), h('dd', null, workspace.path),
           h('dt', null, '本地交换目录'), h('dd', null, host.exchangeDir)),
+        active.desktop && hint('桌面配对后，vm_cua_run_code 还可以在 dsh 本机以当前对话的沙箱权限运行 Node 代码。应用和系统键鼠仍需分别授权。'),
         hint('切换或关闭对话不会撤销授权。撤销、更换远程操作模式或断开连接后，整个工作区的授权失效。请确认此工作区中的对话和插件都可信。'),
         box('bar', button('取消', cancel, { autoFocus: true }), button('确认授权', confirm, { className: 'primary' })))
     }

@@ -6,7 +6,7 @@
 
 在 Linux 上用 DeepSeek Harness 开发，把构建、程序运行和兼容性测试交给原生 Windows。连接一次后，主聊可以上传程序，侧聊可以运行测试，任一有权限的同工作区对话都能取回报告。
 
-**当前源码版本 `0.2.3-beta.8`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
+**当前源码版本 `0.2.3-beta.9`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
 
 ## 选择运行模式
 
@@ -95,6 +95,21 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 助手会沿前台目标窗口的可见边缘绘制蓝光。连续操作间保持高亮，状态条约 10 秒后消失，当前轮次结束后边框淡出。通过 Win32 控制系统鼠标时，助手临时隐藏当前 Windows 桌面的标准光标，显示单个发光指针，结束后恢复原图形。遇到应用自定义光标或无法确认隐藏时，只显示光晕。按助手中的 `D` 并回车可断开。[操作步骤和限制](docs/setup.md#computer-use)
 
+## 一次调用执行多个桌面操作
+
+`vm_cua_run_code` 在 dsh 本机使用当前对话的 Node PTC 环境。它能保留变量和应用、窗口对象，只有逐步验证过的桌面操作会传给 Windows。先授权本次代码或在完全权限下授权本次连接，应用和系统键鼠仍分别确认。原有单步工具可以继续用。
+
+```js
+const apps = await cua.listApps()
+const notes = apps.filter(a => /notepad|记事本/i.test(a.displayName))
+if (notes.length === 1) {
+  const app = await cua.getApp(notes[0].id)
+  inspect(await app.getWindows())
+}
+```
+
+用 `inspect` 选择输出，传 `{"reset":true}` 清空本对话环境。已有 beta.8 助手可以继续用。[跨调用示例与 API](docs/setup.md#在对话中连续操作窗口)
+
 ## 权限和工具
 
 运行模式决定使用哪个账户，远程操作权限决定该对话可以做什么。权限选项和本次连接的授权由同一工作区共享，包括支持工具调用的侧聊。每个对话仍受自身 dsh 权限限制。
@@ -109,6 +124,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 | `vm_status` | 查看模式、账户、工作目录、能力和实际权限。传入任务 ID 可查询远端记录 |
 | `vm_exec` | 启动独立 PowerShell，返回任务 ID、退出码和输出。默认 120 秒，最多 900 秒 |
 | `vm_ssh_exec` | 仅双通道，使用已验证的 SSH 登录令牌执行非交互命令 |
+| `vm_cua_run_code` | 在同一对话中保留 Node 变量，每次按顺序执行最多 64 个桌面动作，按需返回文字与截图 |
 | `vm_computer_use` | 桌面配对后查询能力、选择应用和窗口、读取辅助功能树、操作元素、还原、激活、截图、点击、拖动、滚动、按键和输入文字 |
 | `vm_process` | 列出本次连接当前账户最近 50 个插件任务，或按 ID 查结果 |
 | `vm_read`、`vm_search` | 分页读取或在一个 UTF-8 文件内按字面搜索，最大 1 MiB |
