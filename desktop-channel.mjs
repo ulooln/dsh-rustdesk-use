@@ -276,7 +276,7 @@ export function coordinateFrames() {
     clear() { shot=tree=undefined },
     before(action,owner,coexist=true) {
       const {method}=action
-      if (method==='getCapabilities') return
+      if (method==='getCapabilities' || (method==='getActionSchema' && !action.windowId)) return
       if (!same(shot,action,owner) || !coexist || (method!=='getAccessibilityTree' && !actionQuery(method))) shot=undefined
       if (!same(tree,action,owner) || !coexist || (method!=='screenshot' && !actionQuery(method))) tree=undefined
     },
@@ -365,7 +365,7 @@ export function computerAction(args) {
   }
   token('appId',/^[a-f0-9]{24}$/)
   if (method === 'getWindows' || appMethods.includes(method)) return action
-  token('windowId',/^\d{1,10}:\d{1,20}:\d{1,20}$/)
+  if (method!=='getActionSchema' || args.windowId!==undefined) token('windowId',/^\d{1,10}:\d{1,20}:\d{1,20}$/)
   if (method==='getAccessibilityTree') {
     for (const [key,limit] of [['maxElements',10000],['maxDepth',100]]) {
       if (args[key]===undefined) continue

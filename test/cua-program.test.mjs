@@ -11,8 +11,11 @@ const image={id:'trusted-attachment',width:800,height:400}
 const reply = action=>{
   const {method} = action
   const ok={state:'ok'}
+  if (method==='getCapabilities') return {...ok,methods:['getCapabilities','getApps','listApps']}
+  if (method==='show') return {...ok,windowId,minimized:false,bounds:{x:42,y:0,width:190,height:100},dispatched:true}
   if (method==='listApps') return {...ok,apps:[{appId,name:'Demo',isRunning:true}]}
-  if (method==='getWindows') return {...ok,windows:[{windowId,title:'Test'}]}
+  if (method==='getWindows') return {...ok,windows:[{windowId,title:'Test',appName:'Demo',
+    bounds:{x:-600,y:2,width:500,height:320},isOnScreen:true,onCurrentSpace:null}]}
   if (method==='getAccessibilityTree') return {...ok,tree:'[42] Refresh',snapshotId}
   if (method==='screenshot') return {...ok,attachment:image,snapshotId:screenshotId,treeRetained:true,pixelWidth:800,pixelHeight:400}
   if (method==='listActions') return {...ok,actions:['Invoke.Invoke']}
@@ -111,6 +114,24 @@ test('step limit, concurrent operations and stale callbacks fail closed',async()
   assert.ok(parallel.calls.length<=1)
 })
 
+test('screenshot objects map only the DSH attachment and distinguish file dimensions from click pixels',async()=>{
+  const attachment={attachmentId:'image-ref',path:'remote/private.png',width:400,height:200}
+  const {call,services}=fixture(async step=>({value:await step({method:'screenshot',appId,windowId})}))
+  const shot=async()=>await call({dispatch:async a=>({...reply(a),attachment,path:'untrusted',attachmentId:'other'})})
+  services.attachments={imageHostPath:ref=>ref===attachment?'/host/cache/private.png':undefined}
+  services.fs={processPathFromHostPath:p=>p==='/host/cache/private.png'?'/ptc/read-only/photo.png':undefined}
+  const {value,attachments}=await shot()
+  assert.deepEqual(attachments,[])
+  assert.equal(value.attachmentId,'image-ref')
+  assert.equal(value.path,'/ptc/read-only/photo.png')
+  assert.deepEqual([value.width,value.height,value.pixelWidth,value.pixelHeight],[400,200,800,400])
+  assert.doesNotMatch(JSON.stringify(value),/host|private|remote|untrusted/)
+  for (const map of [undefined,()=>undefined,()=> '../host.png',()=>{throw Error('mapping unavailable')}]) {
+    services.fs={processPathFromHostPath:map}
+    assert.equal((await shot()).value.path,null)
+  }
+})
+
 test('only inspected, host-issued screenshots become DSH attachments',async()=>{
   const {call}=fixture(async step=>{
     const result=await step({method:'screenshot',appId,windowId})
@@ -160,7 +181,8 @@ test('real DSH Node REPL keeps variables, objects, AX and screenshot handles acr
     assert.equal(result.steps,3)
     assert.match(result.output,/Refresh/)
     const next=await run(`
-      await w.invoke('42')
+      const sameWindow = await app.getWindow(targets[0])
+      await sameWindow.invoke('42')
       const screen = await w.getScreenshot()
       await w.click([40,50],{clickCount:2})
       inspect(app.displayName,screen)
@@ -173,6 +195,19 @@ test('real DSH Node REPL keeps variables, objects, AX and screenshot handles acr
     assert.equal(actions[5].count,2)
     assert.equal(actions[5].useSystemInput,false)
     assert.equal(actions[5].snapshotId,screenshotId)
+    const objects=await run(`
+      const appAlias = await cua.getApp({appHandle:app.appHandle})
+      const actionSpec = await appAlias.getActionSchema('Invoke.Invoke')
+      const failures = []
+      for (const func of [()=>app.getWindow(''),()=>app.pressKey('a'),()=>app.getAccessibilityTree()]) {
+        try { await func() } catch (e) { failures.push(e.message) }
+      }
+      ;[entries[0].identity,app.isRunning,app.appHandle,appAlias.id,sameWindow===w,w.title,w.bounds.x,
+        w.isOnScreen,w.onCurrentSpace,w.appName,screen.attachmentId,screen.path,screen.width,screen.height,
+        actionSpec.type,failures.length]
+    `)
+    assert.deepEqual(objects.value,[null,true,appId,appId,true,'Test',-600,true,null,'Demo',image.id,null,800,400,'object',3],objects.message)
+    assert.deepEqual(actions.at(-1),{method:'getActionSchema',appId,action:'Invoke.Invoke'})
     const elements=await run(`
       await w.getAccessibilityTree()
       await w.getScreenshot()
@@ -217,6 +252,20 @@ test('real DSH Node REPL keeps variables, objects, AX and screenshot handles acr
     assert.equal(third.steps,2,third.message)
     assert.equal(third.attachments[0],image)
     assert.equal(actions.at(-1).key,'ctrl+c')
+    const refreshed=await run(`
+      const state=await cua.getState()
+      const byName=await cua.getApp('demo')
+      const restored=await w.show()
+      const afterShow=w.bounds.x
+      await byName.getWindows()
+      const current=await byName.getWindow(w.windowId)
+      ;[state.browsers.length,state.apps[0].isRunning,byName===app,restored.dispatched,afterShow,current===w,w.bounds.x]
+    `)
+    assert.deepEqual(refreshed.value,[0,true,true,true,42,true,-600],refreshed.message)
+    base.dispatch=async action=>action.method==='getCapabilities'?{state:'ok',methods:['getApps']}:
+      action.method==='getApps'?{state:'ok',apps:[{name:'Legacy',appId}]}:reply(action)
+    const fallback=await run('const oldState=await cua.getState(); oldState.apps[0].displayName')
+    assert.equal(fallback.value,'Legacy',fallback.message)
     assert.equal((await run('typeof w',{reset:true})).value,'undefined')
     const timeout=await run('await new Promise(()=>{})',{timeoutMs:1000})
     assert.equal(timeout.reason,'timeout',timeout.message)

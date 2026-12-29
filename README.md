@@ -6,7 +6,7 @@
 
 在 Linux 上用 DeepSeek Harness 开发，把构建、程序运行和兼容性测试交给原生 Windows。连接一次后，主聊可以上传程序，侧聊可以运行测试，任一有权限的同工作区对话都能取回报告。
 
-**当前源码版本 `0.2.3-beta.11`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
+**当前源码版本 `0.2.3-beta.12`**。建议在专用测试机或可还原快照的虚拟机上试用。此版本通过源码分发，安装和更新助手都可以从插件面板开始。
 
 ## 选择运行模式
 
@@ -71,7 +71,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## 在对话中操作 Windows 窗口
 
-更新插件并刷新 dsh Web。断开旧配对，在 Windows 助手按 **U** 检查更新，或通过 SSH 重连并确认助手更新。重新配对后核对 `vm_status` 中的 `desktop.helperVersion` 为 `0.2.3-beta.11` 或更新版本，且 `capabilities.computerUse=true`。
+更新插件并刷新 dsh Web。断开旧配对，在 Windows 助手按 **U** 检查更新，或通过 SSH 重连并确认助手更新。重新配对后核对 `vm_status` 中的 `desktop.helperVersion` 为 `0.2.3-beta.12` 或更新版本，且 `capabilities.computerUse=true`。
 
 用 `vm_computer_use` 的 `getCapabilities` 查看当前支持的动作。最小化窗口可用 `show` 还原，需要前台操作时再用 `activate`。助手默认支持 Win32 还原。Windows x64 可复用已校验的原生 CUA `0.3.0-rc.5`，也可以断开配对后在助手中按 **N** 安装。[安装与校验](docs/windows.md#computer-use)
 
@@ -102,6 +102,8 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ## 一次调用执行多个桌面操作
 
 `vm_cua_run_code` 在 dsh 本机使用当前对话的 Node PTC 环境。它能保留变量和应用、窗口对象，只有逐步验证过的桌面操作会传给 Windows。先授权本次代码或在完全权限下授权本次连接，应用和系统键鼠仍分别确认。原有单步工具可以继续用。
+
+从 beta.12 起，`app.getWindows()` 返回窗口标题、屏幕范围和可见状态。用 `w.getScreenshot()` 查看截图，`width/height` 是附件尺寸，`pixelWidth/pixelHeight` 对应模型看到的图片。点击时用后者，避免缩放导致偏移。[对象属性与示例](docs/setup.md#在对话中连续操作窗口)
 
 ```js
 const apps = await cua.listApps()

@@ -175,6 +175,12 @@ test('capabilities are scoped to the plugin and older pairings never receive uns
   const old=await call('getCapabilities')
   assert.equal(old.native.reason,'helper_update_required')
   assert.ok(!old.methods.includes('show'))
+  assert.deepEqual(old.permissions,{accessibility:false,screenRecording:true})
+  assert.equal(old.sessionLocked,null)
+  assert.deepEqual(old.keyboard,['window'])
+  assert.equal(old.systemInput,true)
+  assert.equal(old.appLevelAccessibility,false)
+  assert.equal(old.browser,false)
   assert.equal((await call('show')).reason,'helper_update_required')
   assert.equal(calls.length,0)
   scope.desktop.machine.computerProtocol=2
@@ -471,6 +477,30 @@ test('denied launches never reach the helper and an unknown launch result is not
   await assert.rejects(call('app.launch',args),/findApps/)
   assert.equal(launched.length,1)
   assert.equal(prompts.length,1)
+})
+
+test('window attributes use the authorized name, preserve off-origin bounds, and handle old helpers',async()=>{
+  const {scope,call,calls}=harness()
+  await call('getApps')
+  const legacy=(await call('getWindows')).windows[0]
+  assert.equal(legacy.bounds,null)
+  assert.equal(legacy.onCurrentSpace,null)
+  const schema={windowId:undefined,action:'Invoke.Invoke'}
+  scope.desktop.machine={computerProtocol:3,elementProtocol:1}
+  assert.equal((await call('getActionSchema',schema)).reason,'helper_update_required')
+  assert.equal(calls.length,2)
+  const bounds={x:-1920,y:-1,width:960,height:600}
+  const row={windowId,title:'Test',foreground:false,minimized:false,isOnScreen:true,
+    appName:'untrusted',path:'private',bounds:{...bounds,handle:'secret'}}
+  scope.send=async()=>({meta:{state:'ok',windows:[row]}})
+  const {windows}=await call('getWindows')
+  assert.deepEqual(windows,[{windowId,title:'Test',appName:app.name,foreground:false,minimized:false,
+    isOnScreen:true,onCurrentSpace:null,bounds}])
+  row.bounds.width=-4
+  await assert.rejects(call('getWindows'),/窗口范围/)
+  row.bounds=null
+  row.windowId='forged'
+  await assert.rejects(call('getWindows'),/窗口属性/)
 })
 
 test('show is app-scoped, refuses a different window and invalidates any previous frame',async()=>{
@@ -979,6 +1009,7 @@ test('screenshots use dsh image attachments and model pixels, reject stale and o
   const image=await call('screenshot')
   assert.equal(images[0].mediaType,'image/png')
   assert.equal(image.pixelWidth,800)
+  assert.deepEqual([image.width,image.height,image.pixelHeight],[400,200,400])
   const parts=computerOutput.render({},image)
   assert.equal(parts[1].type,'image')
   assert.equal(parts[1].attachment.id,'test')

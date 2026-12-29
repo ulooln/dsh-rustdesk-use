@@ -255,9 +255,13 @@ public static class DshWindow {
             } else if (listing) {
                 if (seen.Add(t.appId)) apps.Add(new { t.appId, t.name, t.path,icon=AppIcon(t.path) });
             } else if (t.appId==a.appId) {
-                var title = new StringBuilder(256);
+                var title = new StringBuilder(1025);
                 GetWindowText(h,title,title.Capacity);
-                windows.Add(new { t.windowId, title=title.ToString(), foreground=h==GetForegroundWindow(), minimized=IsIconic(h) });
+                bool minimized = IsIconic(h);
+                // Identify already excludes invisible and DWM-cloaked windows.
+                windows.Add(new { t.windowId, appName=t.name, title=title.ToString(),
+                    bounds=ScreenRect(VisibleFrame(h)), isOnScreen=!minimized, onCurrentSpace=(bool?)null,
+                    foreground=h==GetForegroundWindow(), minimized });
             }
             return apps.Count<100 && windows.Count<100;
         }, IntPtr.Zero);
@@ -297,7 +301,7 @@ public static class DshWindow {
         Check(!IsIconic(hwnd), "还原后窗口仍处于最小化状态。请重新 getWindows 检查。");
         Verify(a,hwnd);
         IntPtr after = GetForegroundWindow();
-        return new { state="ok", windowId=a.windowId, restored=minimized, minimized=false,
+        return new { state="ok", windowId=a.windowId, restored=minimized, minimized=false, bounds=ScreenRect(VisibleFrame(hwnd)),
             wasForeground=before==hwnd, foreground=after==hwnd, foregroundChanged=before!=after, provider="win32" };
     }
     static void Focus(IntPtr hwnd, Rectangle bounds) {
@@ -903,6 +907,9 @@ public static class DshWindow {
 
     [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h,int attr,out Rect value,int size);
+    static object ScreenRect(Rectangle r) {
+        return new { x=r.Left, y=r.Top, width=Math.Max(0,r.Width), height=Math.Max(0,r.Height) };
+    }
     static Rectangle VisibleFrame(IntPtr h) {
         Rect r;
         if (DwmGetWindowAttribute(h,9,out r,16)!=0 && !GetWindowRect(h,out r)) return Rectangle.Empty;
@@ -1383,7 +1390,7 @@ public static class DshWindow {
             Check(Verify(a,hwnd).aumid==aumid && Bounds(hwnd)==bounds, "窗口已变化，请重新截图。");
             bitmap.Save(stream,ImageFormat.Png);
             Check(stream.Length<=16*1024*1024, "截图超过 16 MiB，请缩小窗口。");
-            return new { state="ok",width,height,aumid,png=Convert.ToBase64String(stream.ToArray()) };
+            return new { state="ok",width,height,bounds=ScreenRect(bounds),aumid,png=Convert.ToBase64String(stream.ToArray()) };
         }
     }
 
@@ -1674,7 +1681,8 @@ public static class DshWindow {
         if (blocked!=null) return blocked;
         Unlocked();
         Verify(a,h);
-        if (a.method=="activate" && GetForegroundWindow()!=h) {
+        IntPtr previousFocus=GetForegroundWindow();
+        if (a.method=="activate" && previousFocus!=h) {
             SetForegroundWindow(h);
             Thread.Sleep(120);
         }
@@ -1689,6 +1697,7 @@ public static class DshWindow {
             }
             cue.Fade(h);
         }
+        if (a.method=="activate") return new { state="ok", dispatched=true, foregroundChanged=previousFocus!=h };
         return new { state="ok" };
     }
 

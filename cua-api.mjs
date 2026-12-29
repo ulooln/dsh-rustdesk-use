@@ -9,10 +9,13 @@ export function installCua() {
     Object.fromEntries(Object.entries({...params,method}).filter(([,v])=>v!==undefined))
   )
   const apps = new Map()
+  const selectedApps = new Map()
   function remember(app) {
-    const item = {...app,id:app.appId,displayName:app.name}
+    // The remote app selector is intentionally opaque. Do not reveal a
+    // native handle, executable path or AUMID to the program.
+    const item = {...app,id:app.appId,displayName:app.name,identity:null,isRunning:app.isRunning??true}
     apps.set(item.id,item)
-    return item
+    return {...item}
   }
   async function discover(method, query, page) {
     const result = []
@@ -30,7 +33,7 @@ export function installCua() {
     if (!Array.isArray(p) || p.length!==2) throw new Error('请提供 [x,y]，click 和 mouseMove 也接受元素 ID。')
     return {x:p[0],y:p[1]}
   }
-  function windowHandle(appId,windowId) {
+  function windowHandle(appId,windowId,info,shown) {
     const call = (method,params) => step(method,{...params,appId,windowId})
     let frame, tree, latest
     const element = (method,elementId,params) => call(method,{...params,elementId,snapshotId:tree?.snapshotId})
@@ -46,7 +49,12 @@ export function installCua() {
     }
     return {
       appId,windowId,
-      show:()=>call('show'),
+      get appName(){return info()?.appName},
+      get title(){return info()?.title},
+      get bounds(){return info()?.bounds??null},
+      get isOnScreen(){return info()?.isOnScreen},
+      get onCurrentSpace(){return info()?.onCurrentSpace??null},
+      show:async()=>shown(await call('show')),
       activate:()=>call('activate'),
       async getScreenshot() {
         const result = await call('screenshot')
@@ -82,30 +90,76 @@ export function installCua() {
   }
   function appHandle(item) {
     let id = item.id
-    const call = method => step(method,{appId:id})
-    const windows = async () => (await call('getWindows')).windows
-    return {
+    if (selectedApps.has(id)) return selectedApps.get(id)
+    const call = (method,params) => step(method,{...params,appId:id})
+    const handles = new Map()
+    let records = new Map()
+    async function windows() {
+      const list = (await call('getWindows')).windows
+      records = new Map(list.map(row=>[row.windowId,row]))
+      for (const key of handles.keys()) if (!records.has(key)) handles.delete(key)
+      return list
+    }
+    function shown(reply) {
+      const record=records.get(reply.windowId)
+      if (record && reply.minimized===false) records.set(reply.windowId,{...record,
+        minimized:false,isOnScreen:true,bounds:reply.bounds??null,foreground:reply.foreground})
+      return reply
+    }
+    async function getWindow(selector) {
+      const key = typeof selector==='string' ? selector : selector?.windowId
+      if (typeof key!=='string' || !/^\d{1,10}:\d{1,20}:\d{1,20}$/.test(key))
+        throw new Error('请提供 getWindows 或 show 返回的 windowId。')
+      const selected=id
+      if (!handles.has(key)) {
+        if (handles.size>=100) handles.delete(handles.keys().next().value)
+        handles.set(key,windowHandle(selected,key,()=>id===selected?records.get(key):undefined,shown))
+      }
+      return handles.get(key)
+    }
+    // CuaApp implements the shared surface. Windows requires a window for
+    // accessibility and keyboard input, even for a single-window app.
+    const requireWindow = async () => {
+      throw new Error('Windows 的辅助功能和键盘操作需要指定窗口。请先用 app.getWindows() 和 app.getWindow(windowId) 选择窗口。')
+    }
+    const handle = {
+      get appHandle(){return id},
       get appId(){return id},
       get id(){return id},
-      get displayName(){return item.displayName},
+      get displayName(){return (apps.get(id)??item).displayName},
+      get identity(){return item.identity},
+      get isRunning(){return (apps.get(id)??item).isRunning},
+      getAccessibilityTree:requireWindow, listActions:requireWindow, performAction:requireWindow,
+      invoke:requireWindow, setValue:requireWindow, selectText:requireWindow,
+      pressKey:requireWindow, sendKeyEvent:requireWindow, typeText:requireWindow, paste:requireWindow,
+      getActionSchema:async action=>(await call('getActionSchema',{action})).schema,
       async launch() {
         const reply = await call('app.launch')
+        records.clear()
+        handles.clear()
         if (reply.appId) {
           apps.delete(id)
+          selectedApps.delete(id)
           item = remember({appId:reply.appId,name:reply.name,isRunning:true})
           id = item.id
+          selectedApps.set(id,handle)
         }
         return reply
       },
-      show:()=>call('app.show'),
+      show:async()=>shown(await call('app.show')),
       async activate() {
         const list = await windows()
-        if (list.length!==1) throw new Error('请用 getWindows 和 getWindow 明确选择窗口。')
-        return windowHandle(id,list[0].windowId).activate()
+        const visible = list.filter(w=>!w.minimized)
+        const target = list.find(w=>w.foreground) ?? (visible.length===1?visible[0]:list.length===1?list[0]:null)
+        if (!target) throw new Error('请用 getWindows 和 getWindow 明确选择窗口。')
+        return (await getWindow(target)).activate()
       },
       getWindows:windows,
-      getWindow:async windowId=>windowHandle(id,windowId)
+      getWindow
     }
+    if (selectedApps.size>=512) selectedApps.delete(selectedApps.keys().next().value)
+    selectedApps.set(id,handle)
+    return handle
   }
   const cua = {
     remoteWindows:true,
@@ -117,12 +171,15 @@ export function installCua() {
     },
     listApps:page=>discover('listApps',undefined,page),
     findApps:(query,page)=>discover('findApps',query,page),
-    getState:async()=>({apps:await cua.listApps(),browsers:[]}),
+    async getState() {
+      const native=(await cua.getCapabilities()).methods.includes('listApps')
+      return {apps:native?await cua.listApps():await cua.getApps(),browsers:[]}
+    },
     async getApp(selector) {
-      const key = typeof selector==='string' ? selector : selector?.appId ?? selector?.id
-      if (!key) throw new Error('请提供应用 ID 或完整名称。')
+      const key = typeof selector==='string' ? selector : selector?.appId ?? selector?.id ?? selector?.appHandle ?? selector?.displayName
+      if (typeof key!=='string' || !key.trim()) throw new Error('请提供应用 ID 或完整名称。')
       if (apps.has(key)) return appHandle(apps.get(key))
-      const list = (await cua.getCapabilities()).methods.includes('listApps') ? await cua.listApps() : await cua.getApps()
+      const {apps:list} = await cua.getState()
       const matches = list.filter(a=>a.id===key || a.name.toLowerCase()===key.toLowerCase())
       if (matches.length!==1) throw new Error('没有唯一匹配的运行中应用。请使用 listApps 或 findApps 返回的 ID。')
       return appHandle(matches[0])

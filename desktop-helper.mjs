@@ -670,6 +670,7 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
       }
       const result={state:'ok',method,appId,windowId,inputDelivery:mode,dispatched:reply.dispatched,
         foregroundChanged:typeof reply.foregroundChanged==='boolean'?reply.foregroundChanged:null,
+        ...(move && {hoverRoute:reply.hoverRoute,systemPointerMoved:reply.systemPointerMoved}),
         ...(event && {direction,control})}
       if (session.held.length || (move && !system)) {
         if (!session.held.length) session.until=Date.now()+timeout
@@ -909,7 +910,9 @@ export async function desktopComputer(action,signal,locations=cuaLocations,catal
           sent=true
           const reply=await call('activate',target)
           if (reply.windowId!==target.windowId) throw Error('CUA_DISPATCH')
-          return nativeWindow({...action,method:'confirmActivation'},signal)
+          const confirmed=await nativeWindow({...action,method:'confirmActivation'},signal)
+          if (confirmed.state!=='ok') return confirmed
+          return {...confirmed,dispatched:reply.dispatched,foregroundChanged:reply.foregroundChanged??null}
         }
         const before=await nativeWindow({...action,method:'prepareShow'},signal)
         if (before.state!=='ok' || !before.minimized) return before
@@ -1035,8 +1038,11 @@ function accessibilitySession(signal,locations) {
     const pointer=elementPointer(action)
     if (!treeRequest(action) || typeof owner!=='string' || !/^[a-f0-9-]{36}$/.test(owner)) return stale()
     clearTimeout(timer)
-    if (current && (current.owner!==owner || current.appId!==appId || current.windowId!==windowId ||
-        Date.now()>=current.expires)) await clear()
+    // App-scoped schema is static provider metadata, independent of any
+    // observed window. It cannot read elements or replace the active tree.
+    const appSchema=schema && !windowId
+    if (current && (Date.now()>=current.expires || (!appSchema &&
+        (current.owner!==owner || current.appId!==appId || current.windowId!==windowId)))) await clear()
     if (!reading && !schema && (!current || !current.id || action.snapshotId!==current.id)) {
       await clear()
       return stale()
@@ -1056,6 +1062,13 @@ function accessibilitySession(signal,locations) {
       const {call}=session.connection
       const caps=await call('getCapabilities')
       if (caps.sessionLocked!==false || caps.permissions?.accessibility!==true) throw Error('ACCESS_DENIED')
+      const base={state:'ok',method,appId,windowId}
+      const readSchema=async()=>{
+        const definition=await call('getActionSchema',{action:action.action})
+        if (!validActionSchema(definition)) throw Error('CUA_SCHEMA')
+        return {...base,action:action.action,schema:definition}
+      }
+      if (appSchema) return await readSchema()
       // The adapter checks account, elevation, session, PID, start time, HWND
       // and minimized state on every call. Never forward element content to it.
       const before=await nativeWindow({method:'inspectMessageTarget',appId,windowId,
@@ -1072,12 +1085,7 @@ function accessibilitySession(signal,locations) {
         return stale()
       }
       const target=session.target
-      const base={state:'ok',method,appId,windowId}
-      if (schema) {
-        const definition=await call('getActionSchema',{action:action.action})
-        if (!validActionSchema(definition)) throw Error('CUA_SCHEMA')
-        return {...base,action:action.action,schema:definition}
-      }
+      if (schema) return await readSchema()
       if (reading) {
         const {maxElements=2000,maxDepth=25,includeMenus=false,details=true,showDiff=false}=action
         const result=await call('getState',{...target,maxElements,maxDepth,includeMenus,details,
@@ -1396,7 +1404,7 @@ function windowSession(computer,signal,animation,trees,locations,inputs,activity
     const treeRetained=!result.recentActivity && !result.activityUnavailable && trees.matches(inputOwner,action,result)
     if (!treeRetained) await trees.clear()
     frames.save({width,height,appId,windowId,snapshotId,aumid:result.aumid},inputOwner)
-    return encode({state:'ok',snapshotId,width,height,treeRetained,...notices},Buffer.from(png,'base64'))
+    return encode({state:'ok',snapshotId,width,height,bounds:result.bounds,treeRetained,...notices},Buffer.from(png,'base64'))
   }
 }
 
@@ -1462,7 +1470,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           paired = {sessionId,user,integrity:status.integrity}
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
-            cueProtocol:1,computerProtocol:3,pointerProtocol:1,elementProtocol:1,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
+            cueProtocol:1,computerProtocol:3,objectProtocol:1,pointerProtocol:1,elementProtocol:1,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
             computerUse:true,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)

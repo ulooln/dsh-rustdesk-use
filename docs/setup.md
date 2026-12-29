@@ -346,7 +346,7 @@ if (names.includes('Invoke.Invoke')) inspect(await w.getActionSchema('Invoke.Inv
 
 ### 修饰键、拖拽和双轴滚动
 
-将插件更新至 `0.2.3-beta.11` 后，在 Windows 助手按 **D** 断开、按 **U** 更新到同版，再按 **P** 重新配对。运行 `getCapabilities` 检查 `pointerModifiers`、`dragButtons` 和 `scrollDeltas`。需要已校验的 Windows x64 原生 CUA `0.3.0-rc.5`。缺少支持时新操作会停止，不会改发普通单击或左键拖拽。
+将插件更新至 `0.2.3-beta.12` 后，在 Windows 助手按 **D** 断开、按 **U** 更新到同版，再按 **P** 重新配对。运行 `getCapabilities` 检查 `pointerModifiers`、`dragButtons` 和 `scrollDeltas`。需要已校验的 Windows x64 原生 CUA `0.3.0-rc.5`。缺少支持时新操作会停止，不会改发普通单击或左键拖拽。
 
 - `click`（元素或坐标）和 `drag` 支持 `modifiers` 数组。可选 `ctrl`（别名 `control`）、`shift`、`alt`、`win`。每项只传一次，修饰键只用于本次操作。不同应用对后台组合键的响应可能不同，请重新观察验证。
 - 拖拽和点击用 `mouseButton`（别名 `button`）指定 `left`、`right`、`middle`，默认左键。仅左键支持 `clickCount:2`（别名 `count`）。不要给同一选项传入不同值。
@@ -423,6 +423,19 @@ const w = await app.getWindow(wins[0].windowId)
 await w.show()
 const tree = await w.getAccessibilityTree({maxElements: 120})
 inspect(tree.slice(0, 1200), await w.getScreenshot())
+```
+
+从 `0.2.3-beta.12` 起，`cua.getCapabilities()` 同时提供 `permissions`、`keyboard`、`systemInput`、`sessionLocked` 等原生字段。系统键鼠能力可用时，操作仍需显式请求并获得独立授权。无法确认锁屏状态时返回 `null`。
+
+- `app.appHandle` 是插件范围内的应用 ID。应用条目含 `id`、`displayName`、`isRunning` 和 `identity: null`。应用路径和原生句柄不会传入程序。Windows 的辅助功能读写与键盘输入需要先选窗口。支持 `appActionSchema` 时可直接用 `await app.getActionSchema('Invoke.Invoke')` 查询参数定义。
+- `app.getWindows()` 返回 `windowId`、`appName`、`title`、`bounds`、`isOnScreen`、`onCurrentSpace`、`foreground` 和 `minimized`。Windows 的 `onCurrentSpace` 为 `null`。可见不保证无遮挡。传窗口记录或其 ID 给 `app.getWindow()`，可复用窗口对象。对象属性来自上次枚举，`show()` 后会更新可见状态与范围。移动窗口后请重新列举，再截图或读树。
+- 支持 `windowBounds` 时，窗口的 `bounds` 是可见边框范围，截图的 `bounds` 是捕获的外框范围，均用屏幕像素表示。多显示器的原点可能为负，旧助手没有范围时返回 `null`。
+- `shot.attachmentId` 标识 DSH 附件，`shot.path` 只在 DSH 提供文件映射时可用于当前代码环境。没有映射时返回 `null`，仍可 `inspect(shot)`。截图文件的 `width/height` 和模型收到的 `pixelWidth/pixelHeight` 可能不同。按文件中的点操作时，先分别按两轴比例换算，或使用相对坐标。
+
+```js
+const shot = await w.getScreenshot()
+inspect(shot)
+inspect({ file: [shot.width, shot.height], model: [shot.pixelWidth, shot.pixelHeight] })
 ```
 
 | 用途 | 对象方法 |
