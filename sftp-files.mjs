@@ -208,10 +208,9 @@ export function sftpFiles(target, signal, { launch, timeout = 45000, encodePath 
     async stat(p) {
       return (await command(LSTAT, ATTRS, key(p))).attrs()
     },
-    async list(p) {
+    async *batches(p) {
       const req = await socket()
       const handle = token(await req(OPENDIR, HANDLE, key(p)))
-      const entries = []
       try {
         while (true) {
           let reply
@@ -223,13 +222,19 @@ export function sftpFiles(target, signal, { launch, timeout = 45000, encodePath 
           }
           const batch = reply.entries()
           if (!batch.length) throw invalid()
-          for (const f of batch) if (f.name !== '.' && f.name !== '..') entries.push(f)
-          if (entries.length > 20000) throw error('单个目录超过 20,000 项。')
+          yield batch.filter((f) => f.name !== '.' && f.name !== '..')
         }
-        return entries
       } finally {
         await req(CLOSE, STATUS, handle)
       }
+    },
+    async list(p) {
+      const entries = []
+      for await (const batch of this.batches(p)) {
+        entries.push(...batch)
+        if (entries.length > 100000) throw error('此目录超过 100,000 项。可从上级目录选择整个文件夹传输。')
+      }
+      return entries
     },
     async open(p, write) {
       // Handles are bound to one connection. A failed write is never replayed

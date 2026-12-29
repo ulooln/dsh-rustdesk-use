@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { spawn } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, createHash } from 'node:crypto'
+import { zipWorker, zipTrailer } from '../file-zip.mjs'
+import { temporary, windowsZip } from '../file-archive.mjs'
 import { mkdtemp, mkdir, writeFile, readFile, readdir, stat, symlink } from 'node:fs/promises'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
@@ -237,4 +239,204 @@ test('only a live operator panel can address this workspace and connection', asy
   await ui('disconnect', scope)
   await ui('connect', { name: 'test', project: 'demo' })
   await assert.rejects(ui('fileRequest', args))
+})
+
+test('direct transfer writes the first batch before asking for the rest of the tree', async () => {
+  const { dirs } = await folders()
+  const name = 'large tree',
+    source = path.join(dirs[0], name)
+  await mkdir(source)
+  await writeFile(path.join(source, 'first'), 'abc')
+  await writeFile(path.join(source, 'last'), 'end')
+  let progress
+  const io = {
+    ...localFiles,
+    async *batches(p) {
+      if (p !== source) {
+        yield* localFiles.batches(p)
+        return
+      }
+      yield [{ ...(await localFiles.stat(path.join(p, 'first'))), name: 'first' }]
+      progress = (await request({ op: 'status' })).jobs[0]
+      yield [{ ...(await localFiles.stat(path.join(p, 'last'))), name: 'last' }]
+    },
+  }
+  const { request } = fileQueue([fileStore(io, dirs[0]), fileStore(localFiles, dirs[1])], new AbortController().signal)
+  const items = (await request({ op: 'list', side: 0, path: dirs[0] })).entries
+  await request({ op: 'transfer', side: 0, path: dirs[0], items, to: 1, destination: dirs[1] })
+  const j = await wait(request)
+  assert.equal(j.state, 'done', j.error)
+  assert.equal(progress.discovering, true)
+  assert.equal(progress.bytes, 3)
+  assert.equal(j.entries, 3)
+  assert.equal(j.bytes, 6)
+  assert.equal(j.discovering, false)
+})
+
+test('ZIP64 trailer supports many entries and 64-bit offsets, and small ZIP stays classic', () => {
+  assert.equal(zipTrailer(10, 11, 12).length, 22)
+  const offset = 6 * 1024 ** 3
+  for (const [count, pos] of [
+    [65535, 1234],
+    [70000, offset],
+    [1, offset],
+  ]) {
+    const tail = zipTrailer(count, pos, 1024)
+    assert.equal(tail.readUInt32LE(0), 0x06064b50)
+    assert.equal(tail.readBigUInt64LE(32), BigInt(count))
+    assert.equal(tail.readBigUInt64LE(48), BigInt(pos))
+    assert.equal(tail.readBigUInt64LE(64), BigInt(pos + 1024))
+    assert.equal(tail.readUInt32LE(76), 0x06054b50)
+  }
+})
+
+async function zipCase(t, remote) {
+  const { dirs } = await folders()
+  const controller = new AbortController()
+  t.after(() => controller.abort())
+  const name = '图像 & 模型',
+    src = path.join(dirs[0], name)
+  await mkdir(src)
+  const jpeg = randomBytes(350012),
+    weights = Buffer.alloc(750009, 17)
+  await writeFile(path.join(src, '照片.jpg'), jpeg)
+  await writeFile(path.join(src, 'weights.bin'), weights)
+  await writeFile(path.join(src, 'empty'), Buffer.alloc(0))
+  await mkdir(path.join(src, '空文件夹'))
+  const io = remote
+    ? sftpFiles(host, controller.signal, {
+        launch: (_cmd, _args, opts) => spawn(process.env.VM_TEST_SFTP, ['-e'], opts),
+        encodePath: (p) => p.replace(/^([a-z]):/i, (_, drive) => '/' + drive.toLowerCase()).replaceAll('\\', '/'),
+      })
+    : localFiles
+  const stores = [fileStore(localFiles, dirs[0]), fileStore(io, dirs[1])]
+  const { request } = fileQueue(stores, controller.signal)
+  const copy = async (side, to, archive, as) => {
+    const list = await request({ op: 'list', side, path: dirs[side] })
+    const item = list.entries.find((f) => f.name === name)
+    assert.ok(item)
+    await request({
+      op: 'transfer',
+      side,
+      to,
+      path: dirs[side],
+      destination: dirs[to],
+      archive,
+      items: [{ ...item, as }],
+    })
+    return wait(request)
+  }
+  const sent = await copy(0, 1, 'unpack', name)
+  assert.equal(sent.state, 'done', sent.error)
+  assert.equal(sent.entries, 5)
+  assert.equal(sent.rawBytes, jpeg.length + weights.length)
+  assert.equal(sent.bytes, sent.packedBytes)
+  assert.ok(sent.bytes < sent.rawBytes)
+  assert.equal((await copy(0, 1, 'unpack', name)).state, 'failed')
+  const back = await copy(1, 0, 'unpack', '副本')
+  assert.equal(back.state, 'done', back.error)
+  for (const p of [src, path.join(dirs[1], name), path.join(dirs[0], '副本')]) {
+    assert.deepEqual(await readFile(path.join(p, '照片.jpg')), jpeg)
+    assert.deepEqual(await readFile(path.join(p, 'weights.bin')), weights)
+    assert.equal((await stat(path.join(p, 'empty'))).size, 0)
+    assert.deepEqual(await readdir(path.join(p, '空文件夹')), [])
+  }
+  for (const dest of [0, 1]) {
+    const saved = await copy(0, dest, 'zip', name + '.zip')
+    assert.equal(saved.state, 'done', saved.error)
+    const data = await readFile(path.join(dirs[dest], name + '.zip'))
+    assert.equal(data.readUInt32LE(), 0x04034b50)
+    assert.equal(data.readUInt32LE(data.length - 22), 0x06054b50)
+    assert.ok(data.includes(Buffer.from(name + '/照片.jpg')))
+    assert.ok(!(await readdir(dirs[dest])).some((n) => n.endsWith('.part')))
+  }
+}
+test('ZIP copy, unpack, same-side ZIP and remote ZIP preserve originals and empty directories', (t) =>
+  zipCase(t, false))
+test(
+  'OpenSSH SFTP sends only the archive in both directions',
+  { skip: !process.env.VM_TEST_SFTP || process.platform !== 'win32' },
+  (t) => zipCase(t, true),
+)
+
+test('ZIP refuses wrong digests, member traversal, clobber and cancellation during extraction', async () => {
+  const { dirs } = await folders()
+  const output = temporary(localFiles, dirs[1]),
+    source = temporary(localFiles, dirs[0])
+  const root = 'test',
+    dir = path.join(dirs[0], root)
+  await mkdir(dir)
+  await writeFile(path.join(dir, 'abc'), 'test file')
+  const expected = await zipWorker({ op: 'pack', source: dir, output: source })
+  const data = await readFile(source)
+  const sha = () => createHash('sha256').update(data).digest('hex')
+  const task = { op: 'unpack', source, output, root, directory: true, expected, digest: sha() }
+  await assert.rejects(zipWorker({ ...task, digest: '0'.repeat(64) }), /CHECKSUM/)
+  await assert.rejects(
+    zipWorker(task, async (n, b) => {
+      if (b) throw new Error('cancelled')
+    }),
+    /cancelled/,
+  )
+  assert.deepEqual(await readdir(dirs[1]), [])
+  await writeFile(output, 'existing')
+  await assert.rejects(zipWorker(task), { code: 'EEXIST' })
+  assert.equal(await readFile(output, 'utf8'), 'existing')
+  const bad = data.indexOf(Buffer.from('test/abc'))
+  assert.ok(bad > 0)
+  data.write('../x/abc', bad)
+  await writeFile(source, data)
+  await assert.rejects(zipWorker({ ...task, digest: sha(), output: temporary(localFiles, dirs[1]) }), /NAME|PATH/)
+  assert.deepEqual(await readdir(dirs[1]), [path.basename(output)])
+  assert.equal(await readFile(path.join(dir, 'abc'), 'utf8'), 'test file')
+})
+
+test('ZIP keeps pack work cancellable, removes temporary files and rejects move semantics', async () => {
+  const { dirs } = await folders()
+  const file = path.join(dirs[0], 'large')
+  await writeFile(file, Buffer.alloc(2 ** 20))
+  const stores = dirs.map((d) => fileStore(localFiles, d))
+  const { request } = fileQueue(stores, new AbortController().signal)
+  const items = (await request({ op: 'list', side: 0, path: dirs[0] })).entries
+  const args = { op: 'transfer', path: dirs[0], side: 0, to: 1, destination: dirs[1], items, archive: 'unpack' }
+  await assert.rejects(request({ ...args, move: true }), /压缩方式/)
+  await assert.rejects(request({ ...args, archive: 'zip' }), /zip/)
+  let started
+  const ready = new Promise((resolve) => {
+    started = resolve
+  })
+  stores[0].archive = async (task, report, j) =>
+    zipWorker(task, async (...status) => {
+      report(...status)
+      started()
+      while (!j.cancel) await sleep(10)
+      throw new Error('STOP')
+    })
+  const { jobs } = await request(args)
+  await ready
+  const control = (command) => request({ op: 'control', command, job: jobs[0].id })
+  assert.equal((await control('pause')).jobs[0].paused, true)
+  await control('cancel')
+  assert.equal((await wait(request)).state, 'cancelled')
+  assert.deepEqual(await readdir(dirs[0]), ['large'])
+  assert.deepEqual(await readdir(dirs[1]), [])
+})
+
+test('a silent Windows ZIP worker times out, releases its marker and leaves the source intact', async () => {
+  const { dirs } = await folders()
+  const task = { op: 'pack', source: path.join(dirs[0], 'data'), output: temporary(localFiles, dirs[1]) }
+  await writeFile(task.source, 'keep')
+  const runner = { path: 'C:\\DshVM\\runtime', tokenStamp: 'S-1-5-21-1234-5678-9999-1001 0 8192 0' }
+  const stalled = async (target, command, input, signal) => {
+    assert.ok(!command.includes(task.source))
+    assert.ok(!input.includes(task.source))
+    await sleep(2000, undefined, { signal })
+  }
+  const launch = windowsZip(host, runner, localFiles, new AbortController().signal, stalled, 40)
+  await assert.rejects(
+    launch(task, () => {}, { state: 'packing' }),
+    /未返回进度/,
+  )
+  assert.deepEqual(await readdir(dirs[1]), [])
+  assert.equal(await readFile(task.source, 'utf8'), 'keep')
 })

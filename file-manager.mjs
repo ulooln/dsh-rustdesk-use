@@ -3,6 +3,7 @@ import { hostname, userInfo } from 'node:os'
 import path from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { archiveStep, temporary, windowsZip } from './file-archive.mjs'
 import { sftpFiles } from './sftp-files.mjs'
 import { fileStore, localFiles } from './file-store.mjs'
 
@@ -48,7 +49,7 @@ async function stream(src, p, n, j, checkpoint, dst, tmp) {
       const offsets = []
       for (let k = 0; k < WINDOW && at + CHUNK * k < n; k++) offsets.push(at + CHUNK * k)
       const data = await batch(offsets, (offset) => input.read(offset, Math.min(n - offset, CHUNK)))
-      if (j.move) for (const bytes of data) hash.update(bytes)
+      if (j.move || j.archive) for (const bytes of data) hash.update(bytes)
       if (output)
         await batch(data, async (bytes, k) => {
           await output.write(offsets[k], bytes)
@@ -65,6 +66,76 @@ async function stream(src, p, n, j, checkpoint, dst, tmp) {
   }
 }
 
+// The source walks its own disk once. The cross-host path always sees a
+// single regular file, even for a directory containing hundreds of thousands
+// of files. The user may also keep the standard ZIP on either endpoint.
+async function compressed(j, src, dst, source, final, checkpoint) {
+  const here = j.from === j.to
+  const base = here ? j.dst : src.archiveDir || j.parent
+  const packed = temporary(src, base)
+  const received = temporary(dst, j.dst)
+  const stage = temporary(dst, j.dst)
+  const restore = j.archive === 'unpack'
+  let owned = false,
+    unpacked = false
+  try {
+    const result = await archiveStep(src, { op: 'pack', source: source.p, output: packed }, j, checkpoint)
+    owned = true
+    j.entries = result.entries
+    j.rawBytes = result.bytes
+    j.packedBytes = j.total = result.size
+    await checkpoint()
+    const file = await src.stat(packed)
+    if (file.dir || file.size !== result.size) reject('源 ZIP 的长度已变化。')
+    await src.selected(j.parent, j.item)
+    if (here) {
+      await checkpoint()
+      await dst.move(packed, final, false)
+      owned = false
+      j.bytes = j.total
+    } else {
+      j.state = 'running'
+      const digest = await stream(src, packed, result.size, j, checkpoint, dst, received)
+      await checkpoint()
+      if ((await dst.stat(received)).size !== result.size) reject('目标 ZIP 的长度不匹配。')
+      await dst.free(final)
+      await archiveStep(
+        dst,
+        {
+          op: 'unpack',
+          source: received,
+          output: stage,
+          expected: result,
+          digest,
+          root: j.item.name,
+          directory: source.dir,
+          verifyOnly: !restore,
+        },
+        j,
+        checkpoint,
+      )
+      unpacked = restore
+      await checkpoint()
+      await dst.directory(j.dst)
+      await dst.move(restore ? stage : received, final, restore && source.dir)
+      if (!restore) j.owned.length = 0
+      unpacked = false
+    }
+    j.published = true
+  } finally {
+    if (owned)
+      await src.io.remove(packed, false).catch(() => {
+        j.partial = packed
+      })
+    if (unpacked) j.partial = stage
+    if (j.owned.length)
+      await dst.io.remove(received, false).catch(() => {
+        j.partial = received
+      })
+    j.owned.length = 0
+  }
+}
+
 async function run(j, stores, signal) {
   const src = stores[j.from],
     dst = stores[j.to]
@@ -77,48 +148,66 @@ async function run(j, stores, signal) {
   const check = async (f) => {
     if (src.stamp(await src.stat(f.p)) !== src.stamp(f)) reject('源项目在传输期间发生变化。')
   }
+  // Consume READDIR attributes directly. Keep the revalidation plan only for
+  // moves, and release each directory handle before descending into children.
   const plan = []
-  async function scan(f, relative, depth) {
+  const pages = (p) => src.io.batches?.(p) ?? [src.io.list(p)]
+  async function* walk(f, relative, depth) {
     await checkpoint()
-    if (depth > 64 || plan.length >= 20000) reject('单项传输最多 20,000 个项目、64 层目录。')
+    if (depth > 512) reject('目录超过 512 层，请分段传输。')
     const step = { ...f, relative }
-    plan.push(step)
-    if (!f.dir) {
-      j.total += f.size
-      return
+    if (j.move) plan.push(step)
+    j.entries++
+    if (!f.dir) j.total += f.size
+    yield step
+    if (!f.dir) return
+    step.count = 0
+    const seen = new Set(),
+      dirs = []
+    for await (const batch of pages(f.p)) {
+      await checkpoint()
+      for (const child of batch) {
+        const name = src.name(child.name)
+        dst.name(name)
+        if (child.blocked || seen.has(dst.key(name))) reject('目录中有链接、特殊文件或目标系统无法区分的同名文件。')
+        seen.add(dst.key(name))
+        step.count++
+        const next = { ...child, p: src.paths.join(f.p, name) }
+        if (child.dir) dirs.push(next)
+        else yield* walk(next, dst.paths.join(relative, name), depth + 1)
+      }
     }
-    const children = await src.io.list(f.p)
-    step.count = children.length
-    const seen = new Set()
-    for (const child of children) {
-      const name = src.name(child.name)
-      dst.name(name)
-      if (child.blocked || seen.has(dst.key(name))) reject('目录中有链接、特殊文件或目标系统无法区分的同名文件。')
-      seen.add(dst.key(name))
-      const p = src.paths.join(f.p, name)
-      const attrs = await src.stat(p)
-      await scan({ p, ...attrs }, dst.paths.join(relative, name), depth + 1)
+    for (const child of dirs) yield* walk(child, dst.paths.join(relative, child.name), depth + 1)
+  }
+  async function count(p) {
+    let n = 0
+    for await (const parts of pages(p)) {
+      await checkpoint()
+      n += parts.length
     }
+    return n
   }
   await checkpoint()
+  j.state = 'preparing'
   await src.directory(j.parent)
   await dst.directory(j.dst)
   const source = await src.selected(j.parent, j.item)
   const final = dst.paths.join(j.dst, j.name)
   if (src === dst && src.inside(source.p, final)) reject('不能将文件夹放入自身。')
   await dst.free(final)
+  await checkpoint()
+  if (j.archive) return compressed(j, src, dst, source, final, checkpoint)
   if (src === dst && j.move) {
     await checkpoint()
     await src.move(source.p, final, source.dir)
     return
   }
-  j.state = 'scanning'
-  await scan(source, '', 0)
+  j.discovering = source.dir
   const staging = dst.paths.join(j.dst, '.dsh-' + randomUUID() + '.part')
   j.state = 'running'
   try {
-    for (const f of plan) {
-      await checkpoint()
+    for await (const f of walk(source, '', 0)) {
+      j.current = f.relative || j.name
       await check(f)
       const tmp = f.relative ? dst.paths.join(staging, f.relative) : staging
       if (f.dir) {
@@ -129,7 +218,9 @@ async function run(j, stores, signal) {
         if ((await dst.stat(tmp)).size !== f.size) reject('写入长度不匹配。')
         await check(f)
       }
+      j.processed++
     }
+    j.discovering = false
     if (j.move) {
       j.state = 'verifying'
       for (const f of plan) {
@@ -152,11 +243,7 @@ async function run(j, stores, signal) {
         await check(f)
         const p = f.relative ? dst.paths.join(final, f.relative) : final
         const written = await dst.stat(p)
-        if (
-          written.dir !== f.dir ||
-          (!f.dir && written.size !== f.size) ||
-          (f.dir && (await src.io.list(f.p)).length !== f.count)
-        )
+        if (written.dir !== f.dir || (!f.dir && written.size !== f.size) || (f.dir && (await count(f.p)) !== f.count))
           reject('项目在校验期间已变化。')
       }
       await checkpoint()
@@ -191,8 +278,17 @@ export function fileQueue(stores, signal, guard = () => {}) {
       dst: j.dst,
       move: j.move,
       bytes: j.bytes,
+      entries: j.entries,
+      processed: j.processed,
+      current: j.current,
+      discovering: j.discovering,
       total: j.total,
-      dir: j.item.dir,
+      dir: j.archive === 'zip' ? false : j.item.dir,
+      archive: j.archive,
+      rawBytes: j.rawBytes,
+      packedBytes: j.packedBytes,
+      checkedBytes: j.checkedBytes,
+      extractedBytes: j.extractedBytes,
       state: j.state,
       paused: j.paused,
       done: terminal(j),
@@ -212,6 +308,7 @@ export function fileQueue(stores, signal, guard = () => {}) {
           guard()
           await run(j, stores, signal)
           j.state = 'done'
+          if (j.partial) j.error = '目标已完成，未能清理暂存路径 ' + j.partial
         } catch (e) {
           j.state = j.cancel ? 'cancelled' : 'failed'
           j.error =
@@ -273,8 +370,9 @@ export function fileQueue(stores, signal, guard = () => {}) {
         for (const item of items) await store.restore(item)
         return {}
       }
-      const base = await store.directory(store.normalize(body.path))
+      const base = store.normalize(body.path)
       if (op === 'mkdir') {
+        await store.directory(base)
         const target = store.paths.join(base, store.name(body.name))
         if (store.inside(store.bin, target)) reject('保留的回收站路径。')
         await store.io.mkdir(target)
@@ -284,10 +382,17 @@ export function fileQueue(stores, signal, guard = () => {}) {
         if (![0, 1].includes(body.to) || jobs.length + items.length > 500)
           reject('请先清理已结束的任务，最多保留 500 项。')
         const dst = stores[body.to],
-          to = await dst.directory(dst.normalize(body.destination))
+          to = dst.normalize(body.destination)
+        const archive = body.archive ?? null
+        if (
+          archive !== null &&
+          (!['unpack', 'zip'].includes(archive) || body.move || (archive === 'unpack' && side === body.to))
+        )
+          reject('压缩方式无效，请使用复制。')
         const reserved = new Set()
         const next = items.map((item) => {
           const name = dst.name(item.as ?? item.name)
+          if (archive === 'zip' && !/\.zip$/i.test(name)) reject('压缩包名称必须以 .zip 结尾。')
           const target = dst.paths.join(to, name)
           if (dst.inside(dst.bin, target) || reserved.has(dst.key(name))) reject('保留路径或重名任务。')
           reserved.add(dst.key(name))
@@ -300,10 +405,13 @@ export function fileQueue(stores, signal, guard = () => {}) {
             parent: base,
             dst: to,
             move: body.move === true,
+            archive,
             item: { name: item.name, version: item.version, dir: item.dir },
             state: 'queued',
             total: 0,
             bytes: 0,
+            entries: 0,
+            processed: 0,
             owned: [],
           }
         })
@@ -311,6 +419,7 @@ export function fileQueue(stores, signal, guard = () => {}) {
         void pump()
         return view()
       }
+      await store.directory(base)
       if (op === 'rename' && items.length !== 1) reject('重命名时请选择一项。')
       for (const item of items) {
         const source = await store.selected(base, item)
@@ -345,6 +454,7 @@ export async function panelRequest({
   signal,
   guard,
   remoteFactory = sftpFiles,
+  archiveRun,
   local = localFiles,
   localTrash,
 }) {
@@ -402,6 +512,9 @@ export async function panelRequest({
                   : 'Linux',
             bin: i || !trash ? '账户专用回收站' : '系统废纸篓中的 DSH 项目',
           }))
+          stores[0].archiveDir = localHome
+          stores[1].archiveDir = remoteHome
+          stores[1].archive = windowsZip(link.target, link.runner, remote, live, archiveRun)
           desk.queue = fileQueue(stores, live, guard)
         })()
       }

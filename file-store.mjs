@@ -24,22 +24,36 @@ export const localFiles = {
       identity: s.dev + '-' + s.ino + '-' + s.mtimeNs,
     }
   },
-  async list(p) {
-    const names = await fs.readdir(p, { encoding: 'buffer' })
-    if (names.length > 20000) fail('单个目录超过 20,000 项。')
-    const result = []
-    for (let at = 0; at < names.length; at += 32) {
+  // Traversal consumes one page at a time. The panel's display bound does
+  // not apply to a directory being copied from its parent.
+  async *batches(p) {
+    const page = async (names) => {
+      const result = []
       await Promise.all(
-        names.slice(at, at + 32).map(async (bytes) => {
+        names.map(async (bytes) => {
           const name = bytes.toString()
-          if (!Buffer.from(name).equals(bytes)) return
+          if (!Buffer.from(name).equals(bytes)) fail('有无法按 UTF-8 读取的文件名。')
           try {
             result.push({ name, ...(await this.stat(path.join(p, name))) })
           } catch (err) {
-            if (err.code !== 'ENOENT') result.push({ name, blocked: true })
+            result.push({ name, blocked: true })
           }
         }),
       )
+      return result
+    }
+    const batch = []
+    for await (const item of await fs.opendir(p, { encoding: 'buffer', bufferSize: 128 })) {
+      batch.push(item.name)
+      if (batch.length === 32) yield await page(batch.splice(0))
+    }
+    if (batch.length) yield await page(batch)
+  },
+  async list(p) {
+    const result = []
+    for await (const batch of this.batches(p)) {
+      result.push(...batch)
+      if (result.length > 100000) fail('此目录超过 100,000 项。可从上级目录选择整个文件夹传输。')
     }
     return result
   },

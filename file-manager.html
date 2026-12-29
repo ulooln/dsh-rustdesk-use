@@ -715,6 +715,9 @@
       .job:hover {
         background: var(--hover);
       }
+      .compactRate {
+        display: none;
+      }
       .job .fn > svg {
         width: 19px;
         height: 21px;
@@ -736,6 +739,22 @@
         border-radius: 5px;
         height: 100%;
         transition: width 0.32s linear;
+      }
+      .track .unknown {
+        width: 100%;
+        background: repeating-linear-gradient(120deg, var(--blue) 0 7px, transparent 7px 12px);
+        background-size: 28px 100%;
+        animation: stripes 1s linear infinite;
+      }
+      @keyframes stripes {
+        to {
+          background-position: 28px 0;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .track .unknown {
+          animation: none;
+        }
       }
       .pct {
         width: 37px;
@@ -826,6 +845,32 @@
         overflow-wrap: anywhere;
         color: var(--sec);
         line-height: 1.7;
+      }
+      dialog .zipMode {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin: 8px 0;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        cursor: pointer;
+      }
+      dialog .zipMode:has(:checked) {
+        border-color: var(--blue);
+        background: var(--soft);
+      }
+      dialog .zipMode input {
+        width: 16px;
+        height: 16px;
+        margin: 0;
+        padding: 0;
+        accent-color: var(--blue);
+      }
+      dialog .zipMode strong {
+        display: block;
+        font-weight: 600;
+        color: var(--text);
       }
       dialog input {
         width: 100%;
@@ -934,7 +979,7 @@
           gap: 7px;
         }
       }
-      @container column (max-width:555px) {
+      @container column (max-width:635px) {
         .osname {
           display: none;
         }
@@ -1081,6 +1126,12 @@
         }
       }
       @media (max-width: 900px) {
+        .compactRate {
+          display: block;
+          color: var(--muted);
+          font-size: 11px;
+          line-height: 14px;
+        }
         .job {
           grid-template-columns: minmax(110px, 1fr) 113px minmax(113px, 0.8fr) 62px;
         }
@@ -1240,6 +1291,7 @@
           add: 'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10.5v6m-3-3h6',
           trash: 'M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7',
           bin: 'M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M12 18v-8m-3 3 3-3 3 3',
+          compress: 'M6 3h9l4 4v14H5V3h1M10 3h2v2h-2v2h2v2h-2v2h2v2h-2v4h4v-4h-2',
           copy: 'M10 9h9a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2zM15 6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5',
           cut: 'M10 6a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0M10 18a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0M9 8l12 13M9 16 21 3',
           paste:
@@ -1606,6 +1658,7 @@
             ? btn('restore', 'restore', '还原所选项目', !n, '还原', 'primary') +
               '<span class="sub" style="margin-left:10px">还原到原来的文件夹</span>'
             : send +
+              btn('compress', 'compress', '压缩传输或生成 ZIP', !n, '压缩') +
               sep +
               btn('copy', 'copy', '复制 (Ctrl+C)', !n, '复制') +
               btn('cut', 'cut', '剪切 (Ctrl+X)', !n, '剪切') +
@@ -1957,7 +2010,38 @@
             { danger: true },
           );
         }
-        function transfer(from, items, parent, to, move = false) {
+        function compression(i, files, parent) {
+          const canSend = !isTrash(1 - i);
+          const option = (value, label, desc, selected = false) =>
+            '<label class="zipMode"><input type="radio" name="zipMode" value="' +
+            value +
+            '" ' +
+            (selected ? 'checked' : '') +
+            '><span><strong>' +
+            label +
+            '</strong><span class="sub">' +
+            desc +
+            '</span></span></label>';
+          const info =
+            '已选 ' +
+            files.length +
+            ' 项，每项单独打包，保留原件。<br>' +
+            (canSend
+              ? '传输到' +
+                names[1 - i] +
+                ' · ' +
+                esc(path(1 - i)) +
+                option('unpack', '压缩传输，完成后自动解压', '适合大量小文件，保留文件夹结构', true) +
+                option('zip', '传送 ZIP 压缩包', '在另一端保留 ZIP，不解压')
+              : '另一栏位于回收站，只能在当前目录压缩。') +
+            option('here', '在当前目录生成 ZIP', '压缩包保留在' + names[i] + '，不传输', !canSend) +
+            '压缩需要临时空间。自动解压时，请为目标端预留压缩包和原文件的空间。';
+          question('压缩', info, '开始', () => {
+            const mode = $('modal').querySelector('input[name=zipMode]:checked').value;
+            queueMicrotask(() => transfer(i, files, parent, mode === 'here' ? i : 1 - i, false, mode === 'here' ? 'zip' : mode));
+          });
+        }
+        function transfer(from, items, parent, to, move = false, archive = null) {
           if (!items.length || isTrash(to) || parent.trash) return;
           const dst = state[to].now,
             same = to === from;
@@ -1968,7 +2052,13 @@
           }
           const reserved = jobs.filter((j) => !j.done && j.to === to && j.dst === dst.path);
           const planned = items.map((f) => {
-            const as = suggest(to, dst, f.name, f.dir, reserved);
+            const as = suggest(
+              to,
+              dst,
+              archive === 'zip' ? f.name + '.zip' : f.name,
+              archive === 'zip' ? false : f.dir,
+              reserved,
+            );
             reserved.push({ name: as });
             return { ...item(f), as };
           });
@@ -1981,17 +2071,22 @@
                 items: planned,
                 to,
                 destination: dst.path,
+                archive,
                 move,
               });
               if (move) clip = null;
               expanded = true;
               showQueue(result);
+              if (pollTimer) {
+                clearTimeout(pollTimer);
+                pollTimer = setTimeout(poll, 120);
+              }
               update();
               $('jobs').scrollTop = 0;
               toast('已加入传输队列 · ' + planned.length + ' 项');
             });
           }
-          const clashes = planned.filter((k) => k.as !== k.name);
+          const clashes = planned.filter((k) => k.as !== (archive === 'zip' ? k.name + '.zip' : k.name));
           if (clashes.length || (move && !same)) {
             const desc =
               (clashes.length
@@ -2018,7 +2113,10 @@
 
         const captions = {
           queued: '排队中',
-          scanning: '扫描中',
+          preparing: '准备中',
+          packing: '压缩中',
+          checking: '校验中',
+          extracting: '解压中',
           verifying: '校验中',
           recycling: '移入回收站',
           failed: '失败 · 查看原因',
@@ -2066,23 +2164,56 @@
           $('jobs').innerHTML =
             jobs
               .map((j) => {
-                const title = names[j.from] + ' ' + j.parent + ' → ' + names[j.to] + ' ' + j.dst;
-                const pct = Math.min(100, Math.floor((100 * j.bytes) / (j.total || 1)));
+                const title =
+                  names[j.from] + ' ' + j.parent + ' → ' + names[j.to] + ' ' + j.dst + (j.current ? ' · ' + j.current : '');
+                const checking = j.state === 'checking',
+                  extracting = j.state === 'extracting',
+                  packing = j.state === 'packing',
+                  streaming = j.state === 'running' && j.discovering;
+                const done = checking ? j.checkedBytes : extracting ? j.extractedBytes : j.bytes,
+                  total = extracting ? j.rawBytes : j.total;
+                const pct = Math.min(100, Math.floor((100 * (done || 0)) / (total || 1)));
+                const known = checking || extracting || j.state === 'running';
+                const phase = streaming ? '边传边统计' : captions[j.state] || '';
+                const unknown = packing || streaming || (extracting && !total);
                 const progress =
-                  j.state === 'done'
-                    ? '<span class="flex green">' + ico('done', 16) + '已完成</span>'
-                    : j.error
-                      ? '<button data-act="reason" class="warning" style="color:var(--red);justify-self:start">' +
-                        ico('info', 16) +
-                        captions[j.state] +
-                        '</button>'
-                      : !j.paused && j.state !== 'running'
-                        ? '<span class="sub">' + captions[j.state] + '</span>'
-                        : '<span class="flex progress"><span class="track"><div style="width:' +
-                          pct +
-                          '%"></div></span><span class="pct">' +
-                          pct +
-                          '%</span></span>';
+                  j.error || j.partial
+                    ? '<button data-act="reason" class="warning" style="color:var(--red);justify-self:start">' +
+                      ico('info', 16) +
+                      (j.state === 'done' ? '完成 · 有残留' : captions[j.state]) +
+                      '</button>'
+                    : j.state === 'done'
+                      ? '<span class="flex green">' + ico('done', 16) + '已完成</span>'
+                      : j.paused
+                        ? '<span class="sub">已暂停 · ' + (phase || '传输') + '</span>'
+                        : unknown
+                          ? '<span class="flex progress">' +
+                            phase +
+                            '<span class="track"><div class="unknown"></div></span></span>'
+                          : known
+                            ? '<span class="flex progress">' +
+                              phase +
+                              '<span class="track"><div style="width:' +
+                              pct +
+                              '%"></div></span><span class="pct">' +
+                              pct +
+                              '%</span></span>'
+                            : '<span class="sub">' + phase + '</span>';
+                const detail =
+                  j.state === 'done' && j.archive
+                    ? sizes(j.rawBytes) + ' → ' + sizes(j.packedBytes) + ' ZIP'
+                    : packing || streaming || extracting
+                      ? (j.processed || 0).toLocaleString() + ' 项 · ' + sizes((packing ? j.rawBytes : done) || 0)
+                      : j.done
+                        ? sizes(j.bytes)
+                        : known
+                          ? '<span>' +
+                            sizes(done || 0) +
+                            '<span class="tot"> / ' +
+                            sizes(total || 0) +
+                            '</span></span>' +
+                            (j.speed && !checking && !extracting ? '<b>' + sizes(j.speed) + '/s</b>' : '')
+                          : '';
                 return (
                   '<div class="job" id="j' +
                   j.id +
@@ -2092,6 +2223,7 @@
                   fileIcon(j) +
                   '<span class="trunc">' +
                   esc(j.name) +
+                  (unknown ? '<small class="compactRate trunc">' + detail + '</small>' : '') +
                   '</span></span>' +
                   '<span class="flex route">' +
                   names[j.from] +
@@ -2105,17 +2237,7 @@
                   '</span>' +
                   progress +
                   '<span class="rate">' +
-                  (j.done
-                    ? j.total
-                      ? sizes(j.total)
-                      : ''
-                    : '<span>' +
-                      sizes(j.bytes) +
-                      '<span class="tot"> / ' +
-                      sizes(j.total) +
-                      '</span></span><b>' +
-                      (j.paused ? '已暂停' : j.speed ? sizes(j.speed) + '/s' : '') +
-                      '</b>') +
+                  detail +
                   '</span>' +
                   '<span class="flex jtools">' +
                   (j.done
@@ -2138,7 +2260,7 @@
             j.at = time;
             if (old && time > old.at && j.bytes > old.bytes)
               j.speed = Math.round((1000 * (j.bytes - old.bytes)) / (time - old.at));
-            if (j.done && old && !old.done) {
+            if (j.done && revision >= 0 && !old?.done) {
               if (state[j.to].now.path === j.dst) reload.add(j.to);
               if (j.move && (isTrash(j.from) || state[j.from].now.path === j.parent)) reload.add(j.from);
               if (j.error) toast(j.error);
@@ -2148,7 +2270,9 @@
           renderQueue();
           for (const i of reload) void refresh(i);
         }
+        let pollTimer;
         async function poll() {
+          pollTimer = null;
           try {
             const result = await call({ op: 'status' });
             if (offline) {
@@ -2164,7 +2288,7 @@
               renderQueue();
             }
           }
-          setTimeout(poll, offline ? 6000 : jobs.some((j) => !j.done) ? 650 : 4000);
+          pollTimer = setTimeout(poll, offline ? 6000 : jobs.some((j) => !j.done) ? 650 : 4000);
         }
         function task(id, job) {
           if (id === 'expand') {
@@ -2237,6 +2361,7 @@
               : (f.dir && n === 1 ? item('open', 'folder', '打开', 'Enter') : '') +
                 item('send', i ? 'back' : 'forward', i ? '取回到本机' : '发送到目标机', '', isTrash(1 - i), 'plainBlue') +
                 rule +
+                item('compress', 'compress', '压缩…') +
                 item('copy', 'copy', '复制', 'Ctrl+C') +
                 item('cut', 'cut', '剪切', 'Ctrl+X') +
                 item('paste', 'paste', '粘贴', 'Ctrl+V', !clip) +
@@ -2252,7 +2377,8 @@
             files = chosen(i),
             one = files[0],
             trash = isTrash(i);
-          if (trash && ['send', 'copy', 'cut', 'paste', 'new', 'rename', 'delete', 'path', 'open'].includes(id)) return;
+          if (trash && ['send', 'compress', 'copy', 'cut', 'paste', 'new', 'rename', 'delete', 'path', 'open'].includes(id))
+            return;
           switch (id) {
             case 'help':
               return showHelp();
@@ -2308,6 +2434,9 @@
               s.selected = new Set(s.selected.size === all.length ? [] : all.map((f) => f.id));
               return list(i);
             }
+            case 'compress':
+              if (files.length) compression(i, files, s.now);
+              return;
             case 'send':
               return transfer(i, files, s.now, 1 - i);
             case 'copy':

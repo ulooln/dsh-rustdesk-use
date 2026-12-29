@@ -543,15 +543,12 @@ function kitReceipt(stderr) {
     {kitReceipt:true,diagnostic:stderr ? decodeStderr(stderr) : ''})
 }
 
-// Only send the trusted downloader and the plugin's pin over the authenticated
-// channel. Windows fetches the files as data and publishes a verified directory.
-async function fetchOnWindows(run,target,runner,kit,signal,report,note) {
-  const pin=JSON.parse(await readFile(new URL('./windows-update.json',import.meta.url),'utf8'))
-  const failed=online=>Object.assign(new Error('Windows HTTPS'),{online})
-  if(pin.version!==kit.version||pin.manifestHash!==kit.manifestHash||!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(pin.commit))
-    throw failed('INDEX')
-  const cmd=command(`
+// Run a fixed plugin module over the existing SSH channel. File management
+// also checks that the Windows login token matches the connected account.
+function moduleCommand(runner,checkToken=false) {
+  return command(`
 ${streamGuard}
+${checkToken ? tokenGuard(runner.tokenStamp) : ''}
 $dir = ${literalDirectory(runner.path)}
 $node = Join-Path $dir 'node.exe'
 CheckPath $node
@@ -564,6 +561,19 @@ $child = [Diagnostics.Process]::Start($start)
 $child.WaitForExit()
 exit $child.ExitCode
 `)
+}
+
+export function archiveCommand(runner) {
+  if(!runner?.tokenStamp)throw new Error('请重新连接以核验 Windows 运行器和 SSH 账户。')
+  return moduleCommand(runner,true)
+}
+
+async function fetchOnWindows(run,target,runner,kit,signal,report,note) {
+  const pin=JSON.parse(await readFile(new URL('./windows-update.json',import.meta.url),'utf8'))
+  const failed=online=>Object.assign(new Error('Windows HTTPS'),{online})
+  if(pin.version!==kit.version||pin.manifestHash!==kit.manifestHash||!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(pin.commit))
+    throw failed('INDEX')
+  const cmd=moduleCommand(runner)
   const source=`${helperFiles}
 ${githubSource}
 try {
