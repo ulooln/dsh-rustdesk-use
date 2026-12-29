@@ -10,12 +10,18 @@ const u32 = value => { const b=Buffer.alloc(4); b.writeUInt32BE(value); return b
 const str = bytes => Buffer.concat([u32(bytes.length),bytes])
 const failure = reason => Object.assign(new Error('SFTP '+reason), {sftpReason:reason})
 
+// The interactive file panel and the installer share the pinned identity,
+// never a stdin stream, request sequence or process lifetime.
+export function startSftp(target, launch=spawn) {
+  return launch('ssh', [...sshBaseArgs(target),'-i',target.identityFile,'-o','BatchMode=yes',
+    '-o','PreferredAuthentications=publickey','-s','127.0.0.1','sftp'],
+    {windowsHide:true,stdio:['pipe','pipe','pipe'],env:{...process.env,LC_ALL:'C'}})
+}
+
 export async function sendSftp(target, path, bytes, offset, exists, signal, progress,
   {launch=spawn, idleMs=20000}={}) {
   signal.throwIfAborted()
-  const child = launch('ssh', [...sshBaseArgs(target),'-i',target.identityFile,'-o','BatchMode=yes',
-    '-o','PreferredAuthentications=publickey','-s','127.0.0.1','sftp'],
-    {windowsHide:true,stdio:['pipe','pipe','pipe'],env:{...process.env,LC_ALL:'C'}})
+  const child = startSftp(target,launch)
   let debug='', pending=Buffer.alloc(0), counter=0, timer, expired=false
   child.stderr.on('data',b=>{debug=(debug+b.toString()).slice(-2048)})
   child.stdin.on('error',()=>{})

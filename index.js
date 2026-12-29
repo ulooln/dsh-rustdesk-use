@@ -95,7 +95,15 @@ export function apply(ctx, config) {
           request.headers.get('sec-fetch-site') === 'cross-site') return new Response(null, { status: 403 })
       const options = { headers: { 'cache-control': 'no-store' } }
       try {
-        const value = await vm.ui(await request.json(), request.signal)
+        const body = await request.json()
+        if (body?.action === 'fileOpen' || body?.action === 'fileRequest') {
+          const site = request.headers.get('sec-fetch-site')
+          const origin = request.headers.get('origin')
+          // Fetch Metadata may be absent on an HTTP-only LAN deployment.
+          const same = site === 'same-origin' || (!site && origin && origin !== 'null' && origin === new URL(request.url).origin)
+          if (!same || request.headers.get('x-dsh-file-panel') !== '1') return new Response(null, {status:403})
+        }
+        const value = await vm.ui(body, request.signal)
         return Response.json({ ok: true, value }, options)
       } catch (err) {
         const diagnostic = redactDiagnostic(err?.diagnostic)

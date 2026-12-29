@@ -2,6 +2,12 @@
 
 [部署指南](setup.md) · [报告问题](https://github.com/ulooln/dsh-rustdesk-use/issues)
 
+## 双栏文件传输
+
+运行 `node --test test/file-manager.test.mjs`。Windows 下将 `VM_TEST_SFTP` 指向 Git for Windows 自带的 `usr/lib/ssh/sftp-server.exe`，并把同一安装的 `usr/bin` 加入测试进程 PATH，以运行真实子系统测试。测试只读写临时目录，不使用真实账户的回收站。在 Linux 下也可运行其余文件管理测试。
+
+手工验收使用两边各自的临时文件夹。检查面板标注的 SSH 账户、长路径导航、跨栏拖动、多项选择、同名保留两份、跨机剪切和两端还原。传输过程中取消，检查原件和目标文件。关闭面板后重新进入同一对话，核对队列。断开后旧面板需拒绝操作。非同源请求、无标识的请求和过期面板凭据应被拒绝，模型工具清单应与升级前相同。
+
 ## 当前验证范围
 
 | 项目 | 本版证据 |

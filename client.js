@@ -144,7 +144,8 @@ window.__ModuleLoader__.load({
     async function api(action, sessionId, extra = {}, signal) {
       const response = await fetch('api/rustdesk-use', {
         method: 'POST', credentials: 'same-origin', signal,
-        headers: { 'content-type': 'application/json', 'x-dsh-rustdesk-use': '1' },
+        headers: { 'content-type': 'application/json', 'x-dsh-rustdesk-use': '1',
+          ...(['fileOpen','fileRequest'].includes(action) && {'x-dsh-file-panel':'1'}) },
         body: JSON.stringify({ action, sessionId, ...extra })
       })
       if (!response.ok) throw new Error('dsh 请求失败，HTTP ' + response.status)
@@ -914,6 +915,54 @@ window.__ModuleLoader__.load({
           confirm: () => { setReview(false); change('grant') } }))
     }
 
+    // File names and shortcuts live in an opaque-origin frame. Keep the
+    // capability in this closure, never in the page URL or a model response.
+    function FilePanel({sessionId, workspaceId, revision, close}) {
+      const frame=useRef(null), modal=useRef(null)
+      const [error,setError]=useState('')
+      const [ready,setReady]=useState(false)
+      useEffect(()=>{
+        const controller=new AbortController()
+        const scope={expectedWorkspaceId:workspaceId,revision}
+        const dialog=modal.current, view=frame.current
+        let port
+        dialog.showModal()
+        api('fileOpen',sessionId,scope,controller.signal).then(({ticket,page,meta})=>{
+          if(controller.signal.aborted)return
+          const {port1,port2}=new MessageChannel()
+          port=port1
+          port.onmessage=async({data:{id,request}})=>{
+            if(request.op==='exit'){close();return}
+            try{
+              if(request.op==='clipboard'){
+                await navigator.clipboard.writeText(request.path)
+                port.postMessage({id,value:true})
+                return
+              }
+              const value=await api('fileRequest',sessionId,{...scope,ticket,request},controller.signal)
+              port.postMessage({id,value})
+            }catch(e){if(!controller.signal.aborted)port.postMessage({id,error:e.message})}
+          }
+          view.onload=()=>{
+            view.onload=null
+            view.contentWindow.postMessage({meta,dark:window.matchMedia('(prefers-color-scheme:dark)').matches},'*',[port2])
+            setReady(true)
+          }
+          view.srcdoc=page
+        }).catch(e=>{if(!controller.signal.aborted)setError(e.message)})
+        return ()=>{controller.abort();port?.close();view.onload=null;dialog.close()}
+      },[sessionId,workspaceId,revision])
+      return h('dialog',{className:'panel',ref:modal,'aria-label':'SFTP 文件传输',
+        onCancel:e=>{e.preventDefault();close()},
+        style:{width:'100vw',maxWidth:'100vw',height:'100dvh',maxHeight:'100dvh',border:0,borderRadius:0,background:'transparent'}},
+        !ready && h('div',{className:'panel trust',style:{position:'absolute',inset:0,height:'fit-content'}},
+          h('p',null,error||'正在连接 SFTP…'),button('返回连接面板',close)),
+        h('iframe',{ref:frame,title:'文件传输',sandbox:'allow-scripts',style:{
+          width:'100%',height:'100%',position:'absolute',inset:0,border:'none',display:'block',
+          visibility:ready?'visible':'hidden'
+        }}))
+    }
+
     function Panel({ sessionId, layout, setLink }) {
       const dialog = useRef(null)
       const passwordRef = useRef(null)
@@ -929,6 +978,7 @@ window.__ModuleLoader__.load({
       const [note, setNote] = useState(null)
       const [removing, setRemoving] = useState(false)
       const [challenge, setChallenge] = useState(null)
+      const [filesOpen, setFilesOpen] = useState(false)
       const waiting = useRef(null)
       function cancelPending() {
         const token = waiting.current
@@ -1072,7 +1122,12 @@ window.__ModuleLoader__.load({
         if (here) facts.push(['Windows', active.hostname + ' · ' + active.windows + ' · ' + active.arch],
           ['Windows 工作区', active.root], ['上次验证', new Date(active.verifiedAt).toLocaleString()])
         return h('div', { className: 'sub' },
-          box('line', h('strong', null, t.name), button('复制连接 ID', copy, { className: 'push plain' }),
+          box('line', h('strong', null, t.name),
+            here && active.access && button('文件传输', () => setFilesOpen(true), {
+              disabled:!!busy||active.channels?.ssh?.connected===false,className:'primary',
+              title:'使用 SSH 账户 '+active.sshUser+'，仅供你操作'
+            }),
+            button('复制连接 ID', copy, { className: 'push plain' }),
             button('编辑', () => { setDraft({ ...t }); setNote(null); setRemoving(false) }, { disabled: !!busy })),
           box('access',
             h('strong',null,'主机连接'),
@@ -1122,9 +1177,13 @@ window.__ModuleLoader__.load({
             : box('line', button('移除主机', () => setRemoving(true), { className: 'plain warn', disabled: !!busy })))
       }
       return box(layout ? 'rdvm' : 'rdvm inline',
+        filesOpen && visible && here && active?.access && h(FilePanel,{
+          sessionId,workspaceId:expectedWorkspaceId,revision:active.access.revision,
+          close:()=>{setFilesOpen(false);void run('list')}
+        }),
         challenge && h(challenge.step === 'repairKeys' ? KeyAccessDialog : challenge.step === 'login' ? LoginDialog : challenge.step === 'admin' ? AdminDialog : TrustDialog, { challenge, decide }),
         h(layout ? 'dialog' : 'section', { ref: dialog, className: 'panel', 'aria-label': 'RustDesk 连接',
-          onClose: () => { setVisible(false); cancelPending(); setChallenge(null); clearPassword(); setNote(null); setRemoving(false); setDraft(null) } },
+          onClose: () => { setVisible(false); setFilesOpen(false); cancelPending(); setChallenge(null); clearPassword(); setNote(null); setRemoving(false); setDraft(null) } },
           box('top', box('badge', monitor(21)), h('strong', null, 'RustDesk 连接'),
             box('signal push ' + signal, indicator, connecting ? '连接中' : active?.lastError ? '需检查连接' : active ? '已验证 · ' + active.name : '未连接'),
             layout && button('✕', () => dialog.current.close(), { className: 'plain', 'aria-label': '关闭' })),

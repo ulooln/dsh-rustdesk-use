@@ -16,6 +16,7 @@ import { computerAction, inputMethods, newerHelper } from './desktop-channel.mjs
 import { appPermissions } from './computer-use.mjs'
 import { pairDesktop } from './desktop-host.mjs'
 import { desktopKit, kitVersion } from './desktop-kit.mjs'
+import { panelRequest } from './file-manager.mjs'
 
 // Older SSH runners and desktop helpers return Node filesystem errors as
 // strings. Normalize them on the host as well as local filesystem failures.
@@ -79,7 +80,7 @@ function profile(t) {
 }
 
 export function createWorkspace(home, { send = createTransport(home), tunnel = openTunnel, manage = startManaged,
-  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, prepareKit, computerUse, programs, workspaceRegistry, sessions, policyOf } = {}) {
+  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, prepareKit, computerUse, programs, workspaceRegistry, sessions, policyOf, filePanelOptions } = {}) {
   const file = join(home, 'targets.json')
   const links = new Map()
   const pending = new Map()
@@ -560,6 +561,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       // route is available still invalidates all previous consent.
       release(link)
       link.dual = mode === 'dual'
+      link.filePanel?.close()
       link.access.retarget()
       return
     }
@@ -594,6 +596,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     function resetTarget() {
       if (link.desktop !== desktop) return
       release(link)
+      link.filePanel?.close()
       link.access.retarget()
       link.jobs = new Map()
       link.lastJob = link.lastError = link.lastDiagnostic = undefined
@@ -694,6 +697,21 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (action === 'progress') return { progress: connectionProgress(id, sessionId) }
     if (body.expectedWorkspaceId != null && body.expectedWorkspaceId !== id)
       throw new Error('dsh 工作区已变化，请刷新状态后重试。')
+    if (action==='fileOpen'||action==='fileRequest') {
+      const link=links.get(id), session=sessions?.get(sessionId)
+      // File manager is an operator control, independent of model grants.
+      const revision=body.revision
+      const guard=()=>{
+        if (!id||body.expectedWorkspaceId!==id||!session||session.id!==sessionId||
+            session.header?.origin==='subagent'||sessions.get(sessionId)!==session||
+            !link||link!==links.get(id)||link.abort.signal.aborted||
+            link.access.describe(session,true).revision!==revision)
+          throw new Error('文件管理会话已变化，请重新打开连接面板。')
+      }
+      guard()
+      if(action==='fileOpen')await checkTarget(link.target)
+      return panelRequest({...filePanelOptions,link,workspace,session,body,signal,guard})
+    }
     const result = {}
     if (action === 'save' || action === 'remove') {
       const key = identifier(body.host?.name)
@@ -756,6 +774,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
           }
         }
         const review = link.access.change(sessionId, body)
+        if (link.filePanel && link.access.describe(sessions.get(sessionId),true).revision!==body.revision)
+          link.filePanel.close()
         if (review) result.highReview = review
         else release(link)
       }
@@ -1031,6 +1051,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   function invalidateAccess(session) {
     programs?.invalidate(undefined,session)
     for (const link of links.values()) {
+      if(link.filePanel?.session===session)link.filePanel.close()
       release(link,session)
       link.access.invalidate(session)
     }

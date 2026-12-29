@@ -1,0 +1,2534 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'"
+    />
+    <title>文件传输 · RustDesk 连接</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --canvas: #121315;
+        --surface: #202124;
+        --header: #232427;
+        --soft: #282a2e;
+        --line: #37393e;
+        --faint: #2c2e32;
+        --border: #42454c;
+        --text: #eef0f4;
+        --sec: #b9bdc6;
+        --muted: #999fa9;
+        --hover: #303238;
+        --hl: #233854;
+        --hoverhl: #2b4264;
+        --blue: #71acff;
+        --accent: #2c74e1;
+        --on: #fff;
+        --ok: #50cf9c;
+        --red: #ff8988;
+        --errbg: #492d32;
+        --danger: #c93842;
+        --menu: #2c2e32;
+        --light: #e7eaf0;
+        --shade: 0 18px 55px #0004, 0 1px 3px #0003;
+        --badge: #233754;
+        --row: clamp(36px, 4.68vh, 46px);
+        --g: 20px;
+        --btn: 32px;
+        --grid: 30px minmax(0, 1fr) 92px 158px 28px;
+      }
+      html.light {
+        color-scheme: light;
+        --canvas: #e8ebf0;
+        --surface: #fff;
+        --header: #fff;
+        --soft: #f5f7fa;
+        --line: #dfe3e9;
+        --faint: #f0f2f5;
+        --border: #d5dae3;
+        --text: #1b2029;
+        --sec: #455061;
+        --muted: #657080;
+        --hover: #edf0f5;
+        --hl: #e6f0ff;
+        --hoverhl: #dbeafe;
+        --blue: #1e64c6;
+        --accent: #1768ca;
+        --ok: #098158;
+        --errbg: #fff0f1;
+        --red: #c43a40;
+        --light: #303844;
+        --menu: #fff;
+        --shade: 0 18px 55px #1026491e, 0 1px 3px #10264910;
+        --badge: #e9f2ff;
+      }
+      * {
+        box-sizing: border-box;
+        scrollbar-width: thin;
+        scrollbar-color: var(--border) transparent;
+      }
+      body {
+        margin: 0;
+        background: transparent;
+        color: var(--text);
+        font:
+          14px/1.5 'Segoe UI',
+          'Microsoft YaHei UI',
+          'Microsoft YaHei',
+          system-ui,
+          sans-serif;
+        user-select: none;
+        -webkit-font-smoothing: antialiased;
+      }
+      button,
+      input {
+        font: inherit;
+        color: inherit;
+        border: 0;
+        outline: 0;
+        background: none;
+        line-height: inherit;
+        padding: 0;
+        min-width: 0;
+      }
+      button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        height: var(--btn);
+        padding: 0 9px;
+        border-radius: 6px;
+        cursor: pointer;
+        white-space: nowrap;
+        flex: none;
+        font-size: 13px;
+        transition: background 0.1s;
+      }
+      button:not(:disabled):hover {
+        background: var(--hover);
+      }
+      button:disabled {
+        opacity: 0.38;
+        cursor: default;
+      }
+      button:focus-visible,
+      .entry:focus-visible {
+        outline: 2px solid var(--blue);
+        outline-offset: -2px;
+      }
+      button.icon {
+        width: var(--btn);
+        padding: 0;
+        color: var(--sec);
+      }
+      button.icon:not(:disabled):hover {
+        color: var(--text);
+      }
+      button.primary {
+        background: var(--accent);
+        color: var(--on);
+        height: 32px;
+        font-weight: 500;
+        padding: 0 13px;
+      }
+      button.primary:hover:not(:disabled) {
+        background: #3780f2;
+      }
+      button.line {
+        border: 1px solid var(--border);
+        height: 32px;
+      }
+      button.send:disabled {
+        background: var(--soft);
+        color: var(--muted);
+        opacity: 0.76;
+        box-shadow: inset 0 0 0 1px var(--line);
+      }
+      button.warning:hover:not(:disabled),
+      button.danger {
+        color: var(--red);
+        background: var(--errbg);
+      }
+      button.danger,
+      button.danger:hover {
+        color: white;
+        background: var(--danger);
+      }
+      button.danger:hover {
+        filter: brightness(1.1);
+      }
+      svg {
+        display: block;
+        flex: none;
+      }
+      .between,
+      .flex {
+        display: flex;
+        align-items: center;
+      }
+      .between {
+        justify-content: space-between;
+      }
+      .flex {
+        gap: 8px;
+      }
+      .vr {
+        background: var(--line);
+        height: 18px;
+        width: 1px;
+        margin: 0 5px;
+        flex: none;
+      }
+      .grow {
+        flex: 1;
+        min-width: 0;
+      }
+      .right {
+        margin-left: auto;
+      }
+      .trunc {
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .sub {
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .small {
+        font-size: 12px;
+      }
+      .green {
+        color: var(--ok);
+      }
+      .plainBlue {
+        color: var(--blue);
+      }
+      .dot {
+        display: inline-block;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--ok);
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 10%, transparent);
+      }
+      [hidden] {
+        display: none !important;
+      }
+      #app {
+        min-height: 100vh;
+        padding: clamp(12px, 2.9vh, 38px) clamp(12px, 2.45vw, 60px);
+        display: grid;
+        place-items: center;
+      }
+      .shell {
+        width: min(100%, 1520px);
+        height: calc(100dvh - clamp(24px, 5.8vh, 76px));
+        min-height: 498px;
+        max-height: 1120px;
+        display: flex;
+        flex-direction: column;
+        border: 1px solid var(--line);
+        background: var(--surface);
+        border-radius: 16px;
+        overflow: hidden;
+        box-shadow: var(--shade);
+        min-width: 0;
+      }
+      #app.max {
+        padding: 0;
+      }
+      .max .shell {
+        width: 100%;
+        height: 100dvh;
+        max-height: none;
+        border: none;
+        border-radius: 0;
+      }
+      header {
+        background: var(--header);
+        min-height: 69px;
+        flex: none;
+        padding: 0 var(--g);
+        border-bottom: 1px solid var(--line);
+        gap: 10px !important;
+      }
+      h1,
+      h2,
+      p,
+      h3 {
+        margin: 0;
+      }
+      h1 {
+        font-size: 18px;
+        font-weight: 650;
+        letter-spacing: 0.3px;
+      }
+      h2 {
+        font-size: 16px;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      h3 {
+        font-weight: 600;
+        font-size: 14px;
+      }
+      .badge {
+        display: grid;
+        place-items: center;
+        width: 36px;
+        height: 36px;
+        border-radius: 10px;
+        background: var(--badge);
+        color: var(--blue);
+        margin-right: 2px;
+      }
+      .linked {
+        color: var(--sec);
+        font:
+          13px 'Segoe UI',
+          'Microsoft YaHei UI',
+          sans-serif;
+        gap: 9px;
+        white-space: nowrap;
+      }
+      .tag {
+        color: var(--muted);
+        font-size: 12px;
+        border: 1px solid var(--border);
+        border-radius: 5px;
+        padding: 1px 7px;
+        white-space: nowrap;
+      }
+      .tools {
+        gap: 4px;
+      }
+      .views {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        min-height: 0;
+        position: relative;
+        flex: 1;
+      }
+      .pane {
+        min-width: 0;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        position: relative;
+        container: column / inline-size;
+      }
+      .pane + .pane {
+        border-left: 1px solid var(--border);
+      }
+      .head {
+        flex: none;
+        padding: 0 var(--g);
+      }
+      .pane-title {
+        height: 56px;
+        gap: 10px;
+      }
+      .pane-title > .os {
+        color: var(--sec);
+      }
+      .pane.current .os {
+        color: var(--blue);
+      }
+      .pane.current:before {
+        content: '';
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 2px;
+        background: var(--blue);
+        opacity: 0.88;
+      }
+      .pane:not(.current) .entry.selected {
+        background: color-mix(in srgb, var(--sec) 11%, var(--surface));
+      }
+      .pane:not(.current) .entry.selected .check.on {
+        background: var(--muted);
+        border-color: var(--muted);
+      }
+      .entry .size,
+      .entry .date,
+      .job .rate {
+        font-variant-numeric: tabular-nums;
+      }
+      .host .osname {
+        margin-left: 5px;
+      }
+      .host .osname:before {
+        content: '·';
+        margin-right: 5px;
+      }
+      .pane-title .label {
+        color: var(--sec);
+        font-size: 13px;
+        padding: 0 9px;
+      }
+      .host {
+        font-size: 13px;
+        color: var(--muted);
+        user-select: text;
+      }
+      .nav {
+        gap: 3px;
+      }
+      .nav button {
+        color: var(--sec);
+      }
+      .nav .icon {
+        width: 28px;
+      }
+      .path {
+        margin: 0 4px;
+        border: 1px solid var(--border);
+        background: var(--soft);
+        border-radius: 7px;
+        gap: 0;
+        height: 36px;
+        padding: 0 5px 0 10px;
+        cursor: text;
+        min-width: 0;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        flex: 1;
+        position: relative;
+      }
+      .path:hover {
+        border-color: var(--muted);
+      }
+      .path input,
+      .searchbox input {
+        flex: 1;
+        font-size: 13px;
+        height: 100%;
+      }
+      .path:focus-within,
+      .searchbox:focus-within {
+        border-color: var(--blue);
+        box-shadow: 0 0 0 2px color-mix(in srgb, var(--blue) 18%, transparent);
+      }
+      .crumbs {
+        display: flex;
+        align-items: center;
+        overflow: auto;
+        scrollbar-width: none;
+        color: var(--muted);
+        font-size: 13px;
+        white-space: nowrap;
+        margin-right: auto;
+        flex: 0 1 auto;
+        min-width: 0;
+      }
+      .crumbs button {
+        color: var(--sec);
+        padding: 0 3px;
+        height: 24px;
+        font-size: 13px;
+        border-radius: 4px;
+      }
+      .crumbs button:last-child {
+        color: var(--text);
+        font-weight: 500;
+      }
+      .crumbs button:hover {
+        color: var(--blue);
+        background: var(--hl);
+      }
+      .actions {
+        height: 58px;
+        gap: 2px;
+      }
+      .actions button:not(.send) {
+        color: var(--sec);
+        padding: 0 8px;
+      }
+      .actions button:not(:disabled):not(.send):hover {
+        color: var(--text);
+      }
+      .actions .warning:not(:disabled):hover {
+        color: var(--red) !important;
+      }
+      .actions .vr {
+        margin: 0 7px;
+      }
+      .actions .send {
+        gap: 7px;
+      }
+      .searchbox {
+        flex: 1;
+        min-width: 0;
+        height: 32px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        padding: 0 5px 0 9px;
+        color: var(--sec);
+        margin-left: 12px;
+      }
+      .searchbox input {
+        width: 100%;
+        min-width: 0;
+        color: var(--text);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: var(--grid);
+        align-items: center;
+        min-width: 0;
+        padding: 0 var(--g);
+      }
+      .cols {
+        height: 35px;
+        flex: none;
+        background: color-mix(in srgb, var(--soft) 73%, var(--surface));
+        border-block: 1px solid var(--line);
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .cols button {
+        margin: 0 -4px;
+        padding: 0 4px;
+        width: fit-content;
+        height: 25px;
+        font-size: 12px;
+        gap: 4px;
+      }
+      .cols .sorted {
+        color: var(--light);
+      }
+      .cols .sortsize {
+        justify-self: end;
+      }
+      .date {
+        padding-left: 26px !important;
+      }
+      .cols .date {
+        padding-left: 4px !important;
+        margin-left: 22px;
+      }
+      .check {
+        position: relative;
+        width: 15px;
+        height: 15px;
+        display: grid;
+        place-items: center;
+        border: 1px solid color-mix(in srgb, var(--muted) 65%, transparent);
+        border-radius: 4px;
+        color: white;
+        cursor: pointer;
+        padding: 0;
+      }
+      .check:before {
+        position: absolute;
+        inset: -6px;
+        content: '';
+      }
+      button.check:hover:not(:disabled) {
+        border-color: var(--blue);
+        background: var(--hl);
+      }
+      .check.on,
+      .check.on:hover:not(:disabled) {
+        background: var(--accent);
+        border-color: var(--accent);
+      }
+      .cols .check {
+        height: 15px;
+        width: 15px;
+        margin: 0;
+        padding: 0;
+      }
+      .list {
+        overflow: auto;
+        min-height: 0;
+        flex: 1;
+        outline: none;
+        position: relative;
+      }
+      .entry {
+        height: var(--row);
+        cursor: default;
+        font-size: 14px;
+        color: var(--text);
+      }
+      .entry:hover {
+        background: var(--hover);
+      }
+      .entry.selected {
+        background: var(--hl);
+      }
+      .entry.selected:hover {
+        background: var(--hoverhl);
+      }
+      .entry.cut .fn {
+        opacity: 0.53;
+      }
+      .fn {
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .fn > svg {
+        width: 21px;
+        height: 22px;
+      }
+      .entry .more {
+        width: 26px;
+        height: 26px;
+        justify-self: end;
+        color: var(--muted);
+      }
+      .entry .more:hover {
+        background: color-mix(in srgb, var(--sec) 13%, transparent);
+      }
+      .entry .size,
+      .entry .date,
+      .nums {
+        font-variant-numeric: tabular-nums;
+        color: var(--sec);
+        font-size: 13px;
+        white-space: nowrap;
+      }
+      .entry .size {
+        text-align: right;
+      }
+      .entry .date {
+        color: var(--muted);
+      }
+      .entry .check:not(.on) {
+        border-color: var(--border);
+      }
+      .entry:hover .check:not(.on) {
+        border-color: var(--muted);
+      }
+      .foot {
+        padding: 0 var(--g);
+        height: 36px;
+        flex: none;
+        font-size: 12px;
+        color: var(--muted);
+        border-top: 1px solid var(--faint);
+        gap: 12px;
+      }
+      .foot .sel {
+        color: var(--blue);
+      }
+      .foot button {
+        padding: 0 5px;
+        height: 26px;
+        font-size: 12px;
+      }
+      .noitems {
+        display: flex;
+        gap: 12px;
+        min-height: 120px;
+        align-items: center;
+        justify-content: center;
+        color: var(--muted);
+        height: 100%;
+        font-size: 13px;
+      }
+      .drop {
+        position: absolute;
+        inset: 5px;
+        border: 2px dashed var(--blue);
+        background: color-mix(in srgb, var(--surface) 88%, transparent);
+        color: var(--blue);
+        border-radius: 8px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        align-items: center;
+        gap: 10px;
+        pointer-events: none;
+        z-index: 5;
+        font-size: 15px;
+      }
+      .drop div {
+        color: var(--sec);
+        font-size: 13px;
+        overflow-wrap: anywhere;
+        max-width: 90%;
+      }
+      .queue {
+        border-top: 1px solid var(--border);
+        flex: none;
+        background: var(--header);
+      }
+      .qtop {
+        padding: 0 var(--g);
+        height: 47px;
+        gap: 9px;
+      }
+      .qtop button {
+        font-size: 12px;
+        height: 26px;
+        color: var(--sec);
+      }
+      .qtop .toggle {
+        font-size: 14px;
+        margin-left: -6px;
+        padding: 0 6px;
+        height: 32px;
+        gap: 8px;
+        color: var(--text);
+        font-weight: 600;
+      }
+      .count {
+        font-size: 12px;
+        font-weight: 500;
+        min-width: 21px;
+        border-radius: 6px;
+        text-align: center;
+        color: var(--blue);
+        background: var(--badge);
+        padding: 1px 6px;
+      }
+      .qitems {
+        overflow: auto;
+        max-height: clamp(92px, 15vh, 166px);
+        padding-bottom: 6px;
+      }
+      .job {
+        display: grid;
+        align-items: center;
+        grid-template-columns: minmax(156px, 1fr) minmax(124px, 0.62fr) minmax(180px, 0.9fr) minmax(210px, 1.12fr) 74px;
+        padding: 0 var(--g);
+        height: 43px;
+        gap: 20px;
+        font-size: 13px;
+      }
+      .job:hover {
+        background: var(--hover);
+      }
+      .job .fn > svg {
+        width: 19px;
+        height: 21px;
+      }
+      .route {
+        gap: 8px;
+        color: var(--sec);
+        white-space: nowrap;
+      }
+      .track {
+        height: 5px;
+        flex: 1;
+        background: var(--border);
+        border-radius: 5px;
+        overflow: hidden;
+      }
+      .track > div {
+        background: var(--blue);
+        border-radius: 5px;
+        height: 100%;
+        transition: width 0.32s linear;
+      }
+      .pct {
+        width: 37px;
+        text-align: right;
+        color: var(--blue);
+      }
+      .progress {
+        gap: 9px;
+      }
+      .rate {
+        color: var(--muted);
+        display: flex;
+        gap: 12px;
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+      }
+      .rate b {
+        color: var(--sec);
+        font-weight: 400;
+      }
+      .jtools {
+        gap: 2px;
+        justify-content: flex-end;
+      }
+      .jtools .icon {
+        height: 27px;
+        width: 28px;
+      }
+      .pop {
+        position: fixed;
+        width: 224px;
+        padding: 5px;
+        border-radius: 11px;
+        background: var(--menu);
+        border: 1px solid var(--border);
+        box-shadow:
+          0 9px 32px #0003,
+          0 2px 7px #0002;
+        z-index: 10;
+        max-height: 95vh;
+        overflow: auto;
+      }
+      .pop button {
+        width: 100%;
+        justify-content: flex-start;
+        gap: 10px;
+        padding: 0 11px;
+        height: 35px;
+      }
+      .pop button:not(:disabled):hover {
+        background: var(--hl);
+      }
+      .pop button.warning {
+        color: var(--red);
+      }
+      .pop button.warning:hover {
+        background: var(--errbg);
+      }
+      .pop .rule {
+        height: 1px;
+        background: var(--border);
+        margin: 5px;
+      }
+      .pop .sub {
+        font-size: 12px;
+      }
+      .pop .sub:not(:empty) {
+        margin-left: auto;
+      }
+      dialog {
+        color: var(--text);
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 15px;
+        width: min(428px, 94vw);
+        padding: 22px;
+        box-shadow: var(--shade);
+        overflow: auto;
+      }
+      dialog::backdrop {
+        background: #05090f82;
+      }
+      dialog h2 {
+        font-size: 17px;
+      }
+      dialog p {
+        margin: 15px 0;
+        overflow-wrap: anywhere;
+        color: var(--sec);
+        line-height: 1.7;
+      }
+      dialog input {
+        width: 100%;
+        border-radius: 7px;
+        background: var(--soft);
+        border: 1px solid var(--border);
+        padding: 8px 10px;
+        margin-top: 16px;
+        user-select: auto;
+      }
+      dialog input:focus {
+        border-color: var(--blue);
+      }
+      dialog footer {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        justify-content: flex-end;
+        margin-top: 23px;
+      }
+      dialog footer button {
+        min-width: 72px;
+      }
+      dialog .error {
+        color: var(--red);
+        font-size: 13px;
+        margin: 8px 0 0;
+      }
+      dialog .shortrow {
+        padding: 9px 0;
+        border-bottom: 1px solid var(--line);
+        font-size: 13px;
+      }
+      kbd {
+        color: var(--sec);
+        font:
+          12px 'Segoe UI',
+          sans-serif;
+        border-radius: 4px;
+        border: 1px solid var(--border);
+        padding: 2px 6px;
+        background: var(--soft);
+      }
+      #toast {
+        position: fixed;
+        left: 50%;
+        bottom: 50px;
+        transform: translateX(-50%);
+        z-index: 7;
+        background: var(--menu);
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        box-shadow: var(--shade);
+        gap: 10px;
+        padding: 11px 17px;
+        max-width: 90vw;
+        font-size: 13px;
+        overflow-wrap: anywhere;
+      }
+      #toast button {
+        height: 22px;
+        color: var(--blue);
+      }
+      .loading .list {
+        opacity: 0.55;
+        pointer-events: none;
+      }
+      .loading .nav .icon:last-child {
+        color: var(--blue);
+      }
+      .waiting .actions,
+      .waiting .list {
+        pointer-events: none;
+        opacity: 0.65;
+      }
+      .entry.blocked {
+        opacity: 0.52;
+      }
+      .entry.blocked .check {
+        visibility: hidden;
+      }
+      .entry.blocked .more {
+        visibility: hidden;
+      }
+      .offline {
+        background: var(--red);
+      }
+      @container column (max-width:620px) {
+        .grid {
+          --grid: 26px minmax(0, 1fr) 76px 131px 25px;
+        }
+        .date {
+          padding-left: 17px !important;
+        }
+        .cols .date {
+          margin-left: 13px;
+        }
+        .actions button:not(.send) {
+          padding: 0 6px;
+        }
+        .entry .date,
+        .entry .size {
+          font-size: 12px;
+        }
+        .fn {
+          gap: 7px;
+        }
+      }
+      @container column (max-width:555px) {
+        .osname {
+          display: none;
+        }
+        .actions button:not(.send) span {
+          display: none;
+        }
+        .actions button:not(.send) {
+          width: 33px;
+          padding: 0;
+        }
+        .grid {
+          --grid: 25px minmax(0, 1fr) 77px 103px 25px;
+        }
+        .entry .date .year {
+          display: none;
+        }
+        .head,
+        .grid,
+        .foot {
+          --g: 13px;
+        }
+        .pane-title {
+          gap: 6px;
+        }
+        .nav {
+          gap: 0;
+        }
+        .path {
+          margin: 0 2px;
+        }
+        .entry {
+          font-size: 13px;
+        }
+      }
+      @container column (max-width:460px) {
+        .grid {
+          --grid: 23px minmax(0, 1fr) 70px 26px;
+        }
+        .date,
+        .hostacct {
+          display: none;
+        }
+        .pane-title .label span {
+          display: none;
+        }
+        .pane-title .label {
+          padding: 0;
+          width: 29px;
+        }
+        .actions .vr {
+          margin: 0 3px;
+        }
+        .actions .send {
+          padding: 0 9px;
+        }
+        .foot {
+          gap: 7px;
+        }
+        .foot .sel {
+          margin-left: auto;
+        }
+        .foot .sizes,
+        .foot .msg {
+          display: none;
+        }
+        .nav .forward {
+          display: none;
+        }
+      }
+      @container column (max-width:370px) {
+        .actions button:not(.send) {
+          width: 29px;
+        }
+        .actions .send {
+          padding: 0 6px;
+          font-size: 12px;
+        }
+        .pane-title {
+          gap: 4px;
+        }
+        .head,
+        .grid,
+        .foot {
+          --g: 9px;
+        }
+        .nav .back {
+          display: none;
+        }
+        .tag {
+          display: none;
+        }
+      }
+      @media (max-height: 815px) {
+        header {
+          min-height: 56px;
+        }
+        .pane-title {
+          height: 47px;
+        }
+        .actions {
+          height: 48px;
+        }
+        .foot {
+          height: 31px;
+        }
+        .qtop {
+          height: 40px;
+        }
+        .job {
+          height: 38px;
+        }
+        .cols {
+          height: 32px;
+        }
+        .qitems {
+          max-height: 96px;
+        }
+      }
+      @media (max-height: 665px) {
+        .qitems {
+          max-height: 44px;
+        }
+        .entry {
+          height: 34px;
+        }
+      }
+      @media (max-width: 1120px) {
+        #app {
+          padding: 10px;
+        }
+        .shell {
+          height: calc(100dvh - 20px);
+        }
+        .job {
+          gap: 14px;
+          grid-template-columns: minmax(150px, 1fr) 126px minmax(120px, 0.88fr) 165px 60px;
+        }
+        .rate {
+          gap: 9px;
+          font-size: 12px;
+        }
+        .rate .tot {
+          display: none;
+        }
+      }
+      @media (max-width: 900px) {
+        .job {
+          grid-template-columns: minmax(110px, 1fr) 113px minmax(113px, 0.8fr) 62px;
+        }
+        .rate {
+          display: none;
+        }
+        .qtop {
+          gap: 3px;
+        }
+        .qtop .summary {
+          display: none;
+        }
+        #app {
+          padding: 0;
+        }
+        .shell {
+          border-radius: 0;
+          height: 100dvh;
+          border: none;
+        }
+        :root {
+          --g: 14px;
+        }
+      }
+      @media (max-width: 725px) {
+        :root {
+          --g: 11px;
+          --btn: 29px;
+        }
+        header {
+          min-height: 50px;
+          gap: 6px !important;
+        }
+        h1 {
+          font-size: 16px;
+        }
+        header .vr,
+        header .fullscreen,
+        .linked .status,
+        header .helps,
+        .tools .vr,
+        .qtop .pauseAll,
+        .qtop .vr {
+          display: none;
+        }
+        .badge {
+          width: 29px;
+          height: 29px;
+        }
+        .views {
+          grid-template-columns: 100%;
+          grid-template-rows: 1fr 1fr;
+        }
+        .pane + .pane {
+          border-left: 0;
+          border-top: 1px solid var(--border);
+        }
+        .pane-title {
+          height: 38px;
+        }
+        .path {
+          height: 31px;
+        }
+        .actions {
+          height: 40px;
+        }
+        .entry {
+          height: 35px;
+        }
+        .cols {
+          height: 27px;
+        }
+        .foot {
+          height: 27px;
+        }
+        .shell {
+          height: max(100dvh, 748px);
+        }
+        .job {
+          grid-template-columns: minmax(80px, 1fr) 97px 60px;
+          gap: 7px;
+          font-size: 12px;
+        }
+        .job .route {
+          display: none;
+        }
+        .qitems {
+          max-height: 78px;
+        }
+        .qtop {
+          height: 37px;
+        }
+        .qtop button {
+          padding: 0 5px;
+        }
+        .qtop .toggle {
+          font-size: 13px;
+        }
+        .qtop .queueIcon {
+          display: none;
+        }
+        .path input,
+        .searchbox input,
+        dialog input {
+          font-size: 16px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * {
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <main id="manager" class="shell" aria-label="文件传输">
+        <header class="flex" id="top"></header>
+        <div class="views">
+          <section class="pane current" id="p0" aria-label="本机"></section>
+          <section class="pane" id="p1" aria-label="目标机"></section>
+        </div>
+        <section class="queue" aria-label="传输队列">
+          <div id="qtop" class="flex qtop"></div>
+          <div id="jobs" class="qitems"></div>
+        </section>
+      </main>
+    </div>
+    <div id="menu" role="menu" hidden class="pop"></div>
+    <dialog id="modal"></dialog>
+    <div id="toast" hidden role="status" class="flex"></div>
+    <script>
+      (() => {
+        'use strict';
+        const $ = (id) => document.getElementById(id);
+        const esc = (s) =>
+          String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+        const paths = {
+          transfer: 'M3 7h17l-4.5-4.5M21 17H4l4.5 4.5M20 7l-4.5 4.5M4 17l4.5-4.5',
+          pc: 'M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM12 18v3m-5 0h10',
+          laptop: 'M4 16V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v11M4 16h16l2 3a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z',
+          terminal:
+            'M4 3h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM12 18v3m-5 0h10M7 8l2.5 2.5L7 13M12 13h4',
+          sun: 'M17 12a5 5 0 1 0-10 0 5 5 0 0 0 10 0zM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
+          moon: 'M21 13a9 9 0 1 1-10-10 8 8 0 0 0 10 10z',
+          keyboard:
+            'M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM6 9h.2M10 9h.2M14 9h.2M18 9h.2M6 12h.2M10 12h.2M14 12h.2M18 12h.2M8 15h8',
+          full: 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5',
+          small: 'M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5',
+          close: 'M6 6l12 12M6 18L18 6',
+          back: 'M20 12H4l7-7M4 12l7 7',
+          forward: 'M4 12h16l-7-7M20 12l-7 7',
+          up: 'M12 20V4l-7 7M12 4l7 7',
+          down: 'M12 4v16l-7-7M12 20l7-7',
+          refresh: 'M21 4v6h-6M3 20v-6h6M4 9a8.5 8.5 0 0 1 14-3l3 4M3 14l3 4a8.5 8.5 0 0 0 14-3',
+          folder: 'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+          add: 'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10.5v6m-3-3h6',
+          trash: 'M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7',
+          bin: 'M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M12 18v-8m-3 3 3-3 3 3',
+          copy: 'M10 9h9a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2zM15 6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5',
+          cut: 'M10 6a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0M10 18a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0M9 8l12 13M9 16 21 3',
+          paste:
+            'M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M8 4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v3H8zM8 12h8m-8 4h5',
+          rename: 'M12 20h9M4 16 16.5 3.5a2.12 2.12 0 0 1 3 0l1 1a2.12 2.12 0 0 1 0 3L8 20l-5 1zM14.5 5.5l4 4',
+          search: 'M17.5 10.5a7 7 0 1 0-14 0 7 7 0 0 0 14 0M16 16l5 5',
+          more: 'M5 12h.1M12 12h.1M19 12h.1',
+          check: 'M4.5 12.5l5 5 10-11',
+          minus: 'M5 12h14',
+          pause: 'M8 5v14m8-14v14',
+          play: 'M6 4l13 8-13 8z',
+          done: 'M22 12a10 10 0 1 0-20 0 10 10 0 0 0 20 0M7.5 12l3 3 6-6',
+          chev: 'M6 9l6 6 6-6',
+          chevup: 'M6 15l6-6 6 6',
+          restore: 'M3 5v6h6M3 11a9 9 0 1 1 2 7',
+          list: 'M8 6h13M8 12h13M8 18h13M3 6h.2M3 12h.2M3 18h.2',
+          info: 'M22 12a10 10 0 1 0-20 0 10 10 0 0 0 20 0M12 16v-4m0-4h.1',
+          locate: 'M8 21h11a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7l-2-3H5a2 2 0 0 0-2 2v6M3 17h10m-4-4 4 4-4 4',
+        };
+        function ico(k, n = 17) {
+          return (
+            '<svg aria-hidden="true" width="' +
+            n +
+            '" height="' +
+            n +
+            '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' +
+            (k === 'more' ? 3.3 : k === 'check' || k === 'pause' ? 2.4 : 1.75) +
+            '" stroke-linecap="round" stroke-linejoin="round"><path d="' +
+            paths[k] +
+            '"/></svg>'
+          );
+        }
+
+        function fileIcon(f) {
+          const svg = '<svg aria-hidden="true" width="21" height="22" viewBox="0 0 24 24">';
+          if (f.dir)
+            return (
+              svg +
+              '<path fill="#db9937" d="M1 5.5A2 2 0 0 1 3 3.5h6.1c1 0 1.4.45 2 1.1L13 6.5h8a2 2 0 0 1 2 2V18H1z"/><rect x="2.4" y="8" width="19.2" height="6" rx="1" fill="#fff1bd"/><rect x="1" y="9" width="22" height="12" rx="2" fill="#ffca57"/><path d="M1 11a2 2 0 0 1 2-2h18a2 2 0 0 1 2 2" fill="#ffda80"/></svg>'
+            );
+          const ext = f.name.split('.').pop().toLowerCase();
+          const type =
+            {
+              __proto__: null,
+              exe: 'app',
+              msi: 'app',
+              md: 'md',
+              xlsx: 'sheet',
+              csv: 'sheet',
+              zip: 'zip',
+              '7z': 'zip',
+              json: 'code',
+              js: 'code',
+              ps1: 'code',
+              png: 'img',
+              jpg: 'img',
+              pdf: 'pdf',
+            }[ext] || 'txt';
+          const [color, symbol] = {
+            zip: ['#9976e8', 'M11 2h2m-4 2h2m0 2h2M9 8h2m0 2h2M9 12h2m-1 2h3v4h-3z'],
+            md: ['#528ae5', 'M6.8 16v-6l2.5 3.5 2.5-3.5v6m4-6v6l-1.6-2m1.6 2 1.6-2'],
+            code: ['#e59746', 'M9 11l-3 3 3 3m6-6 3 3-3 3m-2-7-2 8'],
+            sheet: ['#36ad7f', 'M7 10h10v8H7zM7 14h10m-5-4v8'],
+            img: ['#509dc9', 'M6 17l4-5 3 3 2-2 3 4M15 10h.2'],
+            pdf: ['#ec6a64', 'M7 17c0-2 9-4 10-2s-8-1-6-6c2-2 1 9-3 9l-1-1'],
+            txt: ['#8b9bb1', 'M7.5 10h7m-7 4h9m-9 4h6'],
+            app: ['#498eea', 'M6 9h12m-10-3h.2m2.8 0h.2m-2 6.5h5m-5 3h3'],
+          }[type];
+          if (type === 'app')
+            return (
+              svg +
+              '<rect fill="' +
+              color +
+              '" x="1.5" y="3" width="21" height="18" rx="3"/><path fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" d="M2 9h20M5.5 6h.2m3 0h.2M7 13l2 2-2 2m5 0h4"/></svg>'
+            );
+          return (
+            svg +
+            '<path fill="' +
+            color +
+            '" d="M3.5 3.5a2 2 0 0 1 2-2h8.7l6.3 6.3v12.7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path fill="#fff" opacity=".48" d="M14 1.5v4.3A2.2 2.2 0 0 0 16.2 8h4.3z"/><path stroke="white" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round" fill="none" d="' +
+            symbol +
+            '"/></svg>'
+          );
+        }
+        const btn = (id, key, label, disabled = false, text = '', cls = '', n = 17) =>
+          '<button type="button" data-act="' +
+          id +
+          '" title="' +
+          esc(label) +
+          '" aria-label="' +
+          esc(label) +
+          '" class="' +
+          (text ? '' : 'icon ') +
+          cls +
+          '" ' +
+          (disabled ? 'disabled' : '') +
+          '>' +
+          ico(key, n) +
+          (text ? '<span>' + text + '</span>' : '') +
+          '</button>';
+        const sep = '<span class="vr"></span>';
+        const check = (id, checked, label) =>
+          '<button class="check ' +
+          (checked ? 'on' : '') +
+          '" role="checkbox" aria-label="' +
+          esc(label) +
+          '" aria-checked="' +
+          (checked === 2 ? 'mixed' : !!checked) +
+          '" data-act="' +
+          id +
+          '">' +
+          (checked ? ico(checked === 2 ? 'minus' : 'check', 12) : '') +
+          '</button>';
+
+        let meta,
+          port,
+          requestId = 0,
+          revision = -1,
+          offline = false;
+        const requests = new Map();
+        const names = ['本机', '目标机'];
+        function call(request) {
+          return new Promise((resolve, reject) => {
+            const id = ++requestId;
+            requests.set(id, { resolve, reject });
+            port.postMessage({ id, request });
+          });
+        }
+        function showError(error) {
+          if ($('modal').open) {
+            $('error').textContent = error.message;
+            return;
+          }
+          toast(error.message);
+        }
+        function blocking(task) {
+          if (document.body.classList.contains('waiting')) return;
+          document.body.classList.add('waiting');
+          task()
+            .catch(showError)
+            .finally(() => document.body.classList.remove('waiting'));
+        }
+        function start(event) {
+          if (event.source !== parent || !event.ports[0] || port) return;
+          port = event.ports[0];
+          meta = event.data.meta;
+          dark = event.data.dark;
+          port.onmessage = ({ data: { id, value, error } }) => {
+            const q = requests.get(id);
+            if (!q) return;
+            requests.delete(id);
+            if (error) q.reject(new Error(error));
+            else q.resolve(value);
+          };
+          document.documentElement.classList.toggle('light', !dark);
+          top();
+          for (let i = 0; i < 2; i++) state[i].now = folder(meta[i].start);
+          for (let i = 0; i < 2; i++) {
+            pane(i);
+            navigate(i, state[i].now, 'initial');
+          }
+          poll();
+        }
+        window.addEventListener('message', start);
+        const folder = (path) => ({ path, dir: true, children: [] });
+        const state = names.map(() => ({
+          now: null,
+          history: [],
+          ahead: [],
+          selected: new Set(),
+          anchor: null,
+          trash: { trash: true, dir: true, children: [] },
+          sort: 'name',
+          asc: true,
+          query: '',
+          search: false,
+          seq: 0,
+        }));
+        const chosen = (i) => state[i].now.children.filter((f) => !f.blocked && state[i].selected.has(f.id));
+        const isTrash = (i) => state[i].now === state[i].trash;
+        const path = (i, d = state[i].now) => (d.trash ? names[i] + ' · ' + meta[i].bin : d.path);
+        const slash = (i) => (meta[i].windows ? '\\' : '/');
+        const child = (i, d, name) => d.path + (d.path.endsWith(slash(i)) ? '' : slash(i)) + name;
+        const equal = (i, a, b) => (meta[i].windows ? a.toLowerCase() === b.toLowerCase() : a === b);
+        const sum = (f) => (f.dir ? 0 : f.size);
+        function parts(i) {
+          const d = state[i].now;
+          if (d.trash) return [];
+          const root = d.path.slice(0, meta[i].windows ? 3 : 1);
+          const arr = [{ name: root, ...folder(root) }];
+          for (const name of d.path.slice(root.length).split(slash(i)).filter(Boolean))
+            arr.push({ name, ...folder(child(i, arr.at(-1), name)) });
+          return arr;
+        }
+        const dateText = (time) => {
+          if (!time) return '—';
+          const d = new Date(time),
+            n = (k) => String(k).padStart(2, '0');
+          return (
+            d.getFullYear() + '-' + n(d.getMonth() + 1) + '-' + n(d.getDate()) + ' ' + n(d.getHours()) + ':' + n(d.getMinutes())
+          );
+        };
+        function item(f) {
+          return { name: f.name, dir: f.dir, version: f.version, trashId: f.trashId };
+        }
+        let uid = 0,
+          active = 0,
+          clip = null,
+          drag = null,
+          toastTimer,
+          menuSide = 0,
+          expanded = true,
+          jobs = [],
+          dark = true;
+        const MB = 1048576,
+          KB = 1024;
+        const sizes = (n) =>
+          n < KB
+            ? n + ' B'
+            : n < MB
+              ? +(n / KB).toFixed(1) + ' KB'
+              : n < 1024 * MB
+                ? +(n / MB).toFixed(1) + ' MB'
+                : +(n / (1024 * MB)).toFixed(2) + ' GB';
+        const compareNames = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+        function filtered(i) {
+          const s = state[i];
+          return s.now.children
+            .filter((f) => f.name.toLowerCase().includes(s.query.trim().toLowerCase()))
+            .sort((a, b) => {
+              if (a.dir !== b.dir) return a.dir ? -1 : 1;
+              const val =
+                s.sort === 'size' ? sum(a) - sum(b) : s.sort === 'date' ? a.time - b.time : compareNames.compare(a.name, b.name);
+              return (s.asc ? 1 : -1) * val;
+            });
+        }
+        function toast(msg, undo) {
+          clearTimeout(toastTimer);
+          $('toast').innerHTML =
+            '<span class="plainBlue">' +
+            ico('info', 16) +
+            '</span><span>' +
+            esc(msg) +
+            '</span>' +
+            (undo ? '<button id="undo">撤销</button>' : '');
+          $('toast').hidden = false;
+          if (undo)
+            $('undo').onclick = () => {
+              $('toast').hidden = true;
+              undo();
+            };
+          toastTimer = setTimeout(() => ($('toast').hidden = true), undo ? 6000 : 2750);
+        }
+        function top() {
+          $('top').innerHTML =
+            '<div class="badge">' +
+            ico('transfer', 22) +
+            '</div><h1>文件传输</h1>' +
+            sep +
+            '<div class="flex linked"><i class="dot ' +
+            (offline ? 'offline' : '') +
+            '"></i><span>SFTP<span class="status">' +
+            (offline ? ' · 需重连' : ' 已连接') +
+            '</span></span></div><span class="tag">仅限用户</span><div class="flex tools right">' +
+            btn('help', 'keyboard', '快捷键与操作说明', false, '', 'helps', 19) +
+            btn('theme', dark ? 'sun' : 'moon', dark ? '切换到浅色' : '切换到深色', false, '', '', 18) +
+            btn('max', $('app').classList.contains('max') ? 'small' : 'full', '切换全屏布局', false, '', 'fullscreen', 18) +
+            sep +
+            btn('exit', 'close', '返回 RustDesk 连接', false, '', '', 19) +
+            '</div>';
+        }
+        function crumbs(i) {
+          if (isTrash(i)) return '<span class="sub">' + esc(meta[i].bin) + '</span>';
+          return (
+            '<div class="crumbs">' +
+            parts(i)
+              .map((f, j) => (j > 1 ? slash(i) : '') + '<button data-act="crumb' + j + '">' + esc(f.name) + '</button>')
+              .join('') +
+            '</div>'
+          );
+        }
+        function pane(i) {
+          const s = state[i],
+            trash = isTrash(i),
+            host = $('p' + i),
+            scroll = host.querySelector('.list')?.scrollTop || 0;
+          const label = trash ? '返回文件夹' : '回收站';
+          host.innerHTML =
+            '<div class="head"><div class="flex pane-title"><span class="os">' +
+            ico(i ? 'pc' : 'laptop', 21) +
+            '</span><h2>' +
+            names[i] +
+            '</h2><span class="host trunc" title="' +
+            (i ? 'Windows SSH 登录账户' : '运行 DSH 的 Linux 主机') +
+            '">' +
+            esc(meta[i].account) +
+            '<span class="osname">' +
+            esc(meta[i].os) +
+            '</span></span>' +
+            (s.search
+              ? '<div class="searchbox">' +
+                ico('search', 16) +
+                '<input id="search' +
+                i +
+                '" placeholder="在此目录搜索" aria-label="搜索文件" value="' +
+                esc(s.query) +
+                '">' +
+                btn('search', 'close', '关闭搜索') +
+                '</div>'
+              : '<div class="flex right tools">' +
+                btn('search', 'search', '搜索当前文件夹 (Ctrl+F)') +
+                (!trash ? btn('new', 'add', '新建文件夹 (Ctrl+Shift+N)') : '') +
+                sep +
+                btn('trash', trash ? 'folder' : 'bin', label, false, label, 'label') +
+                '</div>') +
+            '</div>' +
+            '<div class="nav flex">' +
+            btn('back', 'back', '后退 (Alt+←)', !s.history.length, false, 'back') +
+            btn('forward', 'forward', '前进 (Alt+→)', !s.ahead.length, false, 'forward') +
+            btn('up', 'up', '上一级 (Alt+↑)', !trash && parts(i).length === 1) +
+            '<div class="path" title="' +
+            esc(path(i)) +
+            '" data-act="editPath">' +
+            crumbs(i) +
+            (!trash ? btn('path', 'copy', '复制文件夹路径', false, '', '', 15) : '') +
+            '</div>' +
+            btn('refresh', 'refresh', '刷新 (F5)') +
+            '</div><div class="flex actions"></div></div>' +
+            '<div class="grid cols"></div><div class="list" tabindex="0" role="region" aria-label="' +
+            names[i] +
+            '文件列表"></div><div class="flex foot"></div><div class="drop" hidden></div>';
+          host.querySelector('.list').scrollTop = 0;
+          list(i);
+          host.querySelector('.list').scrollTop = scroll;
+          const bar = host.querySelector('.crumbs');
+          if (bar) bar.scrollLeft = bar.scrollWidth;
+          if (s.search)
+            $('search' + i).oninput = (e) => {
+              s.query = e.target.value;
+              s.selected.clear();
+              s.anchor = null;
+              list(i);
+            };
+        }
+        function list(i) {
+          const host = $('p' + i),
+            s = state[i],
+            items = filtered(i),
+            sel = chosen(i),
+            n = sel.length,
+            trash = isTrash(i),
+            target = names[1 - i];
+          const fromClip = clip?.side === i && clip?.cut,
+            transferLabel = i ? '取回到本机' : '发送到目标机';
+          const send = btn(
+            'send',
+            i ? 'back' : 'forward',
+            transferLabel + ' · ' + path(1 - i),
+            !n || isTrash(1 - i),
+            transferLabel,
+            'primary send',
+          );
+          host.querySelector('.actions').innerHTML = trash
+            ? btn('restore', 'restore', '还原所选项目', !n, '还原', 'primary') +
+              '<span class="sub" style="margin-left:10px">还原到原来的文件夹</span>'
+            : send +
+              sep +
+              btn('copy', 'copy', '复制 (Ctrl+C)', !n, '复制') +
+              btn('cut', 'cut', '剪切 (Ctrl+X)', !n, '剪切') +
+              btn('paste', 'paste', '粘贴 (Ctrl+V)', !clip, '粘贴') +
+              btn('rename', 'rename', '重命名 (F2)', n !== 1, '重命名') +
+              btn('delete', 'trash', '移到' + names[i] + '回收站 (Del)', !n, '删除', 'warning');
+          const sort = (key, t) =>
+            '<button data-act="sort' +
+            key +
+            '" class="sort' +
+            key +
+            ' ' +
+            (key === 'date' ? 'date ' : '') +
+            (key === s.sort ? 'sorted' : '') +
+            '">' +
+            t +
+            (key === s.sort ? ico(s.asc ? 'up' : 'down', 14) : '') +
+            '</button>';
+          host.querySelector('.cols').innerHTML =
+            check('all', n && n !== items.length ? 2 : n > 0, '全选') +
+            sort('name', '名称') +
+            sort('size', '大小') +
+            sort('date', '修改时间');
+          const body = host.querySelector('.list');
+          const rows = (batch) =>
+            batch
+              .map((f) => {
+                const on = s.selected.has(f.id);
+                return (
+                  '<div class="entry grid' +
+                  (f.blocked ? ' blocked' : '') +
+                  (on ? ' selected' : '') +
+                  (fromClip && clip.files.some((k) => k.version === f.version) ? ' cut' : '') +
+                  '" data-file="' +
+                  f.id +
+                  '" draggable="false" tabindex="-1">' +
+                  check('tick', on, '选择 ' + f.name) +
+                  '<span class="fn" title="' +
+                  esc(f.name + (f.blocked ? ' · 不支持链接或特殊文件' : '') + (trash ? ' · 原位置 ' + f.original : '')) +
+                  '">' +
+                  fileIcon(f) +
+                  '<span class="trunc">' +
+                  esc(f.name) +
+                  '</span></span><span class="size">' +
+                  (f.dir ? '—' : sizes(f.size)) +
+                  '</span><span class="date">' +
+                  (f.time ? '<span class="year">' + esc(f.date.slice(0, 5)) + '</span>' + esc(f.date.slice(5)) : '—') +
+                  '</span>' +
+                  btn('more', 'more', f.name + ' 的更多操作', false, '', 'more', 16) +
+                  '</div>'
+                );
+              })
+              .join('');
+          const count = Math.max(150, Math.ceil((body.scrollTop + body.clientHeight) / 32) + 100);
+          let end = count;
+          body.onscroll = () => {
+            if (end >= items.length || body.scrollHeight - body.clientHeight - body.scrollTop > 300) return;
+            body.insertAdjacentHTML('beforeend', rows(items.slice(end, end + 150)));
+            end += 150;
+          };
+          body.innerHTML = items.length
+            ? rows(items.slice(0, count))
+            : '<div class="noitems">' +
+              ico(trash ? 'bin' : s.query ? 'search' : 'folder', 24) +
+              (s.query ? '没有匹配的文件' : trash ? '回收站为空' : '此文件夹为空') +
+              '</div>';
+          host.querySelector('.foot').innerHTML =
+            '<span>' +
+            items.length +
+            ' 个项目</span>' +
+            (n
+              ? '<span class="sel">已选 ' +
+                n +
+                ' 项<span class="sizes">，' +
+                (sel.some((f) => f.dir) ? '含文件夹' : sizes(sel.reduce((v, f) => v + sum(f), 0))) +
+                '</span></span>'
+              : '') +
+            (clip && !trash
+              ? '<button data-act="clearClip" class="right plainBlue trunc" title="清空剪贴板 (Esc)">' +
+                ico(clip.cut ? 'cut' : 'copy', 14) +
+                names[clip.side] +
+                ' · ' +
+                clip.files.length +
+                ' 项待粘贴 ' +
+                ico('close', 13) +
+                '</button>'
+              : ' <span class="msg right trunc">' +
+                (s.skipped ? '已略过 ' + s.skipped + ' 项' : trash ? esc(meta[i].bin) : '') +
+                '</span>');
+        }
+        function update() {
+          list(0);
+          list(1);
+        }
+
+        async function navigate(i, to, via = 'open') {
+          const s = state[i],
+            host = $('p' + i);
+          if (!to) return;
+          const old = s.now,
+            seq = ++s.seq,
+            refresh = via === 'refresh';
+          host.classList.add('loading');
+          try {
+            const result = await call({ op: 'list', side: i, path: to.path, trash: !!to.trash });
+            if (s.seq !== seq) return;
+            if (!refresh && via !== 'initial') {
+              if (via === 'back') {
+                s.history.pop();
+                s.ahead.push(old);
+              } else {
+                s.history.push(old);
+                if (via === 'forward') s.ahead.pop();
+                else s.ahead = [];
+              }
+              if (s.history.length > 100) s.history.shift();
+            }
+            s.now = to.trash ? s.trash : folder(result.path);
+            s.now.children = result.entries.map((f) => ({ ...f, id: ++uid, date: dateText(f.time) }));
+            s.skipped = result.skipped;
+            s.anchor = null;
+            if (!refresh) {
+              s.selected.clear();
+              s.query = '';
+              s.search = false;
+            } else {
+              const previous = new Set(old.children.filter((f) => s.selected.has(f.id)).map((f) => f.version));
+              s.selected = new Set(s.now.children.filter((f) => previous.has(f.version)).map((f) => f.id));
+            }
+            if (refresh) {
+              list(i);
+            } else {
+              pane(i);
+              if (state[1 - i].now) list(1 - i);
+              host.querySelector('.list').scrollTop = 0;
+            }
+            return true;
+          } catch (e) {
+            if (s.seq !== seq) return;
+            if (via === 'initial' && to.path !== meta[i].home) {
+              toast(names[i] + '工作目录不可用，改为打开用户目录。');
+              return navigate(i, folder(meta[i].home), 'initial');
+            }
+            if (via === 'initial') host.querySelector('.list').innerHTML = '<div class="noitems">' + esc(e.message) + '</div>';
+            else showError(e);
+          } finally {
+            if (seq === s.seq) host.classList.remove('loading');
+          }
+        }
+        const refresh = (i) => navigate(i, state[i].now, 'refresh');
+        function editPath(i) {
+          const host = $('p' + i).querySelector('.path');
+          if (isTrash(i) || host.querySelector('input')) return;
+          host.innerHTML = '<input aria-label="输入绝对路径" value="' + esc(path(i)) + '">';
+          const input = host.firstChild;
+          input.focus();
+          input.select();
+          input.onblur = () => {
+            if (host.isConnected) {
+              host.innerHTML = crumbs(i) + btn('path', 'copy', '复制文件夹路径', false, '', '', 15);
+              const bar = host.querySelector('.crumbs');
+              if (bar) bar.scrollLeft = bar.scrollWidth;
+            }
+          };
+          input.onkeydown = (e) => {
+            if (e.key === 'Escape') input.blur();
+            if (e.key !== 'Enter' || e.isComposing) return;
+            const value = input.value;
+            input.blur();
+            navigate(i, folder(value));
+          };
+        }
+        function select(i, f, multi = false, range = false) {
+          if (f.blocked) return toast('不支持链接、特殊文件或无权访问的项目。');
+          const s = state[i];
+          if (range && s.anchor) {
+            const files = filtered(i),
+              a = files.findIndex((x) => x.id === s.anchor),
+              b = files.indexOf(f);
+            if (a >= 0) {
+              if (!multi) s.selected.clear();
+              files.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((x) => s.selected.add(x.id));
+              list(i);
+              return;
+            }
+          }
+          if (!multi) s.selected.clear();
+          if (s.selected.has(f.id)) s.selected.delete(f.id);
+          else s.selected.add(f.id);
+          s.anchor = f.id;
+          list(i);
+        }
+
+        function question(title, body, ok, callback, { danger = false, input, selectName = false, cancel = '取消' } = {}) {
+          const m = $('modal');
+          m.innerHTML =
+            '<div class="between"><h2>' +
+            esc(title) +
+            '</h2>' +
+            btn('dismiss', 'close', '关闭') +
+            '</div>' +
+            (body ? '<p>' + body + '</p>' : '') +
+            (input === undefined
+              ? ''
+              : '<input id="answer" aria-label="名称" autocomplete="off" value="' + esc(input) + '" maxlength="255">') +
+            '<div class="error" id="error" role="alert"></div><footer>' +
+            (cancel ? '<button class="line" id="no">' + esc(cancel) + '</button>' : '') +
+            '<button class="primary ' +
+            (danger ? 'danger' : '') +
+            '" id="yes">' +
+            esc(ok) +
+            '</button></footer>';
+          m.querySelector('[data-act=dismiss]').onclick = () => m.close();
+          if ($('no')) $('no').onclick = () => m.close();
+          $('yes').onclick = () => {
+            const err = callback?.($('answer')?.value);
+            if (typeof err === 'string') $('error').textContent = err;
+            else m.close();
+          };
+          m.showModal();
+          if ($('answer')) {
+            const a = $('answer');
+            a.focus();
+            a.setSelectionRange(0, selectName && a.value.lastIndexOf('.') > 0 ? a.value.lastIndexOf('.') : a.value.length);
+            a.onkeydown = (e) => {
+              if (e.key === 'Enter' && !e.isComposing) $('yes').click();
+            };
+          } else (danger ? $('no') : $('yes')).focus();
+        }
+        function showHelp() {
+          const lines = [
+            ['打开文件夹', '双击 / Enter'],
+            ['多选或连续选择', 'Ctrl / Shift + 单击'],
+            ['全选', 'Ctrl + A'],
+            ['复制、剪切、粘贴', 'Ctrl + C / X / V'],
+            ['新建文件夹', 'Ctrl + Shift + N'],
+            ['重命名、移入回收站', 'F2 / Delete'],
+            ['输入路径、搜索', 'Ctrl + L / F'],
+            ['复制到另一栏', '拖动文件'],
+            ['移动到另一栏', 'Shift + 拖动'],
+            ['清空剪贴板', 'Esc'],
+          ];
+          question(
+            '快捷键与操作',
+            lines.map((t) => '<span class="shortrow between"><span>' + t[0] + '</span><kbd>' + t[1] + '</kbd></span>').join('') +
+              '<br><span class="sub">仅供用户操作。左栏为运行 DSH 的主机，右栏使用 SSH 账户。关闭面板后传输继续，断开连接会中断传输。Windows 使用账户目录内的 DSH 专用回收站。</span>',
+            '知道了',
+            null,
+            { cancel: '' },
+          );
+        }
+        function suggest(i, d, name, folder, reserved = []) {
+          const full = folder ? -1 : name.lastIndexOf('.'),
+            s = full < 1 ? name : name.slice(0, full),
+            ext = full < 1 ? '' : name.slice(full);
+          let n = 1,
+            result = name;
+          while (d.children.concat(reserved).some((f) => equal(i, f.name, result))) result = s + ' (' + n++ + ')' + ext;
+          return result;
+        }
+
+        function rename(i, create) {
+          const s = state[i],
+            f = chosen(i)[0],
+            base = path(i);
+          if (isTrash(i) || (!create && (!f || s.selected.size !== 1))) return;
+          question(
+            create ? '新建文件夹' : '重命名',
+            esc(base),
+            create ? '创建' : '保存',
+            (name) => {
+              if (!name.trim() || name.includes('/') || name.includes('\\')) return '请输入有效的名称';
+              if (!create && name === f.name) return;
+              if (s.now.children.some((x) => equal(i, x.name, name))) return '已存在同名项目';
+              blocking(async () => {
+                await call({ op: create ? 'mkdir' : 'rename', side: i, path: base, items: create ? [] : [item(f)], name });
+                if (await refresh(i)) {
+                  const record = s.now.children.find((g) => g.name === name);
+                  if (record) {
+                    s.query = '';
+                    s.search = false;
+                    pane(i);
+                    select(i, record);
+                    $('p' + i)
+                      .querySelector('.selected')
+                      ?.scrollIntoView({ block: 'nearest' });
+                  }
+                }
+              });
+            },
+            { input: create ? suggest(i, s.now, '新建文件夹', true) : f.name, selectName: !create && !f.dir },
+          );
+        }
+        function restore(i, items) {
+          if (!items.length) return;
+          blocking(async () => {
+            try {
+              await call({ op: 'restore', side: i, items: items.map(item) });
+              toast('已还原 ' + items.length + ' 项到原文件夹');
+            } finally {
+              await refresh(i);
+            }
+          });
+        }
+        function del(i) {
+          const items = chosen(i),
+            base = path(i);
+          if (!items.length || isTrash(i)) return;
+          const label =
+            items.length > 1
+              ? '选中的 ' +
+                items.length +
+                ' 项（' +
+                esc(
+                  items
+                    .slice(0, 3)
+                    .map((f) => f.name)
+                    .join('、'),
+                ) +
+                (items.length > 3 ? ' 等' : '') +
+                '）'
+              : '“' + esc(items[0].name) + '”';
+          question(
+            '移到' + names[i] + '回收站？',
+            '将' +
+              label +
+              '移到 ' +
+              esc(meta[i].account) +
+              ' 的' +
+              esc(meta[i].bin) +
+              '。<br>原位置：' +
+              esc(base) +
+              '<br>可在' +
+              names[i] +
+              '栏中还原。',
+            '移入回收站',
+            () => {
+              blocking(async () => {
+                try {
+                  await call({ op: 'recycle', side: i, path: base, items: items.map(item) });
+                  if (clip?.side === i) clip = null;
+                  toast('已移到' + names[i] + '回收站');
+                } finally {
+                  await refresh(i);
+                  list(1 - i);
+                }
+              });
+            },
+            { danger: true },
+          );
+        }
+        function transfer(from, items, parent, to, move = false) {
+          if (!items.length || isTrash(to) || parent.trash) return;
+          const dst = state[to].now,
+            same = to === from;
+          if (move && same && dst.path === parent.path) {
+            clip = null;
+            update();
+            return toast('已在当前文件夹内');
+          }
+          const reserved = jobs.filter((j) => !j.done && j.to === to && j.dst === dst.path);
+          const planned = items.map((f) => {
+            const as = suggest(to, dst, f.name, f.dir, reserved);
+            reserved.push({ name: as });
+            return { ...item(f), as };
+          });
+          function submit() {
+            blocking(async () => {
+              const result = await call({
+                op: 'transfer',
+                side: from,
+                path: parent.path,
+                items: planned,
+                to,
+                destination: dst.path,
+                move,
+              });
+              if (move) clip = null;
+              expanded = true;
+              showQueue(result);
+              update();
+              $('jobs').scrollTop = 0;
+              toast('已加入传输队列 · ' + planned.length + ' 项');
+            });
+          }
+          const clashes = planned.filter((k) => k.as !== k.name);
+          if (clashes.length || (move && !same)) {
+            const desc =
+              (clashes.length
+                ? '有 ' +
+                  clashes.length +
+                  ' 项同名。保留两份，新文件将命名为 “' +
+                  esc(clashes[0].as) +
+                  '”' +
+                  (clashes.length > 1 ? ' 等' : '') +
+                  '。<br>'
+                : '') +
+              (move && !same
+                ? '将 ' +
+                  items.length +
+                  ' 项移动至 ' +
+                  esc(dst.path) +
+                  '。回读校验成功后，源文件才会移到' +
+                  names[from] +
+                  '回收站。'
+                : '');
+            question(move ? '确认移动' : '目标文件夹存在同名项目', desc, move ? '确认移动' : '保留两份', submit);
+          } else submit();
+        }
+
+        const captions = {
+          queued: '排队中',
+          scanning: '扫描中',
+          verifying: '校验中',
+          recycling: '移入回收站',
+          failed: '失败 · 查看原因',
+          cancelled: '已取消',
+          done: '已完成',
+        };
+        function renderQueue() {
+          const live = jobs.filter((j) => !j.done),
+            busy = live.filter((j) => !j.paused);
+          $('qtop').innerHTML =
+            '<button class="toggle" data-act="expand" aria-expanded="' +
+            expanded +
+            '">' +
+            ico(expanded ? 'chev' : 'chevup', 16) +
+            '传输队列<span class="count">' +
+            jobs.length +
+            '</span></button><span class="sub small summary">' +
+            (offline
+              ? '面板连接中断'
+              : busy.length
+                ? busy.length + ' 项待完成'
+                : live.length
+                  ? '已暂停'
+                  : jobs.some((j) => j.state === 'failed')
+                    ? '有传输失败'
+                    : jobs.length
+                      ? '已结束'
+                      : '') +
+            '</span>' +
+            '<span class="right"></span>' +
+            btn(
+              'allpause',
+              busy.length ? 'pause' : 'play',
+              busy.length ? '全部暂停' : '全部继续',
+              !live.length,
+              busy.length ? '全部暂停' : '全部继续',
+              'pauseAll',
+              14,
+            ) +
+            sep +
+            '<button data-act="clear" ' +
+            (jobs.length === live.length ? 'disabled' : '') +
+            '>清除已结束</button>';
+          $('jobs').hidden = !expanded;
+          $('jobs').innerHTML =
+            jobs
+              .map((j) => {
+                const title = names[j.from] + ' ' + j.parent + ' → ' + names[j.to] + ' ' + j.dst;
+                const pct = Math.min(100, Math.floor((100 * j.bytes) / (j.total || 1)));
+                const progress =
+                  j.state === 'done'
+                    ? '<span class="flex green">' + ico('done', 16) + '已完成</span>'
+                    : j.error
+                      ? '<button data-act="reason" class="warning" style="color:var(--red);justify-self:start">' +
+                        ico('info', 16) +
+                        captions[j.state] +
+                        '</button>'
+                      : !j.paused && j.state !== 'running'
+                        ? '<span class="sub">' + captions[j.state] + '</span>'
+                        : '<span class="flex progress"><span class="track"><div style="width:' +
+                          pct +
+                          '%"></div></span><span class="pct">' +
+                          pct +
+                          '%</span></span>';
+                return (
+                  '<div class="job" id="j' +
+                  j.id +
+                  '" title="' +
+                  esc(title) +
+                  '"><span class="fn">' +
+                  fileIcon(j) +
+                  '<span class="trunc">' +
+                  esc(j.name) +
+                  '</span></span>' +
+                  '<span class="flex route">' +
+                  names[j.from] +
+                  '<span class="' +
+                  (j.done ? '' : 'plainBlue') +
+                  '">' +
+                  ico('forward', 16) +
+                  '</span>' +
+                  names[j.to] +
+                  (j.move ? ' · 移动' : '') +
+                  '</span>' +
+                  progress +
+                  '<span class="rate">' +
+                  (j.done
+                    ? j.total
+                      ? sizes(j.total)
+                      : ''
+                    : '<span>' +
+                      sizes(j.bytes) +
+                      '<span class="tot"> / ' +
+                      sizes(j.total) +
+                      '</span></span><b>' +
+                      (j.paused ? '已暂停' : j.speed ? sizes(j.speed) + '/s' : '') +
+                      '</b>') +
+                  '</span>' +
+                  '<span class="flex jtools">' +
+                  (j.done
+                    ? btn('locate', 'locate', '打开目标文件夹')
+                    : btn('pause', j.paused ? 'play' : 'pause', j.paused ? '继续' : '暂停', j.state === 'recycling') +
+                      btn('cancel', 'close', '取消传输', j.state === 'recycling')) +
+                  '</span></div>'
+                );
+              })
+              .join('') || '<div class="noitems" style="min-height:44px;height:44px">暂无传输任务</div>';
+        }
+        function showQueue(result) {
+          if (result.revision < revision) return;
+          const time = performance.now(),
+            prior = new Map(jobs.map((j) => [j.id, j]));
+          const reload = new Set();
+          jobs = result.jobs.reverse();
+          for (const j of jobs) {
+            const old = prior.get(j.id);
+            j.at = time;
+            if (old && time > old.at && j.bytes > old.bytes)
+              j.speed = Math.round((1000 * (j.bytes - old.bytes)) / (time - old.at));
+            if (j.done && old && !old.done) {
+              if (state[j.to].now.path === j.dst) reload.add(j.to);
+              if (j.move && (isTrash(j.from) || state[j.from].now.path === j.parent)) reload.add(j.from);
+              if (j.error) toast(j.error);
+            }
+          }
+          revision = result.revision;
+          renderQueue();
+          for (const i of reload) void refresh(i);
+        }
+        async function poll() {
+          try {
+            const result = await call({ op: 'status' });
+            if (offline) {
+              offline = false;
+              top();
+            }
+            showQueue(result);
+          } catch (e) {
+            if (!offline) {
+              offline = true;
+              top();
+              toast(e.message);
+              renderQueue();
+            }
+          }
+          setTimeout(poll, offline ? 6000 : jobs.some((j) => !j.done) ? 650 : 4000);
+        }
+        function task(id, job) {
+          if (id === 'expand') {
+            expanded = !expanded;
+            return renderQueue();
+          }
+          if (id === 'reason' && job)
+            return question('传输详情', esc(job.name) + '<br>' + esc(job.error), '知道了', null, { cancel: '' });
+          if (id === 'locate' && job) {
+            const i = job.to;
+            focusPane(i);
+            return navigate(i, folder(job.dst)).then((ok) => {
+              if (!ok) return;
+              const f = state[i].now.children.find((x) => x.name === job.name);
+              if (f) {
+                select(i, f);
+                $('p' + i)
+                  .querySelector('.entry.selected')
+                  ?.scrollIntoView({ block: 'nearest' });
+              }
+            });
+          }
+          const command =
+            id === 'pause'
+              ? job.paused
+                ? 'resume'
+                : 'pause'
+              : id === 'allpause'
+                ? jobs.some((j) => !j.done && !j.paused)
+                  ? 'pause'
+                  : 'resume'
+                : id;
+          call({ op: 'control', command, job: job?.id || 'all' })
+            .then(showQueue)
+            .catch(showError);
+        }
+        function menu(i, f, x, y) {
+          const s = state[i];
+          if (f?.blocked) return;
+          if (f && !s.selected.has(f.id)) select(i, f);
+          if (!f) {
+            s.selected.clear();
+            list(i);
+          }
+          const n = chosen(i).length,
+            m = $('menu'),
+            rule = '<div class="rule"></div>';
+          const item = (id, k, label, shortcut = '', disabled = false, cls = '') =>
+            '<button role="menuitem" data-act="' +
+            id +
+            '" class="' +
+            cls +
+            '" ' +
+            (disabled ? 'disabled' : '') +
+            '>' +
+            ico(k, 16) +
+            label +
+            '<span class="sub">' +
+            shortcut +
+            '</span></button>';
+          menuSide = i;
+          m.innerHTML = isTrash(i)
+            ? item('restore', 'restore', '还原', '', !n)
+            : !f
+              ? item('new', 'add', '新建文件夹', 'Ctrl+Shift+N') +
+                item('paste', 'paste', '粘贴', 'Ctrl+V', !clip) +
+                rule +
+                item('refresh', 'refresh', '刷新', 'F5') +
+                item('path', 'copy', '复制当前路径')
+              : (f.dir && n === 1 ? item('open', 'folder', '打开', 'Enter') : '') +
+                item('send', i ? 'back' : 'forward', i ? '取回到本机' : '发送到目标机', '', isTrash(1 - i), 'plainBlue') +
+                rule +
+                item('copy', 'copy', '复制', 'Ctrl+C') +
+                item('cut', 'cut', '剪切', 'Ctrl+X') +
+                item('paste', 'paste', '粘贴', 'Ctrl+V', !clip) +
+                item('rename', 'rename', '重命名', 'F2', n !== 1) +
+                rule +
+                item('delete', 'trash', '移到回收站', 'Del', false, 'warning');
+          m.hidden = false;
+          m.style.left = Math.max(6, Math.min(x, innerWidth - m.offsetWidth - 9)) + 'px';
+          m.style.top = Math.max(6, Math.min(y, innerHeight - m.offsetHeight - 9)) + 'px';
+        }
+        function act(i, id) {
+          const s = state[i],
+            files = chosen(i),
+            one = files[0],
+            trash = isTrash(i);
+          if (trash && ['send', 'copy', 'cut', 'paste', 'new', 'rename', 'delete', 'path', 'open'].includes(id)) return;
+          switch (id) {
+            case 'help':
+              return showHelp();
+            case 'theme':
+              dark = !dark;
+              document.documentElement.classList.toggle('light', !dark);
+              return top();
+            case 'max':
+              $('app').classList.toggle('max');
+              return top();
+            case 'exit':
+              port.postMessage({ request: { op: 'exit' } });
+              return;
+            case 'search':
+              s.search = !s.search;
+              s.query = '';
+              pane(i);
+              if (s.search) $('search' + i).focus();
+              return;
+            case 'new':
+            case 'rename':
+              return rename(i, id === 'new');
+            case 'trash':
+              if (trash && s.history.length) return act(i, 'back');
+              return navigate(i, trash ? folder(meta[i].home) : s.trash);
+            case 'restore':
+              return restore(i, files);
+            case 'forward':
+              if (s.ahead.length) navigate(i, s.ahead.at(-1), 'forward');
+              return;
+            case 'back':
+              if (s.history.length) navigate(i, s.history.at(-1), 'back');
+              return;
+            case 'up':
+              if (trash) return act(i, 'trash');
+              return navigate(i, parts(i).at(-2));
+            case 'refresh':
+              return refresh(i);
+            case 'path':
+              return call({ op: 'clipboard', path: path(i) })
+                .then(() => toast('已复制路径'))
+                .catch(() => editPath(i));
+            case 'editPath':
+              return editPath(i);
+            case 'open':
+              if (one && files.length === 1) {
+                if (one.dir) navigate(i, folder(child(i, s.now, one.name)));
+                else toast('请选中后点击传输，或拖动到另一栏');
+              }
+              return;
+            case 'all': {
+              const all = filtered(i).filter((f) => !f.blocked);
+              s.selected = new Set(s.selected.size === all.length ? [] : all.map((f) => f.id));
+              return list(i);
+            }
+            case 'send':
+              return transfer(i, files, s.now, 1 - i);
+            case 'copy':
+            case 'cut':
+              if (files.length) {
+                clip = { side: i, files, parent: s.now, cut: id === 'cut' };
+                update();
+                toast((id === 'cut' ? '已剪切 ' : '已复制 ') + files.length + ' 项，请到目标文件夹粘贴');
+              }
+              return;
+            case 'clearClip':
+              clip = null;
+              return update();
+            case 'paste':
+              if (clip) return transfer(clip.side, clip.files, clip.parent, i, clip.cut);
+              return;
+            case 'delete':
+              return del(i);
+          }
+          if (id.startsWith('crumb')) return navigate(i, parts(i)[Number(id.slice(5))]);
+          if (id.startsWith('sort')) {
+            const k = id.slice(4);
+            s.asc = s.sort === k ? !s.asc : k === 'name';
+            s.sort = k;
+            list(i);
+          }
+        }
+        let lastClick = {};
+        function focusPane(i) {
+          active = i;
+          for (const index of [0, 1]) $('p' + index).classList.toggle('current', index === i);
+        }
+        for (let i = 0; i < 2; i++) {
+          const host = $('p' + i),
+            s = state[i];
+          const hit = (e) => s.now.children.find((f) => f.id === Number(e.target.closest('[data-file]')?.dataset.file));
+          host.onpointerdown = () => focusPane(i);
+          host.onfocusin = () => focusPane(i);
+          host.onclick = (e) => {
+            const f = hit(e),
+              el = e.target.closest('[data-act]'),
+              id = el?.dataset.act;
+            if (e.target.closest('input')) return;
+            if (f?.blocked) return toast('不支持链接、特殊文件或无权访问的项目。');
+            if (id === 'more') {
+              const r = el.getBoundingClientRect();
+              return menu(i, f, r.right - 221, r.bottom + 4);
+            }
+            if (id === 'tick') return select(i, f, true, e.shiftKey);
+            if (id) return act(i, id);
+            if (f) {
+              const double =
+                lastClick.id === f.id && performance.now() - lastClick.time < 440 && !e.ctrlKey && !e.shiftKey && !e.metaKey;
+              lastClick = double ? {} : { id: f.id, time: performance.now() };
+              if (double) return act(i, 'open');
+              select(i, f, e.ctrlKey || e.metaKey, e.shiftKey);
+            } else if (e.target.closest('.list')) {
+              s.selected.clear();
+              s.anchor = null;
+              list(i);
+            }
+          };
+          host.oncontextmenu = (e) => {
+            if (!e.target.closest('.list')) return;
+            e.preventDefault();
+            focusPane(i);
+            menu(i, hit(e), e.clientX, e.clientY);
+          };
+          // Pointer capture keeps drag/drop inside the sandbox, without placing
+          // machine paths or file contents on the browser drag clipboard.
+          host.addEventListener('pointerdown', (e) => {
+            const f = hit(e);
+            if (!f || f.blocked || isTrash(i) || e.button !== 0 || e.pointerType === 'touch' || e.target.closest('button'))
+              return;
+            drag = {
+              i,
+              files: s.selected.has(f.id) ? chosen(i) : [f],
+              parent: s.now,
+              x: e.clientX,
+              y: e.clientY,
+              id: e.pointerId,
+            };
+          });
+        }
+        function endDrag() {
+          drag = null;
+          document.querySelectorAll('.drop').forEach((d) => (d.hidden = true));
+          document.body.style.cursor = '';
+        }
+        document.addEventListener('pointermove', (e) => {
+          if (!drag || e.pointerId !== drag.id) return;
+          if (!(e.buttons & 1)) return endDrag();
+          if (!drag.moving) {
+            if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
+            drag.moving = true;
+            document.body.setPointerCapture(e.pointerId);
+          }
+          const i = 1 - drag.i,
+            host = $('p' + i),
+            d = host.querySelector('.drop');
+          const allowed = host.contains(document.elementFromPoint(e.clientX, e.clientY)) && !isTrash(i);
+          d.hidden = !allowed;
+          document.body.style.cursor = allowed ? (e.shiftKey ? 'move' : 'copy') : 'grabbing';
+          if (allowed)
+            d.innerHTML =
+              ico(i ? 'forward' : 'back', 26) +
+              '<strong>' +
+              (e.shiftKey ? '移动' : '复制') +
+              ' ' +
+              drag.files.length +
+              ' 项到' +
+              names[i] +
+              '</strong><div>' +
+              esc(path(i)) +
+              '</div>';
+        });
+        document.addEventListener('pointerup', (e) => {
+          if (!drag || drag.id !== e.pointerId) return;
+          const i = 1 - drag.i;
+          if (drag.moving && !isTrash(i) && $('p' + i).contains(document.elementFromPoint(e.clientX, e.clientY)))
+            transfer(drag.i, drag.files, drag.parent, i, e.shiftKey);
+          endDrag();
+        });
+        window.addEventListener('blur', endDrag);
+        document.addEventListener('pointercancel', endDrag);
+        document.addEventListener('dragover', (e) => {
+          if (!drag) e.preventDefault();
+        });
+        document.addEventListener('drop', (e) => {
+          e.preventDefault();
+          if (e.dataTransfer.files.length) toast('请从面板的另一栏拖动文件');
+        });
+        for (const bar of ['top', 'menu', 'jobs', 'qtop']) {
+          $(bar).onclick = (e) => {
+            const el = e.target.closest('button[data-act]');
+            if (!el) return;
+            $('menu').hidden = true;
+            if (bar === 'jobs' || bar === 'qtop')
+              return task(
+                el.dataset.act,
+                jobs.find((j) => 'j' + j.id === el.closest('.job')?.id),
+              );
+            act(bar === 'menu' ? menuSide : active, el.dataset.act);
+          };
+        }
+        document.addEventListener(
+          'pointerdown',
+          (e) => {
+            if (!e.target.closest('#menu')) $('menu').hidden = true;
+          },
+          true,
+        );
+        window.addEventListener('resize', () => ($('menu').hidden = true));
+        document.addEventListener(
+          'scroll',
+          (e) => {
+            if (e.target !== $('menu')) $('menu').hidden = true;
+          },
+          true,
+        );
+        document.addEventListener('keydown', (e) => {
+          if ($('modal').open || $('manager').hidden || e.isComposing) return;
+          const key = e.key.toLowerCase(),
+            i = active,
+            s = state[i];
+          if (e.target.closest('input')) {
+            if (key === 'escape' && e.target.closest('.searchbox')) act(i, 'search');
+            return;
+          }
+          if (!$('menu').hidden) {
+            if (key === 'escape') {
+              $('menu').hidden = true;
+              return;
+            }
+            if (key === 'arrowup' || key === 'arrowdown') {
+              e.preventDefault();
+              const arr = [...$('menu').querySelectorAll('button:not(:disabled)')];
+              arr[(arr.indexOf(document.activeElement) + (key === 'arrowup' ? -1 : 1) + arr.length) % arr.length]?.focus();
+              return;
+            }
+            if (key === 'enter') return;
+            $('menu').hidden = true;
+          }
+          if ((key === 'enter' || key === ' ') && e.target.closest('button')) return;
+          let id;
+          if (e.ctrlKey || e.metaKey) {
+            if (key === 'a') {
+              e.preventDefault();
+              s.selected = new Set(filtered(i).map((f) => f.id));
+              return list(i);
+            }
+            id = { c: 'copy', x: 'cut', v: 'paste', l: 'editPath', f: 'search', n: e.shiftKey ? 'new' : null }[key];
+          } else if (e.altKey) id = { arrowup: 'up', arrowleft: 'back', arrowright: 'forward' }[key];
+          else if (key === 'escape') {
+            if (drag) return endDrag();
+            if (clip) act(i, 'clearClip');
+            else if (s.search) act(i, 'search');
+            else {
+              s.selected.clear();
+              list(i);
+            }
+            return;
+          } else if (key === 'arrowup' || key === 'arrowdown') {
+            e.preventDefault();
+            const arr = filtered(i),
+              index = arr.findIndex((f) => s.selected.has(f.id));
+            const next = arr[Math.min(arr.length - 1, Math.max(0, index + (key === 'arrowup' ? -1 : 1)))];
+            if (next) {
+              select(i, next);
+              $('p' + i)
+                .querySelector('.entry.selected')
+                ?.scrollIntoView({ block: 'nearest' });
+            }
+            return;
+          } else id = { delete: 'delete', f2: 'rename', enter: 'open', f5: 'refresh', backspace: 'up', '?': 'help' }[key];
+          if (id) {
+            e.preventDefault();
+            act(i, id);
+          }
+        });
+      })();
+    </script>
+  </body>
+</html>

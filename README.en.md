@@ -2,7 +2,13 @@
 
 [中文](README.md) · [Setup guide](docs/setup.md) · [Windows helper](docs/windows.md) · [Changes](CHANGELOG.md)
 
-Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.3-beta.15`** is experimental. Install this version from source. The older GitHub Release has a different interface.
+Build on Linux and run software tests on a dedicated Windows PC or VM from DeepSeek Harness. Chats in the same DSH workspace share a connection, including tool-enabled side chats. **Source version `0.2.3-beta.16`** is experimental. Install this version from source. The older GitHub Release has a different interface.
+
+## Manual file transfers
+
+Open **RustDesk 连接 → 文件传输** on a connected host. The left pane browses the machine running DSH, starting at the workspace. The right pane uses the pinned SSH account on Windows, even when the desktop helper runs under another account. This operator-only interface adds no model tools and requires no desktop pairing.
+
+Drag files or directories to copy them. Shift-drag or cut and paste to move. Cross-machine moves reread the destination and verify SHA-256 before recycling the source. Linux uses the home trash. Windows uses a dedicated per-account `.dsh-file-trash` folder with restore in the panel, separate from Explorer's Recycle Bin. Cross-volume failures preserve the source. Reopen the panel in the same chat to manage transfers. Disconnecting or changing access or channels invalidates the panel.
 
 ## Choose a runtime
 

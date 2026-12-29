@@ -277,6 +277,14 @@ test('real DSH defineTool, route header and no remote tools before attachment',
       method: 'POST', headers, body: JSON.stringify({ action: 'list' })
     }))
     assert.equal((await call({})).status, 403)
+    const panel=extra=>route.fetch(new Request('http://localhost/api/rustdesk-use',{
+      method:'POST',headers:{'content-type':'application/json','x-dsh-rustdesk-use':'1',...extra},
+      body:JSON.stringify({action:'fileOpen'})
+    }))
+    assert.equal((await panel({'sec-fetch-site':'same-origin'})).status,403)
+    assert.equal((await panel({'sec-fetch-site':'cross-site','x-dsh-file-panel':'1'})).status,403)
+    assert.equal((await panel({'x-dsh-file-panel':'1'})).status,403)
+    assert.equal((await (await panel({'sec-fetch-site':'same-origin','x-dsh-file-panel':'1'})).json()).ok,false)
     assert.equal((await route.fetch(new Request('http://localhost/api/rustdesk-use?desktopKit=bad'))).status,404)
     assert.equal((await (await call({ 'content-type': 'application/json', 'x-dsh-rustdesk-use': '1' })).json()).ok, true)
     const program = registered.get('vm_cua_run_code')
