@@ -713,7 +713,25 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     assert.equal(unsupported.reason,'unsupported_action')
     assert.match(unsupported.message,/Toggle\.Toggle/)
     assert.equal(unsupported.executed,false)
-    const other=await tree({windowId:ids[1],showDiff:true})
+    // rc.5 can report an external input during the first read of the
+    // second fixture. In that branch the partial tree must be discarded.
+    // Only refresh the observation, never replay input or accept stale IDs.
+    const second={appId,windowId:ids[1],showDiff:true}
+    let other=await call('getAccessibilityTree',second)
+    if (other.reason==='window_activity') {
+      assert.equal(other.state,'blocked')
+      assert.equal(other.executed,false)
+      assert.equal(other.recentActivity,'external-input')
+      assert.equal(other.snapshotId,undefined)
+      assert.equal(other.tree,undefined)
+      await assert.rejects(performOn('invoke','Button',{snapshotId:after.snapshotId}),/快照/)
+      t.diagnostic('Second fixture changed during observation. Checking a fresh tree and its activity notice.')
+      await wait(750)
+      other=await tree(second)
+      assert.equal(other.recentActivity,'external-input')
+    }
+    assert.equal(other.state,'ok',other.message)
+    assert.equal(other.authorization.systemInput,'not_required')
     assert.match(other.tree,/hello world/)
     assert.match(other.tree,/Text "Ready"/)
     assert.match(other.tree,/CheckBox .*"false"/)
