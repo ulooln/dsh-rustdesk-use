@@ -4,7 +4,6 @@ public static class CueTest {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h,int index);
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
-    [DllImport("user32.dll")] static extern bool DestroyCursor(IntPtr cursor);
     static void Require(bool condition, string message) {
         if (!condition) throw new Exception(message);
     }
@@ -14,60 +13,12 @@ public static class CueTest {
             if (b.GetPixel(x,y).A>240) pixels++;
         return pixels;
     }
-    // Neither this guard nor its recovery path may touch the real cursor.
-    sealed class Trace : DshWindow.IPointer {
-        public string log="";
-        public bool valid=true;
-        public bool keep=true;
-        public bool StillMasked() { return keep; }
-        public void Prepare(Point tip,float scale,float press,float tilt) {
-            Require(tip.X==-70 && tip.Y==150 && scale==1.5f && press==1 && tilt==-5,"bad shared frame");
-            log+="prepare ";
-        }
-        public bool Show() { log+=valid ? "draw " : "fallback "; return valid; }
-        public void Dispose() { log+="remove "; }
-    }
-    static void Handoff(string mode,string expected) {
-        var trace=new Trace {valid=mode!="partial",keep=mode!="custom"};
-        var id=Guid.NewGuid().ToString();
-        using (var client=new DshWindow.CursorSession(id))
-        using (var guard=new DshWindow.CursorSession(id))
-        using (var disconnected=new ManualResetEvent(false)) {
-            Exception failure=null;
-            var worker=new Thread(delegate() {
-                try {
-                    guard.Guard(trace,delegate {
-                        if (mode=="cancel") disconnected.Set();
-                        return mode!="invisible";
-                    },delegate(bool show) {
-                        trace.log+=show ? "restore " : "hide ";
-                        return show ? mode!="retry" : mode!="denied";
-                    },()=>!disconnected.WaitOne(0),mode=="timeout" ? 80 : 2500);
-                } catch (Exception e) { failure=e; }
-            });
-            worker.IsBackground=true;
-            worker.Start();
-            bool sent=false;
-            try {
-                Require(client.Begin(),"renderer unavailable");
-                sent=client.Present(new Point(-70,150),1.5f,1,-5);
-                if (mode=="disconnect") disconnected.Set();
-                if (mode=="disconnect" || mode=="timeout" || mode=="custom") Require(worker.Join(1600),"guard leaked");
-            } finally {
-                client.Release(delegate { trace.log+="backup "; return true; });
-            }
-            Require(worker.Join(1600),"guard did not finish");
-            if (failure!=null) throw failure;
-            Require(sent==(mode!="denied" && mode!="invisible" && mode!="cancel" && mode!="partial"),"unexpected first frame result");
-            Require(trace.log.Trim()==expected,mode+" handoff: "+trace.log);
-        }
-    }
     static void CheckVirtualPointer() {
         var track=new DshWindow.PointerTrack();
         var move=new DshWindow.Action {owner="turn",windowId="win",method="mouseMove",x=24,y=30,width=400,height=200};
         track.Start(move,0);
         Require(track.At(5000).tip==new Point(24,30),"idle pointer must stay at the last tip");
-        var click=new DshWindow.Action {owner="turn",windowId="win",method="click",x=344,y=30,width=400,height=200,count=2};
+        var click=new DshWindow.Action {useSystemInput=true,owner="turn",windowId="win",method="click",x=344,y=30,width=400,height=200,count=2};
         track.Start(click,5000);
         Require(track.At(5000).tip.X==24 && track.At(5140).tip.X>24 && track.At(5140).tip.X<344,"discontinuous move");
         Require(track.At(5400).tip.X==344 && track.At(5454).press==1 && track.At(5664).press==1,"double press");
@@ -86,46 +37,28 @@ public static class CueTest {
         foreach(float scale in new [] {1f,1.25f,1.5f,2f}) {
             int r=DshWindow.Cue.Pixels(scale,DshWindow.Cue.Radius);
             using (var b=new Bitmap(2*r,2*r)) {
-                using (var g=Graphics.FromImage(b)) DshWindow.PointerTrack.Paint(g,middle,scale,false);
-                Require(Ink(b)>20 && b.GetPixel(r-8,r).A>0,"virtual cursor must include its arrow and glow");
-                using (var g=Graphics.FromImage(b)) {
-                    g.Clear(Color.Transparent);
-                    DshWindow.PointerTrack.Paint(g,middle,scale,true);
+                foreach(var pose in new [] {middle,track.At(30000)}) {
+                    using (var g=Graphics.FromImage(b)) {
+                        g.Clear(Color.Transparent);
+                        DshWindow.PointerTrack.Paint(g,pose,scale);
+                    }
+                    Require(Ink(b)>20 && b.GetPixel(r-8,r).A>0,"both input paths need an arrow and glow");
                 }
-                Require(Ink(b)==0,"native system hold must not paint a second arrow");
             }
         }
     }
     public static void Run() {
         CheckVirtualPointer();
-        foreach (var mode in new [] {"normal","disconnect","timeout","custom"})
-            Handoff(mode,"prepare hide draw remove restore");
-        Handoff("denied","prepare hide remove");
-        Handoff("partial","prepare hide fallback remove restore");
-        Handoff("invisible","prepare remove");
-        Handoff("cancel","prepare remove");
-        Handoff("retry","prepare hide draw remove restore restore restore restore backup");
-        IntPtr blank=DshWindow.CursorMask.Blank();
-        try {
-            Require(DshWindow.CursorMask.Transparent(blank),"transparent shape check");
-            Require(!DshWindow.CursorMask.Transparent(Cursors.Arrow.Handle),"visible arrow classified as transparent");
-        } finally { if (blank!=IntPtr.Zero) DestroyCursor(blank); }
-        Require(DshWindow.Cue.Travel(0,0,1)==0 && DshWindow.Cue.Travel(5,0,1)>0 &&
-            DshWindow.Cue.Travel(4,0,1)==DshWindow.Cue.Travel(8,0,2),"short motion timing");
-        foreach(string op in new [] {"click","drag","mouseMove","scroll"}) {
-            var mouse=new DshWindow.Action {method=op};
-            int end=DshWindow.Cue.ReleaseMs(mouse);
-            Require(DshWindow.Cue.GlowOpacity(mouse,0)==255 &&
-                DshWindow.Cue.GlowOpacity(mouse,end-20)>0 &&
-                DshWindow.Cue.GlowOpacity(mouse,end)==0,"halo must end before pointer recovery");
-        }
         Require(DshWindow.Cue.DragTilt(Point.Empty,new Point(100,5),1)==9 &&
             DshWindow.Cue.DragTilt(Point.Empty,new Point(-12,5),2)<0,"drag direction");
         var lit=new DshWindow.Presence();
         lit.Hold("first",0);
-        Require(lit.At(0,true)==1 && lit.At(12000,true)==1 && lit.HintAt(12000)==0,"hold between actions");
+        Require(lit.At(0,true)==1 && lit.HintAt(9999)==1,"turn starts at full brightness");
+        Require(lit.HintAt(10500)>0.55 && lit.HintAt(10500)<1,"smooth idle transition");
+        lit.Renew("first",11500);
+        Require(lit.At(12000,true)==1 && lit.HintAt(12000)==0.55,"idle hint remains visible");
         lit.Hold("first",12000);
-        Require(lit.HintAt(13000)==0,"hint replayed on another action");
+        Require(lit.HintAt(13000)==1,"new action should restore brightness");
         lit.Hold("second",13000);
         lit.Release("first");
         Require(lit.At(25000,true)==1,"another session cleared the border");
@@ -138,13 +71,6 @@ public static class CueTest {
         var screen=new Rectangle(-1920,-120,1920,1080);
         var action=new DshWindow.Action { method="click",x=960,y=96,count=1 };
         Require(DshWindow.Cue.HasPointer(action) && DshWindow.Cue.Label(action)=="单击","wrong pointer action");
-        Require(DshWindow.Cue.Press(action,48)==1 && DshWindow.Cue.Press(action,213)==0,"extra click pulse");
-        Require(DshWindow.Cue.Press(action,48+DshWindow.Cue.ReleaseMs(action))==0 &&
-            DshWindow.Cue.Fade(DshWindow.Cue.ReleaseMs(action))==255,"arrow should hand off before glow fades");
-        action.count=2;
-        Require(DshWindow.Cue.Press(action,213)==0,"second click must not be replayed after input");
-        Require(DshWindow.Cue.Fade(0)==255 && DshWindow.Cue.Fade(310)<160 &&
-            DshWindow.Cue.Fade(DshWindow.Cue.FadeMs)==0,"fade timing");
         var shot=new DshWindow.Action { method="screenshot" };
         Require(!DshWindow.Cue.HasPointer(shot) &&
             !DshWindow.Cue.HasPointer(new DshWindow.Action {method="typeText"}),"phantom pointer");
@@ -185,7 +111,7 @@ public static class CueTest {
                 int styles=GetWindowLongW(handle,-20);
                 Require((styles & 0x080800a0)==0x080800a0,"overlay must be layered, click-through, non-activating and off taskbar");
                 using (var g=layer.Begin()) DshWindow.Cue.Glow(g,s,0,0);
-                Require(Ink(layer.Surface)==0,"fallback must not paint a second arrow");
+                Require(Ink(layer.Surface)==0,"glow must be translucent");
                 Color glow=layer.Surface.GetPixel(r/2,r);
                 using (var g=layer.Begin()) DshWindow.Cue.Arrow(g,s,0,0);
                 Bitmap b=layer.Surface;

@@ -85,6 +85,32 @@ public class CuaShowSample : Form {
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h,uint query);
     [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h,int index);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(System.Drawing.Point p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h,uint flags);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr root,IntPtr after,string type,string title);
+    [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h,out int pid);
+    // Only look up the known layer caption in the animator launched for this test.
+    void ReportBanner(int expectedPid) {
+        IntPtr layer=IntPtr.Zero;
+        while ((layer=FindWindowEx(IntPtr.Zero,layer,null,"dsh 正在使用电脑"))!=IntPtr.Zero) {
+            int pid;
+            GetWindowThreadProcessId(layer,out pid);
+            if (pid!=expectedPid || !IsWindowVisible(layer)) continue;
+            Rect r;
+            if (GetWindowRect(layer,out r)) {
+                var site=new System.Drawing.Point((r.left+r.right)/2,(r.top+r.bottom)/2);
+                var underneath=GetAncestor(WindowFromPoint(site),2);
+                int underneathPid;
+                GetWindowThreadProcessId(underneath,out underneathPid);
+                bool overFixture=Bounds.Contains(site);
+                bool through=underneath!=IntPtr.Zero && underneathPid!=expectedPid && (!overFixture || underneath==Handle);
+                Console.WriteLine(through ? (overFixture ? "pass" : "pass-background") :
+                    "covered, overFixture="+overFixture+", overlayHit="+(underneathPid==expectedPid)+", active="+(ActiveForm==this));
+                return;
+            }
+        }
+        Console.WriteLine("absent");
+    }
     void ReportPointer() {
         // Only inspect the non-activating overlay anchored to this fixture.
         var layer=GetWindow(Handle,3);
@@ -194,12 +220,23 @@ public class CuaShowSample : Form {
                     if (command=="wheel") {
                         WheelProbe wheel=null;
                         form.Invoke(new System.Action(delegate {
+                            // Fit the complete status banner inside this test target
+                            // even at 200% DPI. A click through it must reach this form.
+                            form.Size=new System.Drawing.Size(720,420);
                             form.Activate();
                             wheel=new WheelProbe(form);
                             Application.AddMessageFilter(wheel);
                             Console.WriteLine(Form.ActiveForm==form ? "active" : "inactive");
                         }));
-                        Console.ReadLine();
+                        while ((command=Console.ReadLine())!=null && command!="finish") {
+                            if (command=="pointer") form.Invoke(new System.Action(form.ReportPointer));
+                            else if (command.StartsWith("banner ")) {
+                                int pid=Int32.Parse(command.Substring(7));
+                                form.Invoke(new System.Action(delegate { form.ReportBanner(pid); }));
+                            } else if (command=="hit") form.Invoke(new System.Action(delegate {
+                                Console.WriteLine(GetAncestor(WindowFromPoint(wheel.target),2)==form.Handle ? "pass" : "covered");
+                            }));
+                        }
                         form.Invoke(new System.Action(wheel.Finish));
                         Console.ReadLine();
                     }

@@ -98,12 +98,11 @@ $ErrorActionPreference = 'Stop'
 $source = ConvertFrom-Json -InputObject ([Console]::ReadLine())
 Add-Type -TypeDefinition $source.code -ReferencedAssemblies System.Drawing,System.Windows.Forms,System.Web.Extensions
 `
-const windowCommand = windowLoader + '[Console]::WriteLine([DshWindow]::Run([Console]::ReadLine(),$source.cursor))'
-const cursorCommand = windowLoader + '[DshWindow]::WatchCursor($source.cursor)'
+const windowCommand = windowLoader + '[Console]::WriteLine([DshWindow]::Run([Console]::ReadLine()))'
 
 // One private, serial Win32 adapter per live pairing. The fixed source is
 // compiled before the first request. All subsequent lines are data, never
-// PowerShell source. The independent cursor watchdog remains one-shot.
+// PowerShell source.
 const windowServer=windowLoader+`
 function Read-DesktopState {
 ${probe}
@@ -111,7 +110,7 @@ ${probe}
 [Console]::WriteLine('ready')
 while ($null -ne ($line=[Console]::ReadLine())) {
   if ($line -eq '?') { [Console]::WriteLine([string](Read-DesktopState)) }
-  else { [Console]::WriteLine([DshWindow]::Run($line,'')) }
+  else { [Console]::WriteLine([DshWindow]::Run($line)) }
   $line=$null
 }
 `
@@ -213,42 +212,34 @@ async function oneShotWindow(action,signal) {
   const shell = join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe')
   const code = embeddedSource ?? await readFile(new URL('./desktop-window.cs',import.meta.url),'utf8')
   signal.throwIfAborted()
-  const cursor = pointerMethods.includes(action.method) ? randomUUID() : ''
-  const source = JSON.stringify({code,cursor})+'\n'
-  const start = command => {
-    const work = promisify(execFile)(shell,['-NoProfile','-NonInteractive','-STA','-Command',command],
-      {windowsHide:true,timeout:command===cursorCommand ? 25000 : 20000,maxBuffer:24*1024*1024})
-    work.child.stdin.on('error',()=>{})
-    return work
-  }
+  const source = JSON.stringify({code})+'\n'
+  const preview=action.useSystemInput && pointerMethods.includes(action.method) && action[pointHint]
   const check=(action.method==='windowKey' || action.method==='activate' || action.useSystemInput===true)
     && action[checkActivity]
-  // Compilation may take seconds. Hold the action back until the worker is
-  // ready and recheck the watch immediately before writing it to stdin.
-  const work = start(check ? windowLoader+"[Console]::Error.WriteLine('ready')\n"+windowCommand.slice(windowLoader.length) : windowCommand)
-  // Run in parallel with the input worker's compilation. The guard receives
-  // no action or key data. Closing its pipe requests restoration.
-  const guard = cursor && start(cursorCommand)
-  const stopped = guard && guard.catch(()=>{})
-  const cancel = () => {
-    work.child.stdin.destroy()
-    if (guard) guard.child.stdin.destroy()
-  }
+  // Do not move the real cursor for a preview. After the shared animator
+  // reaches the target, recheck activity and let Win32 validate the window,
+  // foreground, idle gap and hit target before dispatching exactly once.
+  const command=check || preview
+    ? windowLoader+"[Console]::Error.WriteLine('ready')\n"+windowCommand.slice(windowLoader.length)
+    : windowCommand
+  const work=promisify(execFile)(shell,['-NoProfile','-NonInteractive','-STA','-Command',command],
+    {windowsHide:true,timeout:20000,maxBuffer:24*1024*1024})
+  work.child.stdin.on('error',()=>{})
+  const cancel=()=>work.child.stdin.destroy()
   signal.addEventListener('abort',cancel,{once:true})
-  if (guard) guard.child.stdin.write(source)
   try {
-    if (check) {
+    if (check || preview) {
       const ready=new Promise(resolve=>work.child.stderr.once('data',resolve))
       work.child.stdin.write(source)
       const line=await Promise.race([ready,work.then(()=>null)])
       if (!line || line.toString().trim()!=='ready') throw Error('WINDOW_START')
-      await check()
+      signal.throwIfAborted()
+      if (preview) await preview(pointerHint(action,action,action),true)
+      await check?.()
       signal.throwIfAborted()
       work.child.stdin.write(JSON.stringify(action)+'\n')
     } else work.child.stdin.write(source+JSON.stringify(action)+'\n')
-    const {stdout,stderr} = await work
-    if (stderr.includes('DSH_CURSOR_RESTORE_FAILED'))
-      console.error('Windows 未确认光标已恢复。请停止桌面操作并检查光标是否可见。')
+    const {stdout} = await work
     return JSON.parse(stdout.trim())
   } catch {
     throw new Error('Windows 窗口组件运行失败或超时，请检查 PowerShell、.NET 和桌面状态。请先核对操作结果。')
@@ -256,7 +247,6 @@ async function oneShotWindow(action,signal) {
     signal.removeEventListener('abort',cancel)
     work.catch(()=>{})
     cancel()
-    await stopped
   }
 }
 
@@ -872,8 +862,14 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
       assertLive()
       if (typeof reply.dispatched!=='boolean' || (event && !reply.dispatched)) throw Error('CUA_REPLY')
       if (move && !system) session.position=reply.dispatched?pointerHint(action,action,before.outer):undefined
-      if (method==='toggleMouse' && !system && session.position)
-        action[pointHint]?.(session.position,false)
+      if (move && system) session.systemPoint=reply.dispatched?pointerHint(action,action,before.outer):undefined
+      if (method==='toggleMouse' && reply.dispatched) {
+        // A split system press starts wherever the cursor actually is. Only
+        // use a point in this window, never a previous background position.
+        if (system && down) session.systemPoint=before.cursor && pointerHint(action,before.cursor,before.outer)
+        const position=system?session.systemPoint:session.position
+        if (position) action[pointHint]?.(position,false)
+      }
       if (event) {
         if (down) {
           if (!session.held.length) session.until=Date.now()+timeout
@@ -1219,25 +1215,26 @@ export function animationWorker(signal,log,launch=spawn,systemRoot=process.env.S
         send({code})
       }
       if (!action.windowId) return // Pre-warm on authorized window selection.
-      const {method,appId,windowId,x,y,toX,toY,button,count,lines,deltaLinesX,deltaLinesY,direction,useSystemInput}=action
-      send({owner,method,appId,windowId,x,y,toX,toY,button,count,lines,deltaLinesX,deltaLinesY,direction,useSystemInput})
+      // A rendering packet has no input route or permission to send input.
+      const {method,appId,windowId,x,y,toX,toY,button,count,lines,deltaLinesX,deltaLinesY,direction}=action
+      send({owner,method,appId,windowId,x,y,toX,toY,button,count,lines,deltaLinesX,deltaLinesY,direction})
     },
-    point(owner,{method,appId,windowId,direction,button,count,holdMs,lines,deltaLinesX,deltaLinesY,useSystemInput},{x,y,toX,toY,width,height,held},wait) {
+    point(owner,{method,appId,windowId,direction,button,count,holdMs,lines,deltaLinesX,deltaLinesY},{x,y,toX,toY,width,height,held},wait) {
       if (!child || signal.aborted || child.stdin.destroyed) return
       settle()
-      const ticket=wait && !useSystemInput ? ++serial : 0
+      const ticket=wait ? ++serial : 0
       // Native input waits at most 2 s. Fail open for visual feedback only.
       // Never delay a release, wait on a non-waiting frame, or write user data.
       const ready=ticket ? new Promise(resolve=>{ pending={resolve,ticket,timer:setTimeout(settle,850)} }) : undefined
       send({point:true,owner,appId,windowId,method,direction,button,count,holdMs,lines,deltaLinesX,deltaLinesY,
-        useSystemInput,x,y,toX,toY,width,height,held,ticket})
+        x,y,toX,toY,width,height,held,ticket})
       return ready
     },
     control(owner,method) { send({owner,method}) }
   }
 }
 
-// Only retain one native observation per pairing. The model sees a fresh
+// Each observed window owns its native AX snapshot. The model sees a fresh
 // opaque snapshot ID, never the native handle, pipe name or the path selector.
 function accessibilitySession(signal,locations) {
   let current, timer
@@ -1606,7 +1603,7 @@ function windowSession(computer,signal,animation,locations,inputs,activity) {
       action[pointHint]=(hint,wait)=>{
         if (signal.aborted) return
         try {
-          if (!hint) return animation.control?.(owner,'unpoint')
+          if (!hint) return // No verified point. Keep the last valid tip.
           return Promise.resolve(animation.point(owner,action,hint,wait)).catch(()=>{})
         }
         catch { /* A visual failure never changes input handling. */ }

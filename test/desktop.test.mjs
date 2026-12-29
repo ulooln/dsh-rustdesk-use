@@ -7,7 +7,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { mkdtemp, readFile, cp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { pairedWindowWorker, nativeSession, desktopBlock, desktopState, serveDesktop, desktopComputer, prepareNativeCua, selectWindow, nativeApplication } from '../desktop-helper.mjs'
+import { animationWorker, pairedWindowWorker, nativeSession, desktopBlock, desktopState, serveDesktop, desktopComputer, prepareNativeCua, selectWindow, nativeApplication } from '../desktop-helper.mjs'
 import { execFile, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
@@ -779,7 +779,18 @@ test('paired native AX keeps element IDs through screenshots, advertises actions
     }
     const source=resolve(process.env.VM_TEST_NATIVE_CUA)
     const points=[]
-    const animator={hold:async()=>{},point:(_owner,{method},hint,wait)=>points.push({method,hint,wait})}
+    const stop=new AbortController()
+    t.after(()=>stop.abort())
+    let animatorPid
+    const painter=animationWorker(stop.signal,message=>t.diagnostic(message),(...args)=>{
+      const proc=spawn(...args)
+      animatorPid=proc.pid
+      return proc
+    })
+    const animator={...painter,point:(owner,action,hint,wait)=>{
+      points.push({method:action.method,hint,wait})
+      return painter.point(owner,action,hint,wait)
+    }}
     let locations=[source]
     const {enter}=await listen(t,{run:async()=>encode({state:'ready'}),sandbox:async()=>null,
       animator,nativeLocations:[source],computer:(action,signal,_,catalog)=>desktopComputer(action,signal,locations,catalog)})
@@ -888,12 +899,35 @@ test('paired native AX keeps element IDs through screenshots, advertises actions
     if (process.env.VM_TEST_SCROLL==='1') {
       assert.equal(await messages('wheel'),'active')
       wheel=true
-      const frame=await call('screenshot')
-      assert.equal(frame.state,'ok',frame.message)
-      const result=await call('scroll',{snapshotId:frame.snapshotId,x:84,y:81,deltaLinesX:-4,deltaLinesY:3,useSystemInput:true})
-      await wait(180)
-      const [horizontal,vertical]=(await messages('finish')).split(',').map(Number)
-      assert.equal(result.dispatched,true,result.message)
+      const banner='banner '+animatorPid
+      let horizontal,vertical,result
+      try {
+        const first=await call('screenshot')
+        const system=await call('mouseMove',{snapshotId:first.snapshotId,x:84,y:81,useSystemInput:true})
+        assert.equal(system.provider,'win32',system.message)
+        assert.equal(system.dispatched,true)
+        assert.equal(points.at(-1).method,'mouseMove')
+        assert.equal(points.at(-1).wait,true)
+        assert.equal(await messages('pointer'),'84,81')
+        assert.equal(await messages('hit'),'pass')
+        const frame=await call('screenshot')
+        assert.equal(frame.state,'ok',frame.message)
+        result=await call('scroll',{snapshotId:frame.snapshotId,x:84,y:81,deltaLinesX:-4,deltaLinesY:3,useSystemInput:true})
+        assert.equal(result.dispatched,true,result.message)
+        assert.equal(points.at(-1).method,'scroll')
+        await wait(11500)
+        assert.equal(await messages('pointer'),'84,81')
+        assert.equal(await messages('hit'),'pass')
+        const bannerHit=await messages(banner)
+        t.diagnostic('Idle banner hit test: '+bannerHit)
+        assert.equal(bannerHit,'pass')
+        request.cue('demo',cueOwner,'clear')
+        await wait(1300)
+        assert.equal(await messages('pointer'),'absent')
+        assert.equal(await messages(banner),'absent')
+      } finally {
+        [horizontal,vertical]=(await messages('finish')).split(',').map(Number)
+      }
       assert.equal(result.inputDelivery,'system')
       assert.equal(result.provider,'dsh-cua-windows')
       assert.deepEqual(asked,['rustdesk-cua-app-access','rustdesk-cua-system-input'])

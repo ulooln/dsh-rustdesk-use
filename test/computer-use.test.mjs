@@ -1314,7 +1314,10 @@ test('virtual cursor packets have a bounded handshake, matching tickets and no k
   await ack
   assert.equal(reached,true)
   assert.equal(worker.point('turn',action,hint,false),undefined)
-  assert.equal(worker.point('turn',{...action,useSystemInput:true},hint,true),undefined)
+  const systemAck=worker.point('turn',{...action,useSystemInput:true},hint,true)
+  assert.deepEqual(packets.at(-1),{...packet,ticket:2},'identical animation for both input routes')
+  proc.stdout.write('2\n')
+  await systemAck
   await worker.point('turn',action,hint,true) // a missing receipt must time out
   const pending=worker.point('turn',action,hint,true)
   abort.abort()
@@ -1382,6 +1385,7 @@ Write-Output 'drawn'`
   const {readFile}=await import('node:fs/promises')
   const code=await readFile(new URL('../desktop-window.cs',import.meta.url),'utf8')+'\n'+
     await readFile(new URL('./desktop-cue.cs',import.meta.url),'utf8')
+  assert.doesNotMatch(code,/SetSystemCursor|ShowCursor\s*\(|CursorMask|WatchCursor|BlockInput\s*\(/)
   const work=promisify(execFile)(ps,['-NoProfile','-NonInteractive','-STA','-Command',script],{env,windowsHide:true,timeout:20000})
   work.child.stdin.write(JSON.stringify({code})+'\n'+JSON.stringify({text:'测试文字'})+'\n')
   try { assert.equal((await work).stdout.trim(),'drawn') }
