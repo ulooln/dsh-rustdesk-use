@@ -8,6 +8,7 @@
 
 | 涉及的功能 | 在仓库根目录运行 |
 | --- | --- |
+| 按工作区提供工具、按需说明和上下文对照 | `npm run test:context` |
 | 通道、授权、工作区 | `node --test test/dual.test.mjs test/access.test.mjs test/modes.test.mjs test/vm.test.mjs` |
 | 文件面板与断点续传 | `node --test test/file-manager.test.mjs test/file-resume.test.mjs` |
 | 桌面助手、安装升级、沙箱 | `node --test test/desktop.test.mjs test/desktop-setup.test.mjs test/sandbox.test.mjs` |
@@ -40,6 +41,23 @@ npm test
 | `VM_TEST_SCROLL=1` | 额外启用真实系统鼠标移动与双轴滚动，仅在空闲测试机上使用 |
 
 如果 Windows PowerShell 5.1 子进程无法找到 `Get-FileHash`，核对它实际加载的 `Microsoft.PowerShell.Utility` 和继承的 `PSModulePath`。在独立测试终端使用系统 Windows PowerShell 模块目录，保留安装器的完整性检查。
+
+## 工具上下文对照
+
+将 `DSH_TOOLS_ENTRY` 设为已安装的 `@deepseek-ai/dsh-tools/lib/index.js` 绝对路径，运行 `npm run test:context`。不设该变量时，仅运行不依赖 DSH 的用例，跳过注册表对照和插件装卸验证。
+
+以下为 0.2.4-beta.5 在 `@deepseek-ai/dsh-tools` 0.3.0-rc.3 下的实测值。以兼容模式保留的 0.2.4-beta.4 静态定义为基线。使用真实 DSH 注册表和模拟连接，在同一对话依次连接 SSH、配对桌面、切换双通道、禁用 Node PTC。测试对每个工具执行 `projectToolSchema(tool, false)`，将结果数组用 `JSON.stringify` 序列化后统计。
+
+| 连接和能力 | 工具数 | JSON 字符数 | UTF-8 字节数 | 字符减少 |
+| --- | ---: | ---: | ---: | ---: |
+| beta.4 静态定义 | 12 | 15,487 | 22,793 | — |
+| 未连接 | 1 | 374 | 576 | 97.6% |
+| SSH | 7 | 3,846 | 5,572 | 75.2% |
+| 交互桌面 | 8 | 4,446 | 6,550 | 71.3% |
+| 双通道 | 9 | 5,016 | 7,438 | 67.6% |
+| 双通道，无 Node PTC | 9 | 7,946 | 10,696 | 48.7% |
+
+统计仅覆盖本插件当次可见的工具定义。按需读取的文档、截图、调用结果和 DSH 外层封装另计。实际 token 数随模型和预设变化。权限受限、助手不支持桌面操作或处于切换状态时，工具数量还会减少。
 
 ## 双栏文件传输
 
@@ -92,7 +110,7 @@ npm test
 
 1. 使用 `vm_status` 查看绑定。使用 `vm_exec` 执行 `[Environment]::OSVersion.VersionString`。预期返回 Windows 版本、`finished` 和退出码 0。
 2. 使用 `vm_exec` 执行 `cmd.exe /d /c exit 7`。预期退出码为 7。记录返回的 `job`，这个命令专门用于确认失败码不会被当作成功。
-3. 在 Linux 交换目录准备一个无敏感信息的小文件 `input.txt`。用 `vm_push` 上传同名文件，核对字节数和 SHA-256。用 `vm_exec` 执行 `Copy-Item -LiteralPath .\input.txt -Destination .\copy.txt`。用 `vm_pull` 把 `copy.txt` 下载为新的 `roundtrip.txt`。两端文件摘要应一致。
+3. 在 Linux 交换目录准备一个无敏感信息的小文件 `input.txt`。用 `vm_transfer` 传 `direction:"push"` 上传同名文件，核对字节数和 SHA-256。用 `vm_exec` 执行 `Copy-Item -LiteralPath .\input.txt -Destination .\copy.txt`。用 `vm_transfer` 传 `direction:"pull"` 把 `copy.txt` 下载为新的 `roundtrip.txt`。两端文件摘要应一致。
 4. 对一次无副作用的命令拒绝授权，确认插件未发起远端执行。在另一个未绑定的工作区调用 `vm_status`，应提示没有绑定。
 5. 断开并重新连接同一账户和工作区。给 `vm_status` 传入第 2 步的任务 ID，应仍能看到退出码 7。断开自动隧道后确认端口已释放。
 6. 分别对公共服务和自建服务器记录结果。没有对应环境的用例请标为未测。
@@ -116,7 +134,7 @@ npm test
    - 用 B 打开「复制安装入口」提供的路径。先取消检查未安装，再确认并核对登录启动。确认 A 未取得 B 的凭据。
    - 用新版插件连接，检查 B 已配对或锁屏时不提示，解锁且未配对后出现更新确认。取消后旧版应可用，重新打开入口确认更新，配对后核对实际版本。
 2. 配对 B，确认交互桌面通道的 `root` 已变化，权限选项保留，完整授权已清除。用侧聊新建同名文件，查找再替换一个片段。切回 SSH 通道前先试一次取消，核对两个目录中的文件各自独立。
-3. 在交互桌面通道确认 `capabilities.workspaceSandbox`。缺失时受限命令应返回 `sandbox_unavailable`。组件可用时用 `vm_exec` 执行 `whoami`，通过 `vm_process` 检查任务 ID 和结果。
+3. 在交互桌面通道确认 `capabilities.workspaceSandbox`。缺失时受限命令应返回 `sandbox_unavailable`。组件可用时用 `vm_exec` 执行 `whoami`，通过 `vm_status({jobs:true})` 检查任务 ID 和结果。
 4. 选择支持审批的会话，用 `interactive=true` 运行窗口测试，确认需要区外授权。锁屏后交互测试应阻塞。若 `commandsWhenLocked` 为真且会话保持连接，普通命令应可用。环境阻塞不代表程序失败。
 5. 在 B 中输入 `D` 并回车，检查新命令没有转到 A。手动确认切回 SSH 通道后检查账户和目录。断开重连后旧配对码应失效。
 6. 用普通账户 A 登录桌面并按提示配对。核对 `desktop.sharedWorkspace=true`，检查 SSH 通道创建的文件可直接读取。确认仍需重新授权。点击「更换桌面」并确认，配对前和输错码时新命令都应暂停。改配 B 后核对 `sshUser` 仍为 A 且 `desktop.sharedWorkspace=false`。
@@ -124,7 +142,7 @@ npm test
 
 ## 实际项目验证
 
-要比较 Windows 10、Windows 11 或不同运行库版本，用同一份构建产物和不同工作区。先记录输入摘要，完成后再核对系统、架构、输出和日志。以下示例假设已经通过 `vm_push` 上传 `app.zip`，压缩包根目录包含支持 `--version` 的 `app.exe`，且该工作区尚无 run 目录。
+要比较 Windows 10、Windows 11 或不同运行库版本，用同一份构建产物和不同工作区。先记录输入摘要，完成后再核对系统、架构、输出和日志。以下示例假设已经通过 `vm_transfer` 传 `direction:"push"` 上传 `app.zip`，压缩包根目录包含支持 `--version` 的 `app.exe`，且该工作区尚无 run 目录。
 
 ```powershell
 Expand-Archive -LiteralPath .\app.zip -DestinationPath .\run
@@ -132,7 +150,7 @@ Expand-Archive -LiteralPath .\app.zip -DestinationPath .\run
 exit $LASTEXITCODE
 ```
 
-随后用 `vm_pull` 取回 `version.txt`。每次调用都是新 PowerShell 进程，多步命令要显式核对每个原生程序的退出码。不要假设上次执行中的环境变量或当前路径会延续。
+随后用 `vm_transfer` 传 `direction:"pull"` 取回 `version.txt`。每次调用都是新 PowerShell 进程，多步命令要显式核对每个原生程序的退出码。不要假设上次执行中的环境变量或当前路径会延续。
 
 ## 验证窗口枚举与沙箱准备
 

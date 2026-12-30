@@ -4,7 +4,7 @@
 
 [中文](README.md) · [Setup and troubleshooting](docs/setup.md) · [Windows helper](docs/windows.md) · [Computer Use](docs/computer-use.md) · [File transfers](docs/files.md) · [Changes](CHANGELOG.md)
 
-**0.2.4-beta.4 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4-beta.5 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
 
 Use a DeepSeek Harness workspace on Linux to build and test software on a Windows PC or VM. RustDesk supplies the TCP tunnel. OpenSSH authenticates the host and login account. Pair an optional helper for tests that require an interactive desktop.
 
@@ -32,8 +32,8 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ```
 
 - For a linked checkout, run `git pull --ff-only` on `dev` in the original installation directory. Keep that directory in place.
-- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.4.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
-- Confirm the version prints `0.2.4-beta.4`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
+- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.5.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
+- Confirm the version prints `0.2.4-beta.5`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
 - In the DSH GitHub installer, use `github:ulooln/dsh-rustdesk-use#dev` to opt into development builds. The default branch `main` tracks stable releases.
 - In an installed helper, use **D** to disconnect, then **C** to switch channels. Confirm the target version on Windows. A beta can roll back to the current stable build on `main`. **U** only checks the current channel. On `0.2.4-beta.1`, use **U** first. After returning to `0.2.3`, which has no **C** command, use **Q** and open the installer prepared by the dev plugin to try beta again. Switching the helper leaves the DSH plugin source unchanged.
 
@@ -59,7 +59,9 @@ For SSH-only use you can disable **连接时自动准备桌面助手**. Desktop 
 
 ## Computer Use
 
-Call `getCapabilities` in `vm_computer_use`. Check `methods`, `native.available` and `smartWait`. For native accessibility on Windows x64, the verified provider is `0.3.0-rc.5`. If missing, disconnect with **D**, install with **N** in the helper, and pair again with **P**.
+Run `inspect(await cua.getCapabilities())` in `vm_cua_run_code`. If only the single-action tool is available, call `vm_computer_use({method:"getCapabilities"})`. Check `methods`, `native.available` and `smartWait`. For native accessibility on Windows x64, the verified provider is `0.3.0-rc.5`. If missing, disconnect with **D**, install with **N** in the helper, and pair again with **P**.
+
+Use `vm_status({help:"cua"})` for the local index, `help:"objects"` for examples and `help:"windows"` for cross-window checks. These sections are loaded on demand, even offline.
 
 With the DSH Node PTC runtime, `vm_cua_run_code` keeps objects across calls in the same chat and pairing. Assuming `app` is an authorized, running app selected with `cua.getApp`, adapt the labels to the actual window.
 
@@ -87,17 +89,19 @@ Select **RustDesk 连接 → 文件传输**. The left pane shows the DSH service
 
 ## Permissions and tools
 
-Connection-level access is shared by chats in the workspace. Each caller remains subject to its DSH policy. Read-only mode permits only `vm_status` without arguments. Workspace mode restricts writes and deletion for supported commands, while reads and network access remain possible. A missing write sandbox blocks restricted commands.
+Connection-level access is shared by chats in the workspace. Each caller remains subject to its DSH policy. Read-only mode permits local status and help only. Workspace mode restricts writes and deletion for supported commands, while reads and network access remain possible. A missing write sandbox blocks restricted commands.
 
 The `never` policy cannot present per-action approvals. A full-access main chat can explicitly authorize the current connection under **跟随会话**. Elevated SSH requires an additional grant. Switching modes or disconnecting clears the current full and elevated grants. Previously started processes may continue running.
 
+Tool availability follows each workspace's connection, channels and caller permissions. Only `vm_status` is offered offline. A paired desktop prefers the object API and offers the single-action tool when code execution is unavailable and desktop access is allowed. Hosts without scoped tools or with `legacyTools: true` in the plugin settings retain the original 12 tools and names.
+
 | Tools | Purpose |
 | --- | --- |
-| `vm_status`, `vm_process` | Inspect the connection, recent jobs or a job by ID |
+| `vm_status` | Inspect the connection, list recent jobs with `jobs:true`, query one `job`, or request local `help` |
 | `vm_exec`, `vm_ssh_exec` | Run PowerShell with a 120-second default timeout, up to 900 seconds. The explicit SSH tool is for dual mode |
 | `vm_read`, `vm_search`, `vm_write`, `vm_apply_patch` | Read, search and edit UTF-8 workspace files |
-| `vm_push`, `vm_pull` | Transfer one file of up to 64 MiB per call |
-| `vm_computer_use`, `vm_cua_run_code` | Run a single desktop action or a persistent program of up to 64 sequential steps |
+| `vm_transfer` | Upload with `direction:"push"` or download with `direction:"pull"`, up to 64 MiB per file |
+| `vm_cua_run_code` or `vm_computer_use` | Run a persistent program of up to 64 sequential steps or perform one desktop action |
 
 Windows workspaces are under `%USERPROFILE%\DshVM\work\<project>`. Different user directories do not sync automatically. Dual-mode file tools accept `channel: "ssh"`. The plugin never retries a failed command on the other channel.
 

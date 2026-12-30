@@ -39,12 +39,15 @@ function fixture(run) {
 test('programs require a persistent process provider, host policy and bounded code',async()=>{
   for (const args of [{},{code:''},{code:'0'.repeat(16001)},{code:'0',timeoutMs:0},{code:'0',reset:'yes'}])
     assert.throws(()=>programArgs(args))
-  const {runtime,services,call}=fixture(()=>assert.fail())
+  const {runtime,services,call,programs,base}=fixture(()=>assert.fail())
+  assert.equal(programs.available(base.session),true)
   await assert.rejects(call({session:{header:{origin:'subagent'}}}),/主对话/)
   runtime.retainsState=false
+  assert.equal(programs.available(base.session),false)
   await assert.rejects(call(),/PTC/)
   runtime.retainsState=true
   services.sandboxPolicy=undefined
+  assert.equal(programs.available(base.session),false)
   await assert.rejects(call(),/沙箱/)
 })
 
@@ -193,6 +196,8 @@ test('real DSH Node REPL keeps variables, objects, AX and screenshot handles acr
     ctx.plugin((await mod('dsh-fs-local')).default,{})
     ctx.plugin((await mod('dsh-subprocess-local')).default,{})
     const owner=createCuaPrograms(ctx)
+    await owner.prepare()
+    assert.equal(owner.available({}),true)
     t.after(()=>owner.invalidate())
     const actions=[]
     const base={session:{},desktop:{},revision:1,signal:new AbortController().signal,check:async()=>{},

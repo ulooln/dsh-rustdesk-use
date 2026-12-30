@@ -4,7 +4,7 @@ const modes = ['follow', 'workspace', 'readonly', 'ask']
 const stale = '远程操作权限已变化，请刷新状态后重试。'
 const never = '此对话的审批策略为 never，dsh 不会弹出逐次确认。'
 const askHint = '需要逐次确认时，请在 dsh 中选择支持审批的模式，例如「工作区内修改」。'
-const readonly = '只读模式仅允许无参数 vm_status 查看本地连接状态。'
+const readonly = '只读模式仅允许查看本地连接状态和工具说明。'
 
 // Both grants belong to one verified workspace connection. Changing the base
 // permission also clears the narrower consent for a high-privilege SSH token.

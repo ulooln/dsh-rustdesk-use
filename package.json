@@ -1,6 +1,6 @@
 {
   "name": "dsh-rustdesk-use",
-  "version": "0.2.4-beta.4",
+  "version": "0.2.4-beta.5",
   "description": "Build and test on Windows from DeepSeek Harness with RustDesk tunnels, SSH, interactive desktop automation and resumable SFTP transfers.",
   "author": "ulooln",
   "license": "MIT",
@@ -32,6 +32,7 @@
   },
   "files": [
     "index.js",
+    "model-tools.mjs",
     "client.js",
     "workspace.mjs",
     "text-tools.mjs",
@@ -124,6 +125,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test/file-manager.test.mjs test/file-resume.test.mjs test/dual.test.mjs test/computer-use.test.mjs test/cua-program.test.mjs test/modes.test.mjs test/desktop-setup.test.mjs test/desktop.test.mjs test/sandbox.test.mjs test/access.test.mjs test/managed.test.mjs test/vm.test.mjs test/sidebar.test.mjs test/hostkey.test.mjs test/login.test.mjs test/deploy.test.mjs test/progress.test.mjs"
+    "test:context": "node --test test/tool-context.test.mjs",
+    "test": "node --test test/tool-context.test.mjs test/file-manager.test.mjs test/file-resume.test.mjs test/dual.test.mjs test/computer-use.test.mjs test/cua-program.test.mjs test/modes.test.mjs test/desktop-setup.test.mjs test/desktop.test.mjs test/sandbox.test.mjs test/access.test.mjs test/managed.test.mjs test/vm.test.mjs test/sidebar.test.mjs test/hostkey.test.mjs test/login.test.mjs test/deploy.test.mjs test/progress.test.mjs"
   }
 }

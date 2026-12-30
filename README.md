@@ -4,7 +4,7 @@
 
 [English](README.en.md) · [部署与排错](docs/setup.md) · [Windows 助手](docs/windows.md) · [Computer Use](docs/computer-use.md) · [文件传输](docs/files.md) · [更新记录](CHANGELOG.md)
 
-**0.2.4-beta.4 测试版 · dev**　[稳定版 main](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [最新正式版下载](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4-beta.5 测试版 · dev**　[稳定版 main](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [最新正式版下载](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
 
 在 Linux 的 DeepSeek Harness 工作区里，用真实的 Windows 主机或虚拟机构建软件、运行测试、操作窗口并取回结果。RustDesk 提供 TCP 隧道，OpenSSH 核验主机与账户。需要界面测试时，再配对桌面助手。
 
@@ -32,8 +32,8 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ```
 
 - **从源码升级**。进入原安装目录，在 `dev` 分支执行 `git pull --ff-only`，再运行上面的版本检查。保留源码目录。
-- **从本地 TGZ 安装**。在包所在目录运行 `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.4.tgz"`。[构建和核验安装包](docs/releasing.md)
-- **确认已加载**。本版应显示 `0.2.4-beta.4`。重启对应的 DSH Web 服务并强制刷新网页，在左侧栏 **自动化任务** 下打开 **RustDesk 连接**。[找不到入口](docs/setup.md#检查侧栏入口)
+- **从本地 TGZ 安装**。在包所在目录运行 `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.5.tgz"`。[构建和核验安装包](docs/releasing.md)
+- **确认已加载**。本版应显示 `0.2.4-beta.5`。重启对应的 DSH Web 服务并强制刷新网页，在左侧栏 **自动化任务** 下打开 **RustDesk 连接**。[找不到入口](docs/setup.md#检查侧栏入口)
 
 通过 DSH 的 GitHub 安装入口使用测试版时，填写 `github:ulooln/dsh-rustdesk-use#dev`。默认分支 `main` 只发布稳定版。已安装的插件不会因创建分支而自动切换。
 
@@ -64,7 +64,9 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ## 用 Computer Use 验证界面
 
-配对后用 `vm_computer_use` 调用 `getCapabilities`，检查 `methods`、`native.available` 和 `smartWait`。Windows x64 可使用原生 CUA `0.3.0-rc.5`。缺少组件时，在助手中按 **D** 断开、**N** 安装、**P** 重新配对。可用功能以实际回执为准。
+配对后，默认在 `vm_cua_run_code` 中运行 `inspect(await cua.getCapabilities())`，检查 `methods`、`native.available` 和 `smartWait`。若只提供单步工具，用 `vm_computer_use({method:"getCapabilities"})`。Windows x64 可使用原生 CUA `0.3.0-rc.5`。缺少组件时，在助手中按 **D** 断开、**N** 安装、**P** 重新配对。可用功能以实际回执为准。
+
+用 `vm_status({help:"cua"})` 查看目录，传 `help:"objects"` 读取对象示例，传 `help:"windows"` 查看弹窗和跨窗口验证。说明随插件安装，未连接时也可查阅。
 
 `vm_cua_run_code` 可以在同一对话中保留对象。下面假设已用 `cua.getApp` 选定已获授权的运行中应用 `app`，标题和控件名请按实际界面替换。
 
@@ -92,23 +94,25 @@ inspect(result.verification)
 | 中途断线 | 回到原工作区，用原主机配置和 SSH 账户重连，在 **待续传** 点击 **▶** |
 | 误删或移动 | 在源端栏打开 **回收站**。Windows 使用插件专用的 `.dsh-file-trash`，Linux 使用系统废纸篓格式 |
 
-普通和压缩传输都支持校验后续传。模型工具 `vm_push` 和 `vm_pull` 的 64 MiB 单文件限制只适用于工具。[文件管理、空间需求和恢复](docs/files.md)
+普通和压缩传输都支持校验后续传。模型工具 `vm_transfer` 的 64 MiB 单文件限制只适用于工具。[文件管理、空间需求和恢复](docs/files.md)
 
 ## 权限和工具
 
 **运行模式选择通道，远程操作权限决定可执行的操作。** 每个工作区最多绑定一台主机。同一工作区的授权设置适用于工具可用的侧聊，仍受各对话的 DSH 策略约束。
 
-- **只读**只允许无参数 `vm_status`。普通测试可用 **工作区操作** 配合 DSH 的工作区写入策略。写入沙箱限制写入和删除，仍可读取文件和访问网络。
+- **只读**允许查看连接状态和本地工具说明。普通测试可用 **工作区操作** 配合 DSH 的工作区写入策略。写入沙箱限制写入和删除，仍可读取文件和访问网络。
 - **跟随会话**按 DSH 策略处理。`never` 下无法逐次审批。完全权限主对话可在面板主动授权本次连接。已具有高权限的 SSH 通道还需独立确认。
 - 断开或切换模式会清除本次完整授权和高权限授权。已启动的进程可能继续运行。记住的应用决定可在面板中移除。[权限边界和数据处理](SECURITY.md)
 
+插件按当前工作区的连接、通道和对话权限提供工具。未连接时只提供 `vm_status`。配对后优先提供持久代码入口，无法使用 Node PTC 且允许桌面操作时提供单步入口。旧工具名兼容选项见[部署指南](docs/setup.md#选择工具和通道)。
+
 | 工具 | 用途 |
 | --- | --- |
-| `vm_status`、`vm_process` | 查看连接、权限、最近 50 个任务或指定任务的结果 |
+| `vm_status` | 查看连接和权限。用 `jobs:true` 列出最近 50 个任务，`job` 查指定结果，`help` 查本地说明 |
 | `vm_exec`、`vm_ssh_exec` | 执行 PowerShell，默认 120 秒，最长 900 秒。后者仅用于双通道的 SSH 命令 |
 | `vm_read`、`vm_search`、`vm_write`、`vm_apply_patch` | 读取、搜索和修改工作区内的 UTF-8 文件 |
-| `vm_push`、`vm_pull` | 在本地工作区或交换目录与 Windows 工作区间传单个文件 |
-| `vm_computer_use`、`vm_cua_run_code` | 单步操作窗口，或用持久 Node 环境串联多个动作 |
+| `vm_transfer` | 用 `direction:"push"` 上传，`direction:"pull"` 下载。每次一个文件，最大 64 MiB |
+| `vm_cua_run_code` 或 `vm_computer_use` | 在持久 Node 环境串联多个动作，或按单步调用 |
 
 远端文件位于对应账户的 `%USERPROFILE%\DshVM\work\<工作区>`。两个账户的目录不自动同步。双通道默认使用桌面，文件工具可显式传 `channel: "ssh"`。通道不可用时，插件不会跨通道重试命令。
 

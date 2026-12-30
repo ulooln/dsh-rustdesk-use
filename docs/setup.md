@@ -55,7 +55,7 @@ mkdir -p "$HOME/vm-exchange"
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.4.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.5.tgz"
 ```
 
 ### 检查侧栏入口
@@ -65,7 +65,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，测试版的第二条应输出 `0.2.4-beta.4`。如果缺少包或版本不符，请核对 Web 服务实际使用的账户、容器、`DSH_HOME` 和 profile。
+第一条命令应列出 `dsh-rustdesk-use`，测试版的第二条应输出 `0.2.4-beta.5`。如果缺少包或版本不符，请核对 Web 服务实际使用的账户、容器、`DSH_HOME` 和 profile。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -74,7 +74,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ### 从旧版升级
 
 1. 先结束正在执行的桌面操作，记录远端任务 ID。等传输完成，或在文件面板暂停、确认已出现待续传任务。
-2. 源码链接安装时，在原目录的对应分支运行 `git pull --ff-only`。若使用 TGZ，重新安装 `dsh-rustdesk-use-0.2.4-beta.4.tgz`。核对实际加载的版本，重启对应 Web 服务并刷新网页。
+2. 源码链接安装时，在原目录的对应分支运行 `git pull --ff-only`。若使用 TGZ，重新安装 `dsh-rustdesk-use-0.2.4-beta.5.tgz`。核对实际加载的版本，重启对应 Web 服务并刷新网页。
 3. 重新连接原主机。只用 SSH 时无需安装桌面助手。使用桌面时请按[更新通道说明](windows.md#更新通道)更新实际登录桌面的账户 B，重新配对并检查 `desktop.helperVersion`。仅刷新浏览器不会更新 Windows。
 4. 重新检查各通道的账户、目录和授权。有未完成的文件任务时回到原工作区及原 SSH 账户，在[待续传队列](files.md#断点续传)确认后继续。
 
@@ -226,14 +226,22 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 
 ### 选择工具和通道
 
+DSH 每次为对话获取工具时，插件按其工作区、连接和实际权限筛选。未连接、正在配对或只读时只提供 `vm_status`。当权限和组件齐备时，SSH 通道有 7 个工具，交互桌面通道有 8 个，双通道有 9 个。断开、切换通道或更改授权后，下一次获取工具会反映变化。已发出的请求仍会在执行时复核权限。
+
+桌面已配对时优先提供 `vm_cua_run_code`。若缺少可用的 Node PTC，或在「完全权限 + never」跟随会话时尚未授权本次连接，可以通过 `vm_computer_use` 逐个应用授权操作。只读及「工作区操作 + never」不提供桌面操作。系统键鼠与高权限 SSH 分别授权。
+
+**兼容旧配置。** 缺少动态注册接口的 DSH 自动保留原来 12 个工具。使用旧工具白名单、依赖 `vm_process`、`vm_push`、`vm_pull` 或需要同时提供两个桌面入口时，可在插件配置中设 `legacyTools: true` 并重载。兼容模式使用原有参数，文档见 [Computer Use 指南](computer-use.md)。
+
+若使用按工具名设置的允许或禁止规则，升级时请同步核对 `vm_transfer` 和 `vm_status` 的规则。需要分别限制上传和下载时请保留兼容模式。使用路径别名的侧聊首次只看到 `vm_status` 时，先查询一次状态，让 DSH 确认工作区归属。
+
 - 双通道下 `vm_exec` 默认在桌面执行，`vm_ssh_exec` 只用于明确要求的 SSH 非交互任务。不要把执行失败或权限不足当成使用另一条通道的许可。
 - 文件工具默认使用当前通道，双通道时默认桌面。需要指定目录所属账户时传 `channel: "desktop"` 或 `channel: "ssh"`。双通道的任务 ID 带通道前缀，查询无需选择通道。
 - `vm_status.channels` 分别列出对应的账户、目录、会话编号、完整性和授权状态。这里的完整性表示通道启动令牌，工作区写入沙箱还会施加额外限制。旧桌面助手可能显示完整性未知，更新配套助手并重新配对后核对。
 
-- `vm_exec` 执行 PowerShell。通过 `vm_process` 查看最近 50 个命令任务及其通道。用 `vm_process` 或 `vm_status` 加 `job` 查询远端记录。任务列表不会枚举系统进程。
+- `vm_exec` 执行 PowerShell。通过 `vm_status({jobs:true})` 查看最近 50 个命令任务及其通道。用 `vm_status` 加 `job` 查询远端记录。任务列表不会枚举系统进程。
 - `vm_read` 和 `vm_search` 支持单个 UTF-8 文件，最大 1 MiB。按返回的 `nextOffset` 继续读取或查找。搜索按字面匹配，一页最多 50 条。
 - `vm_write` 默认仅新建，覆盖时请把最近一次读取返回的 `sha256` 作为 `expectedSha256`。用 `vm_apply_patch` 替换唯一匹配的 `before` 片段，建议附带相同摘要。写前会复核原文，无法保证跨进程原子更新，请避免并发改写同一文件。
-- `vm_push` 和 `vm_pull` 负责单文件传输，最大 64 MiB。所有文件工具使用 Windows 工作区相对路径。
+- `vm_transfer` 用 `direction:"push"` 上传，用 `direction:"pull"` 下载。每次传一个文件，最大 64 MiB。指定 `local` 和 `remote` 相对路径。仅上传时允许显式传 `replace:true` 覆盖远端文件。
 
 ### 高权限 SSH 授权
 
@@ -254,7 +262,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 | --- | --- |
 | 跟随会话（默认） | 支持审批时通过 dsh 审批每次操作。在「完全权限 + never」主对话中点击「授权本次连接」，核对工作区、主机和账户后确认。该工作区内的完全权限对话可直接使用普通权限通道。 |
 | 工作区操作 | 选择 dsh「工作区内修改 + ask」时，区内操作免逐次审批，区外操作按次申请。完全权限主对话也可以选择此项，`never` 下区外操作会被拒绝。 |
-| 只读 | 仅允许无参数 `vm_status`，不查询远端任务。 |
+| 只读 | 允许查看连接状态和本地工具说明，不查询远端任务。 |
 | 逐次确认 | 命令、传输和远端任务查询都交给 dsh 审批。`never` 会直接拒绝审批请求，因此该选项禁用。 |
 
 **推荐的测试方式**是先把当前 dsh 对话设为「工作区内修改」，在这里选「工作区操作」。上传、下载时用 `localBase: "workspace"`，本地路径相对于当前 dsh 项目，远端路径相对于面板中的 Windows 工作区。省略时仍使用预设的交换目录。如果该目录位于本地工作区或会话写入范围以外，传输需要批准。文件工具始终拒绝绝对路径和 `..`。
@@ -270,7 +278,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 ## 工作区和断开
 
 - **dsh 工作区**决定连接归属。侧栏显示工作区名称和本机目录。每个工作区最多绑定一台主机，切换对话或工作区保留原连接。重启 dsh 后需重新连接。
-- **主聊和侧聊**在同一工作区共享连接、进度、最后验证时间及最近任务 ID。可以在主聊用 `vm_push` 上传，再在另一个允许使用工具的对话里用 `vm_exec` 测试。并行测试请分别记录任务 ID。只读侧聊无法执行工具。
+- **主聊和侧聊**在同一工作区共享连接、进度、最后验证时间及最近任务 ID。可以在主聊用 `vm_transfer` 传 `direction:"push"` 上传，再在另一个允许使用工具的对话里用 `vm_exec` 测试。并行测试请分别记录任务 ID。只读侧聊无法执行工具。
 - 插件优先采用 dsh 登记的工作区 ID。未登记的侧聊通过 dsh 会话创建目录匹配工作区。没有独立目录的 dsh 子代理可沿父会话查找。无法确定归属时，请在已注册的工作区内打开对话。同名工作区不会合并。
 - **Windows 工作区名**决定远端文件位置，默认是 `default`。任务和文件保留在登录用户的 `%USERPROFILE%\DshVM\work\<工作区>`。如需隔离文件，请指定不同的 Windows 工作区名和本地交换目录。主机别名和 Windows 工作区名均为 1–48 个字符，用小写字母或数字开头，其余可含短横线和下划线。
 - **主机清单**由同一个 dsh 实例共享，默认位于 `$DSH_HOME/rustdesk-use/targets.json`，未设置时为 `~/.dsh/rustdesk-use/targets.json`。模板见 [targets.example.json](../targets.example.json)。编辑或移除主机会解除本工作区的相应绑定。若其他工作区正在使用该主机，需先在相应工作区断开。并行自动连接需要不同的本地端口。
@@ -278,7 +286,7 @@ Get-Item -LiteralPath "$dir\node.exe","$dir\runner.mjs","$dir\wire.mjs"
 
 ## Computer Use
 
-确认 `vm_status` 显示 `full` 或 `dual`，再用 `vm_computer_use` 调用 `getCapabilities`。先核对目标应用和窗口，界面变化后重新观察。工具只能操作已配对的普通权限桌面。
+确认 `vm_status` 显示 `full` 或 `dual`，在 `vm_cua_run_code` 中运行 `inspect(await cua.getCapabilities())`。只有单步入口时用 `vm_computer_use({method:"getCapabilities"})`。先核对目标应用和窗口，界面变化后重新观察。工具只能操作已配对的普通权限桌面。
 
 - [选择应用、还原窗口与应用授权](computer-use.md#查找启动和还原应用)
 - [按控件操作](computer-use.md#按控件操作-windows-窗口) · [后台输入和系统键鼠](computer-use.md#后台消息和系统键鼠) · [Agent 光标](computer-use.md#查看-agent-光标)

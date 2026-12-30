@@ -35,7 +35,7 @@ export function textOperation(op, args) {
       const {meta,data} = await request({op:'pull',remote:path})
       if (meta.state !== 'downloaded' || meta.file !== path || !Buffer.isBuffer(data))
         throw new Error(meta.message || '文件响应不匹配。')
-      if (data.length > max) throw new Error('文件超过 1 MiB，请用 vm_pull。')
+      if (data.length > max) throw new Error('文件超过 1 MiB，请用 vm_transfer 并指定 direction="pull"（旧版 vm_pull）。')
       return data
     }
     const replace = patch || revision !== undefined
@@ -46,8 +46,8 @@ export function textOperation(op, args) {
       if (revision !== undefined && prior !== revision) throw new Error('文件已变化，请重新读取。')
       let value
       try { value = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data) }
-      catch { throw new Error('文件不是有效的 UTF-8 文本，可能是二进制文件或使用了其他编码。请用 vm_pull 下载。') }
-      if (value.includes('\0')) throw new Error('文件包含空字符，可能是二进制文件。请用 vm_pull 下载。')
+      catch { throw new Error('文件不是有效的 UTF-8 文本，可能是二进制文件或使用了其他编码。请用 vm_transfer 并指定 direction="pull"（旧版 vm_pull）下载。') }
+      if (value.includes('\0')) throw new Error('文件包含空字符，可能是二进制文件。请用 vm_transfer 并指定 direction="pull"（旧版 vm_pull）下载。')
       // Paging offsets count UTF-16 code units. Never split an emoji across pages.
       const splitsPair = i => i > 0 && i < value.length && /[\uDC00-\uDFFF]/.test(value[i])
       if (splitsPair(start)) throw new Error('偏移量位于字符中间。请使用返回的 nextOffset。')

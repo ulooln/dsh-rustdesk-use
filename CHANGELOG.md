@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.2.4-beta.5
+
+- 按工作区、连接和权限动态提供工具。未连接时只提供 `vm_status`。任务列表改用 `vm_status({jobs:true})`，单文件上传和下载合并到 `vm_transfer`。依赖旧名称的配置可启用 [`legacyTools`](docs/setup.md#选择工具和通道)。
+- Computer Use 优先提供对象 API。可操作桌面但无法运行代码时保留单步入口。通过 `vm_status({help:"cua"})` 按需查阅本地文档。
+- 增加[工具定义对照测试](docs/testing.md#工具上下文对照)，覆盖断开、重连、通道切换、侧聊、审批和兼容入口。本次优化在 DSH 端生效。
+
 ## v0.2.4-beta.4
 
 - Computer Use 支持[跨窗口验证](docs/computer-use.md#跨窗口验证)。Windows 助手可等待新窗口、指定窗口直接拥有的弹窗、标题变化和窗口关闭。可在一次请求内记录操作前状态、派发一次、核对结果并返回匹配窗口。

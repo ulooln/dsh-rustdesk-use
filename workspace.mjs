@@ -80,7 +80,7 @@ function profile(t) {
 }
 
 export function createWorkspace(home, { send = createTransport(home), tunnel = openTunnel, manage = startManaged,
-  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, prepareKit, computerUse, programs, workspaceRegistry, sessions, policyOf, filePanelOptions } = {}) {
+  hostKeys = createHostKeys(), trustTimeout = 120000, enroll = setupLogin, pair = pairDesktop, prepareKit, computerUse, programs, workspaceRegistry, sessions, policyOf, filePanelOptions, toolsChanged } = {}) {
   const file = join(home, 'targets.json')
   const links = new Map()
   const pending = new Map()
@@ -89,7 +89,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
 
   // Take identity only from DSH. A conversation id is a lookup hint, never
   // a connection key. Detached side chats need not appear in the sidebar.
-  async function workspaceOf(sessionId, session) {
+  function workspaceRef(sessionId, session) {
     if (!sessionId || !workspaceRegistry) return
     const workspaces = workspaceRegistry.list()
     const visited = new Set()
@@ -97,21 +97,68 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       visited.add(sessionId)
       const matches = workspaces.filter(w => w.sessionIds.includes(sessionId))
       if (matches.length > 1) throw new Error('无法唯一确定 dsh 工作区，请检查会话归属。')
-      if (matches.length) return matches[0]
+      if (matches.length) return {workspace:matches[0]}
       const header = session?.header ?? sessions?.get(sessionId)?.header
       if (header?.cwd) {
         if (!isAbsolute(header.cwd)) return
-        try { return await workspaceRegistry.resolveByPath(header.cwd) }
-        catch (err) {
-          if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return
-          throw err
-        }
+        return {cwd:header.cwd}
       }
       // Only a DSH child without its own directory may inherit its parent.
       if (header?.origin !== 'subagent') return
       sessionId = header.parentSession
       session = undefined
     }
+  }
+
+  const resolvedPaths=new WeakMap()
+  async function workspaceOf(sessionId,session) {
+    const ref=workspaceRef(sessionId,session)
+    if (!ref?.cwd) return ref?.workspace
+    const owner=session ?? sessions?.get(sessionId)
+    try {
+      const workspace=await workspaceRegistry.resolveByPath(ref.cwd)
+      if (owner && workspace) {
+        const previous=resolvedPaths.get(owner)
+        resolvedPaths.set(owner,{cwd:ref.cwd,id:workspace.id,path:workspace.path})
+        if (previous?.id!==workspace.id && ref.cwd!==workspace.path) toolsChanged?.()
+      } else if (owner) resolvedPaths.delete(owner)
+      return workspace
+    } catch (err) {
+      if (owner) resolvedPaths.delete(owner)
+      if (err.code!=='ENOENT' && err.code!=='ENOTDIR') throw err
+    }
+  }
+
+  // Discovery is only a hint. Execution always resolves the live workspace
+  // asynchronously and rechecks channel, token, grant and caller after approval.
+  function toolProfile(session) {
+    if (!session?.id || !links.size || shutdown.signal.aborted) return {}
+    try {
+      const ref=workspaceRef(session.id,session)
+      let workspace=ref?.workspace
+      if (ref?.cwd) {
+        const cached=resolvedPaths.get(session)
+        const matches=workspaceRegistry.list().filter(w=>w.path===ref.cwd ||
+          (cached?.cwd===ref.cwd && cached.id===w.id && cached.path===w.path))
+        if (matches.length===1) workspace=matches[0]
+      }
+      const link=links.get(workspace?.id)
+      if (!link || link.abort.signal.aborted || link.pairing || link.replacing) return {}
+      const desktop=link.desktop
+      const live=desktop && !desktop.signal.aborted
+      const access=link.access.describe(session)
+      const ssh=!['blocked','high_grant_required'].includes(sshAccess(link,access))
+      const allowed=access.effect!=='blocked'
+      const command=allowed && (desktop ? !!live : ssh)
+      const dual=allowed && !!link.dual && ssh
+      let cua
+      if (live && desktop.machine.computerUse && computerUse && session.header?.origin!=='subagent') {
+        if (access.canGrant) cua='computer_use'
+        else if (allowed && (access.effect!=='workspace' || access.policy==='ask'))
+          cua=programs?.available?.(session)?'cua_run_code':'computer_use'
+      }
+      return {command,dual,cua}
+    } catch { return {} }
   }
 
   function pruneRemovedWorkspaces() {
@@ -255,6 +302,12 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   const modeOf = link => link.dual ? 'dual' : link.desktop ? 'full' : 'lite'
   const sshEnabled = link => !link.abort.signal.aborted && !link.replacing && (!link.desktop || link.dual)
   const highSSH = link => link.machine.elevated === true || ['high','system'].includes(link.machine.integrity)
+  function sshAccess(link,access) {
+    if (!sshEnabled(link) || !tokenKnown(link) || access.effect==='blocked') return 'blocked'
+    if (highSSH(link) && !(access.highGranted && access.effect==='authorized'))
+      return access.policy==='ask' ? 'prompt' : 'high_grant_required'
+    return access.effect
+  }
   const tokenKnown = link => typeof link.machine.elevated === 'boolean' &&
     ['low','medium','high','system'].includes(link.machine.integrity)
 
@@ -302,9 +355,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         ssh:{user:l.target.user,root:l.machine.root,sessionId:l.machine.sessionId,interactive:false,
           connected:!l.abort.signal.aborted,enabled:ssh,integrity:l.machine.integrity || 'unknown',
           elevated:l.machine.elevated ?? null,highPrivilege:high,
-          access:!ssh || access.effect === 'blocked' ? 'blocked' :
-            high && !(access.highGranted && access.effect === 'authorized') ?
-              (access.policy === 'ask' ? 'prompt' : 'high_grant_required') : access.effect},
+          access:sshAccess(l,access)},
         ...(desktop && {desktop:{user:desktop.machine.user,root:desktop.machine.root,sessionId:desktop.machine.sessionId,
           connected:!offline,enabled:!offline,interactive:true,integrity:desktop.machine.integrity || 'unknown',
           elevated:false,access:offline ? 'blocked' : access.effect}})
@@ -435,6 +486,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     delete link.report
     delete link.progress
     links.set(id, link)
+    if (toolsChanged) abort.signal.addEventListener('abort',toolsChanged,{once:true})
+    toolsChanged?.()
   }
 
   async function connect(id, target, body, signal) {
@@ -563,13 +616,16 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       link.dual = mode === 'dual'
       link.filePanel?.close()
       link.access.retarget()
+      toolsChanged?.()
       return
     }
     if (needsDesktop) {
       const combined = AbortSignal.any([signal, link.abort.signal, AbortSignal.timeout(45000)])
       link.pairing = true
+      toolsChanged?.()
       try {
         desktop = await pair(link.target, link.project, code, combined)
+        if (desktop.machine.computerUse) await programs?.prepare?.()
         if ((await workspaceOf(sessionId))?.id !== id) throw new Error('dsh 工作区已变化。')
         combined.throwIfAborted()
         check()
@@ -585,7 +641,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       } catch (err) {
         desktop?.close()
         throw err
-      } finally { link.pairing = false }
+      } finally { link.pairing = false; toolsChanged?.() }
     } else if (mode !== 'lite' || !link.desktop) throw new Error('无效的执行环境选择。')
     const old = link.desktop
     release(link)
@@ -600,6 +656,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       link.access.retarget()
       link.jobs = new Map()
       link.lastJob = link.lastError = link.lastDiagnostic = undefined
+      toolsChanged?.()
     }
     desktop?.signal.addEventListener('abort', resetTarget, {once:true})
     resetTarget()
@@ -777,7 +834,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
         if (link.filePanel && link.access.describe(sessions.get(sessionId),true).revision!==body.revision)
           link.filePanel.close()
         if (review) result.highReview = review
-        else release(link)
+        else { release(link); toolsChanged?.() }
       }
     } else if (action === 'disconnect') {
       detach(id)
@@ -801,7 +858,16 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   }
 
   async function tool(op, args, exec, approval) {
-    try { return await executeTool(op,args,exec,approval) }
+    const toolName='vm_'+op
+    if (op==='transfer') {
+      if (!['push','pull'].includes(args.direction)) throw new Error('direction 必须是 push 或 pull。')
+      if (args.direction==='pull' && args.replace) throw new Error('下载只允许新建文件，请勿传 replace:true。')
+      op=args.direction
+    } else if (op==='status' && args.jobs===true) {
+      if (args.job!==undefined) throw new Error('jobs 和 job 不能同时使用。')
+      op='process'
+    }
+    try { return await executeTool(op,args,exec,approval,toolName) }
     catch (err) {
       if (typeof err?.message === 'string') {
         const message = toolMessage(op,err.message)
@@ -811,7 +877,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     }
   }
 
-  async function executeTool(op, args, exec, approval) {
+  async function executeTool(op, args, exec, approval,toolName) {
     pruneRemovedWorkspaces()
     const session = exec.agent?.session
     const workspace = await workspaceOf(session?.id, session)
@@ -823,7 +889,6 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     const { target:t, project, desktop:paired } = l
     if (l.pairing) throw new Error('交互桌面正在配对，请等待切换完成。')
     const mode = modeOf(l)
-    const toolName = 'vm_' + op
     const fileTool = ['push','pull','read','write','search','apply_patch'].includes(op)
     const jobQuery = (op === 'process' || op === 'status') && args.job !== undefined
     const blocked = (reason,message) => ({state:'blocked',reason,executed:false,message})
@@ -1049,6 +1114,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
   }
 
   function invalidateAccess(session) {
+    toolsChanged?.()
     programs?.invalidate(undefined,session)
     for (const link of links.values()) {
       if(link.filePanel?.session===session)link.filePanel.close()
@@ -1057,7 +1123,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     }
   }
 
-  return { ui, tool, takeKit, invalidateAccess, beginTurn:session=>turns.add(session), endTurn, dispose() {
+  return { ui, tool, toolProfile, takeKit, invalidateAccess, beginTurn:session=>turns.add(session), endTurn, dispose() {
     shutdown.abort()
     programs?.invalidate()
     for (const id of links.keys()) detach(id)

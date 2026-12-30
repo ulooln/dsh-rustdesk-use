@@ -91,12 +91,24 @@ function outputOf(result,images) {
 const initializer = '('+installCua.toString()+')();\n'
 export function createCuaPrograms(ctx) {
   const states = new Map()
-  let local
+  let local, mounted
+  function policyFor(session) {
+    const policy=ctx.get?.('sandboxPolicy',false)?.resolve({session})
+    if (policy?.workspaceRoot && ['danger-full-access','workspace-write','read-only'].includes(policy.mode)) return policy
+  }
+  // Registry reads are synchronous. Resolve the optional provider on pairing,
+  // never start a program or touch the remote desktop to build a tool list.
+  function available(session) {
+    try {
+      return !!policyFor(session) && (compatible(mounted?.get('ptcRuntime',false)) || compatible(ctx.get?.('ptcRuntime',false)))
+    } catch { return false }
+  }
   async function provider() {
     // Keep the remote API separate from any local CUA environment initializer.
     if (ctx.isolate) {
       local ??= mount(ctx).catch(()=>{local=undefined})
-      const runtime = (await local)?.get('ptcRuntime',false)
+      mounted = await local
+      const runtime = mounted?.get('ptcRuntime',false)
       if (compatible(runtime)) return runtime
     }
     const active = ctx.get?.('ptcRuntime',false)
@@ -130,9 +142,8 @@ export function createCuaPrograms(ctx) {
     // Cordis returns a fresh service proxy on every get(). Reuse the owner’s provider.
     const runtime = state?.runtime ?? await provider()
     await check()
-    const policy = ctx.get?.('sandboxPolicy',false)?.resolve({session})
-    if (!policy?.workspaceRoot || !['danger-full-access','workspace-write','read-only'].includes(policy.mode))
-      throw new Error(unavailable)
+    const policy = policyFor(session)
+    if (!policy) throw new Error(unavailable)
     const key = JSON.stringify(policy)
     if (state && (state.desktop!==desktop || state.policy!==key ||
         state.revision!==revision || state.callerVersion!==callerVersion || state.permissions!==desktop.permissions?.version)) {
@@ -234,5 +245,5 @@ export function createCuaPrograms(ctx) {
     return {state:'ok',...(failure ?? {...output,value:result.value}),steps:steps.length,actions:steps,
       resumed,retained:!failure,...(failure && {notice:'环境已清空。已派发的操作不会回滚，请先核实结果，勿自动重试。'})}
   }
-  return {run,invalidate}
+  return {run,invalidate,available,prepare:async()=>{try {await provider()} catch { /* single-action fallback */ }}}
 }

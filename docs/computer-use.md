@@ -12,6 +12,10 @@
 | 在画布或控件不可读的界面上操作 | [输入方式](#后台消息和系统键鼠) · [坐标与长按](#相对坐标长按和粘贴) · [滚动](#按截图坐标滚动) |
 | 避免干扰用户，调查卡顿 | [用户活动](#用户输入和窗口活动) · [光标](#查看-agent-光标) · [多窗口观察](#多窗口观察) · [耗时](#computer-use-耗时统计) |
 
+**按需查阅。** 先用 `vm_status({help:"cua"})` 查看目录。将 `help` 换成 `"api"` 查看对象方法速查，`"objects"` 查看入门示例，`"locator"` 查看控件定位，`"windows"` 查看跨窗口验证。每次只返回指定主题，未连接时也可查阅。
+
+默认使用 `vm_cua_run_code`，在 DSH 本机的 Node 环境里用 `cua` 对象编排远程操作。界面操作在 Windows 上执行。仅有 `vm_computer_use` 时，使用下文的单步 JSON 示例。插件不会把失败的动作换入口重试。
+
 ## 连接和授权
 
 1. 更新插件和桌面助手，重新加载 dsh Web，配对后确认 `vm_status` 返回 `mode=full` 或 `mode=dual`，且 `capabilities.computerUse=true`。请使用已解锁的普通测试账户。窗口组件依赖 Windows PowerShell 5.1、.NET Framework 和支持每显示器 DPI 的 Windows 10/11。
