@@ -14,7 +14,7 @@ export const inject = ['tools', 'connection', 'approval', 'workspaceRegistry', '
 // Desktop's protocol handler checks dsh-app://app, removes the browser
 // origin headers and replaces the complete Cookie header. Ask DSH to
 // verify just that credential, never a bearer token or another cookie.
-function fileSource(request, connection) {
+function fileSource(request, authentication) {
   const site = request.headers.get('sec-fetch-site')
   const origin = request.headers.get('origin')
   if (site !== null && site !== 'same-origin') return 'file_origin'
@@ -35,10 +35,12 @@ function fileSource(request, connection) {
   if (site === 'same-origin') return null
   const cookie = request.headers.get('cookie')
   if (!cookie || !/^dsh-desktop-session=[A-Za-z0-9_-]+$/.test(cookie)) return 'file_source_missing'
+  if (!authentication) return 'file_desktop_service'
   try {
-    const result = connection.authentication?.authenticate({headers:{cookie}, signal:request.signal})
+    const result = authentication.authenticate({headers:{cookie}, signal:request.signal})
+    if (result?.rejection === 503) return 'file_desktop_service'
     if (result?.peer?.principal?.kind === 'owner' && !result.peer.signal?.aborted) return null
-  } catch { /* do not expose credential or provider details */ }
+  } catch { return 'file_desktop_service' }
   return 'file_desktop_auth'
 }
 
@@ -47,6 +49,14 @@ function forbidden(code) {
 }
 
 export function apply(ctx, config) {
+  // Cordis treats connection.authentication as a separate dependency.
+  // Bind it in its own scope so older Web hosts can still load the plugin.
+  let desktopAuth
+  ctx.inject?.(['connection.authentication'], scope => {
+    const service = scope['connection.authentication']
+    desktopAuth = service
+    return () => { if (desktopAuth === service) desktopAuth = undefined }
+  })
   const legacy=config?.legacyTools===true || typeof ctx.tools.include!=='function'
   let scheduled=false, disposed=false
   function toolsChanged() {
@@ -98,7 +108,7 @@ export function apply(ctx, config) {
         const body = await request.json()
         if (['fileAuthorize','fileOpen','fileRequest'].includes(body?.action)) {
           if (request.headers.get('x-dsh-file-panel') !== '1') return forbidden('file_headers')
-          const denied = fileSource(request, ctx.connection)
+          const denied = fileSource(request, desktopAuth)
           if (denied) return forbidden(denied)
         }
         const value = await vm.ui(body, request.signal)

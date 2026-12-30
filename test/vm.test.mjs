@@ -266,8 +266,13 @@ test('real DSH defineTool, route header and no remote tools before attachment',
     assert.equal(name, 'dsh-rustdesk-use')
     hook.deregister()
     const registered = new Map()
-    let route
+    let route,bindAuth,unbindAuth
+    function setAuth(service) {
+      unbindAuth?.()
+      unbindAuth=service && bindAuth({'connection.authentication':service})
+    }
     const ctx = { workspaceRegistry: registry(['one','two']), sessions: new Map(),
+      inject(deps,fn) { assert.deepEqual(deps,['connection.authentication']);bindAuth=fn },
       effect: fn => fn(), tools: { register(t) { registered.set(t.name, t) } },
       connection: { fetch: { register(r) { route = r } } }, approval: allow }
     apply(ctx, { home: await mkdtemp(join(base, 'dsh-vm-plugin-')) })
@@ -303,13 +308,13 @@ test('real DSH defineTool, route header and no remote tools before attachment',
       await check({'x-dsh-file-panel':'1',origin:'http://localhost'},200,undefined,'http://localhost/api/rustdesk-use')
       await check({'x-dsh-file-panel':'1'},403,'file_source_missing')
       await check({cookie:desktop.cookie},403,'file_headers')
-      ctx.connection.authentication=undefined
-      await check(desktop,403,'file_desktop_auth')
+      setAuth(undefined)
+      await check(desktop,403,'file_desktop_service')
       const calls=[]
-      ctx.connection.authentication={authenticate({headers}) {
+      setAuth({authenticate({headers}) {
         calls.push(headers)
         return headers.cookie===desktop.cookie ? {peer:{principal:{kind:'owner'},signal}} : {rejection:401}
-      }}
+      }})
       await check({...desktop,'sec-fetch-site':'same-site'},403,'file_origin')
       await check({...desktop,origin:'null'},403,'file_origin')
       await check({...desktop,origin:'https://elsewhere.example','sec-fetch-site':'same-origin'},403,'file_origin')
@@ -320,11 +325,16 @@ test('real DSH defineTool, route header and no remote tools before attachment',
       assert.deepEqual(calls,[{cookie:desktop.cookie}])
       await check({...desktop,cookie:'dsh-desktop-session=wrong'},403,'file_desktop_auth')
       for(const peer of [{principal:{kind:'remote'},signal},{principal:{kind:'owner'},signal:AbortSignal.abort()}]){
-        ctx.connection.authentication={authenticate:()=>({peer})}
+        setAuth({authenticate:()=>({peer})})
         await check(desktop,403,'file_desktop_auth')
       }
-      ctx.connection.authentication={authenticate(){throw Error('private')}}
-      await check(desktop,403,'file_desktop_auth')
+      setAuth({authenticate:()=>({rejection:503})})
+      await check(desktop,403,'file_desktop_service')
+      setAuth({authenticate(){throw Error('private')}})
+      await check(desktop,403,'file_desktop_service')
+      setAuth(undefined)
+      await check(desktop,403,'file_desktop_service')
+      await check(web,200)
     }
     assert.equal((await route.fetch(new Request('http://localhost/api/rustdesk-use?desktopKit=bad'))).status,404)
     assert.equal((await (await call({ 'content-type': 'application/json', 'x-dsh-rustdesk-use': '1' })).json()).ok, true)
@@ -333,4 +343,49 @@ test('real DSH defineTool, route header and no remote tools before attachment',
     const computer = registered.get('vm_computer_use')
     assert.match((await computer.execute({method:'getApps'},exec)).message,/没有绑定/)
     assert.match(await registered.get('vm_status').execute({}, exec), /没有绑定/)
+  })
+
+test('Cordis scopes desktop authentication separately from connection and leaves Web available',
+  {skip:!process.env.DSH_TOOLS_ENTRY},async t=>{
+    const {createRequire,registerHooks}=await import('node:module')
+    const entry=process.env.DSH_TOOLS_ENTRY
+    const {Context,Service}=await import(pathToFileURL(createRequire(entry).resolve('@deepseek-ai/cordis')))
+    const hooks=registerHooks({resolve(spec,ctx,next){
+      return spec==='@deepseek-ai/dsh-tools'?{url:pathToFileURL(entry).href,shortCircuit:true}:next(spec,ctx)
+    }})
+    t.after(()=>hooks.deregister())
+    const plugin=await import('../index.js')
+    const ctx=new Context()
+    ctx.provide('tools',{register(){}})
+    ctx.provide('sessions',new Map())
+    ctx.provide('workspaceRegistry',registry(['one']))
+    ctx.provide('approval',allow)
+    let route,calls=0
+    // A plain {connection:{authentication}} fixture misses Cordis access checks.
+    class Connection extends Service {
+      get fetch() { return {register:r=>{route=r}} }
+    }
+    new Connection(ctx,'connection')
+    const cookie='dsh-desktop-session='+'b'.repeat(43)
+    class Auth extends Service {
+      authenticate({headers}) {
+        calls++
+        return headers.cookie===cookie?{peer:{principal:{kind:'owner'},signal}}:{rejection:401}
+      }
+    }
+    new Auth(ctx,'connection.authentication')
+    const fiber=ctx.plugin(plugin,{home:await mkdtemp(join(base,'dsh-file-ctx-'))})
+    t.after(()=>fiber.dispose())
+    await fiber
+    const panel=async extra=>route.fetch(new Request('http://dsh.internal/api/rustdesk-use',{
+      method:'POST',headers:{'content-type':'application/json','x-dsh-rustdesk-use':'1','x-dsh-file-panel':'1',...extra},
+      body:JSON.stringify({action:'fileAuthorize'})
+    }))
+    const response=await panel({cookie})
+    assert.equal(response.status,200)
+    assert.match((await response.json()).message,/文件管理会话已变化/)
+    assert.equal((await panel({cookie:cookie+'x'})).status,403)
+    assert.equal(calls,2)
+    assert.equal((await panel({'sec-fetch-site':'same-origin'})).status,200)
+    assert.equal(calls,2)
   })

@@ -157,7 +157,8 @@ window.__ModuleLoader__.load({
           file_headers:'缺少文件面板标识。请刷新 DSH，并检查代理是否保留 X-DSH-File-Panel。',
           file_origin:'来源与 DSH 地址不匹配。请从 DSH 原窗口打开，并检查代理的 Host 和 Origin 配置。',
           file_source_missing:'未能验证请求来源。桌面版请完全退出并重新打开 DSH，Web 版请核对访问地址和代理设置。',
-          file_desktop_auth:'DSH 桌面会话验证失败。请完全退出并重新打开 DSH，然后重新连接。'
+          file_desktop_service:'插件未能使用 DSH 桌面认证服务。请检查插件是否已更新，并查看 DSH 插件加载日志。',
+          file_desktop_auth:'DSH 未接受当前桌面会话。请核对 DSH 登录状态和当前使用的配置。'
         }
         return prefix + (typeof code==='string' && Object.hasOwn(hints,code) ? hints[code] :
           'DSH 或代理拒绝访问。请检查当前 DSH 登录状态和访问权限。')

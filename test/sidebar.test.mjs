@@ -194,7 +194,8 @@ test('file button obtains a one-use grant, keeps both secrets outside the frame 
 
 test('file panel explains host and plugin denials without displaying arbitrary response text or replaying',async()=>{
   for(const [status,code,hint] of [[401,null,/登录已失效/],[403,null,/代理拒绝/],[403,'file_origin',/来源与/],
-    [403,'file_desktop_auth',/桌面会话/],[403,'file_headers',/面板标识/],[403,'file_source_missing',/验证请求来源/],
+    [403,'file_desktop_service',/桌面认证服务/],[403,'file_desktop_auth',/桌面会话/],
+    [403,'file_headers',/面板标识/],[403,'file_source_missing',/验证请求来源/],
     [403,'cross_site',/跨站/],[403,'request_headers',/请求标识/],[404,null,/插件接口/],[502,null,/服务暂时不可用/]]) {
     let count=0
     const panel=await openFiles(async()=>{
