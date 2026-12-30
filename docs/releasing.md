@@ -1,35 +1,48 @@
-# 从源码构建 GitHub 测试版
+# 构建与核验 0.2.3
 
-在完整源码仓库根目录操作。构建使用 Python 标准库和 Node.js 22 或更新版本，测试使用 Node.js。安装插件时无需 Python。打包脚本只写本地文件，不访问仓库，也不发布到 npm。
+[版本说明](releases/v0.2.3.md) · [验证清单](testing.md) · [安装指南](setup.md#3-安装插件)
 
-## 1. 核对版本
+从仓库根目录运行以下命令。建议使用 Node.js 24 和 Python 3.9 或更高版本。Windows 上可将 `python3` 换成 `python`。构建只使用标准库和仓库文件，无需发布到 npm。
 
-版本以 `package.json` 为准。核对中英文 README、更新记录和部署教程中的版本与文件名。检查截图仅含示例值。
+## 直接从已提交的源码打包
 
-## 2. 准备在线更新信息
-
-从 `0.2.2-beta.7` 起，先把版本号和本版 Windows 助手所需的全部源码提交到本地 Git，再在仓库根目录运行 `node scripts/pin-desktop.mjs`。脚本从该提交重建文件清单并与工作树比较，生成 `windows-update.json`。把它随下一次提交推送到 main。保留清单引用的提交，避免压缩或改写该提交。若变更了 Windows 包内容，需要重新提交来源并刷新清单。检查、下载与验证都不依赖 GitHub Release。
-
-## 3. 测试和打包
-
-建议使用 Node.js 24 及 Python 3.9 或以上。按[测试清单](testing.md)配置本地开发环境。在 Windows 上可将 `python3` 换成 `python`。
+使用仓库已有的 `windows-update.json`，正常构建无需重写更新清单。
 
 ```sh
-npm test
 python3 -B scripts/package.py
 cd dist
 sha256sum -c SHA256SUMS
 ```
 
-脚本按照 `package.json` 的 `files` 字段制作带有 `package/` 前缀的 TGZ。Windows ZIP 与面板共用 `desktop-kit.mjs`，包含助手、运行器、安装与移除脚本、版本、校验清单和说明。脚本会重新读取压缩包并逐项对比，最后生成 `SHA256SUMS`。输出目录可用第一个参数指定。只使用本次生成的三个文件。
+在 Windows PowerShell 的仓库根目录也可以核对两个文件。
 
-在隔离的 dsh Web profile 里加载新 TGZ，核对左侧栏及保存主机功能。在 Windows 端使用同版本 ZIP，按[部署指南](setup.md)和测试清单记录实机结果。在发布正文注明尚未验证的场景。
+```powershell
+Get-Content -LiteralPath .\dist\SHA256SUMS | ForEach-Object {
+    $expected, $file = $_ -split '  ', 2
+    $actual = (Get-FileHash -LiteralPath (Join-Path .\dist $file) -Algorithm SHA256).Hash
+    if ($actual -ne $expected) { throw "文件校验失败 $file" }
+    Write-Output "通过 $file"
+}
+```
 
-## 4. 可选的 GitHub 预发布
+| 文件 | 用途 |
+| --- | --- |
+| `dsh-rustdesk-use-0.2.3.tgz` | 安装在 DSH 服务端。内容由 `package.json` 的 `files` 字段决定，归档前缀是 `package/` |
+| `dsh-rustdesk-use-windows-0.2.3.zip` | 需要交互桌面时可在目标机手动安装。内含助手、运行器脚本、安装和移除入口、清单与离线说明 |
+| `SHA256SUMS` | 校验同批构建的两个文件。请从可信来源取得校验清单 |
 
-1. 只提交仓库源码。确认根目录包含 `package.json`、`LICENSE` 和 `.github/`，不包含本机凭据、主机清单、测试目录和安装包。
-2. 在 GitHub 仓库的 About 中添加 `dsh-plugin` 主题。版本标签应指向打包所用源码的提交，避免重新使用已发布的标签。
-3. 进入 Releases，建立新草稿。选择与本次版本相符的标签和说明。上传 TGZ、Windows ZIP 及 `SHA256SUMS`。
-4. 勾选 **Set as a pre-release**。检查草稿中的仓库、标签、附件和链接，再由维护者决定何时发布。此仓库没有自动推送或发布流程。
+可以把输出目录作为第一个参数，例如 `python3 -B scripts/package.py ./dist-local`。脚本回读安装包并核对文件和版本。ZIP 与面板使用同一份 Windows 组件清单。安装脚本可以在解压后的目录运行 `.\desktop-setup.ps1 -VerifyOnly` 做只读检查。
 
-参考 [dsh 插件发布指南](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.zh.md) 和 [GitHub Release 管理指南](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)。
+## 维护者升级版本
+
+1. 以 `package.json` 为版本来源，核对两份 README、部署指南、Windows 离线说明、版本说明和更新记录。插件包需要包含文档引用的相对路径文件。历史记录保留原版本。
+2. 在本地提交 Windows 组件及其依赖、文档和版本号。执行 `node scripts/pin-desktop.mjs`，从这个提交重建 Windows 清单，核对工作树并写出 `windows-update.json`。它包含版本、来源提交和清单摘要。
+3. 检查两次提交之间的差异。若又改动了 Windows 包中的内容，包括 `docs/windows.md`、`THIRD_PARTY.md` 和嵌入的 `desktop-window.cs`，先提交变更，再生成一次清单。保留被引用的源码提交，避免合并压缩后导致下载来源失效。
+4. 在配好[测试环境](testing.md#从源码复查)的主机运行 `npm test`，检查失败、取消和跳过项。使用上面的打包命令生成并核验 TGZ、ZIP 和 SHA-256 校验文件。复查测试版升级、已安装同版、拒绝降级和清单不匹配。
+5. 提交更新清单。推送时保证来源提交和包含清单的提交都可从目标分支访问。Windows 助手的 **U** 在线检查读取 `main/windows-update.json`，随后按固定提交获取文件，与 GitHub Release 独立。
+
+## 分发检查
+
+- 源码安装用户先确认实际 Web profile 和插件版本。手动更新助手时在 Windows 确认目标版本，再配对检查运行中的版本。
+- 如需发布 GitHub Release，标签应指向包含最终更新清单的提交。使用同一提交生成的两个包和 `SHA256SUMS`，附上对应版本说明。正式版不要勾选预发布。
+- 核对变更中没有真实主机配置、凭据、测试结果、未脱敏截图和本地构建目录。不要将本机回环验证描述为双机网络实测。

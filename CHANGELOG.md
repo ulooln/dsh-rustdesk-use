@@ -1,5 +1,14 @@
 # 更新记录
 
+## v0.2.3
+
+[正式版说明](docs/releases/v0.2.3.md) · [升级指南](docs/setup.md#从旧版升级)
+
+- 汇总 0.2.3 系列的 Windows 自动化功能，支持辅助功能树、元素操作、后台窗口消息、独立系统输入授权，以及持久 Node 程序和多窗口观察。
+- 智能等待和操作后验证在 Windows 端执行。验证超时保留派发状态，不重复执行动作。
+- 用户可在双栏文件面板使用 SFTP、ZIP64、回收站和双向断点续传。大文件传输与模型的单文件工具独立。
+- 从 0.2.3-beta.19 升级时，原生 CUA 仍使用 0.3.0-rc.5。更新插件和助手并重新配对即可。本次同步了中英文说明、分主题指南、安装包和版本升级测试。
+
 ## v0.2.3-beta.19
 
 - Computer Use 新增窗口、控件、文字、控件消失、界面变化和界面稳定六种等待。Windows 助手在目标机轮询，每次等待只占一个远程请求。
@@ -32,7 +41,7 @@
 
 - 远程 Computer Use 按对话、应用和窗口分别保留最近的截图和辅助功能树。每次配对最多保留四组，按最近使用顺序回收。切换窗口、刷新列表或普通后台悬停可以复用仍有效的观察。
 - `vm_cua_run_code` 新增 `w.lastScreenshot`。与 `w.lastTree` 一样可读取已有结果，无需请求 Windows。主动调用截图和读树方法始终重新采集。
-- 更新插件和 Windows 助手并重新配对后，检查 `getCapabilities.multiWindowObservations`。旧助手继续使用单窗口机制。详情见[多窗口观察](docs/setup.md#多窗口观察)。
+- 更新插件和 Windows 助手并重新配对后，检查 `getCapabilities.multiWindowObservations`。旧助手继续使用单窗口机制。详情见[多窗口观察](docs/computer-use.md#多窗口观察)。
 
 ## v0.2.3-beta.13
 

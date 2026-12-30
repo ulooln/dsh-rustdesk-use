@@ -1,6 +1,6 @@
-name: 测试版问题反馈
-description: 反馈安装、连接、文件传输或命令执行问题
-title: "[Beta] "
+name: 问题反馈
+description: 反馈安装升级、主机连接、文件传输、命令执行或桌面操作问题
+title: "[Bug] "
 body:
   - type: markdown
     attributes:
@@ -10,8 +10,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: 插件与 dsh 版本
-      placeholder: v0.2.0-beta.1 / dsh Web 0.2.2-rc.5
+      label: 插件、Windows 助手与 DSH 版本
+      placeholder: 插件 0.2.3 / 助手 0.2.3 或未配对 / DSH Web 版本
     validations:
       required: true
   - type: textarea
@@ -41,6 +41,20 @@ body:
         - 自建服务器
         - 跟随客户端
         - 不适用
+  - type: dropdown
+    id: channel
+    attributes:
+      label: 运行模式
+      options:
+        - 尚未连接或不适用
+        - SSH 通道
+        - 交互桌面通道
+        - 双通道
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 可选的诊断信息
+      description: 文件问题注明传输方向、普通或压缩、失败阶段。桌面问题注明原生组件版本、方法、是否已派发和验证结果。请勿填写真实路径、截图内容或密钥。
   - type: textarea
     id: reproduce
     attributes:

@@ -10,7 +10,7 @@ import { desktopKit } from '../desktop-kit.mjs'
 import { sha256 } from '../wire.mjs'
 import { copyFile, mkdtemp, readFile, mkdir, writeFile, unlink, rename } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve, dirname, basename } from 'node:path'
+import { join, resolve, dirname, basename, posix } from 'node:path'
 import * as deploy from '../deploy.mjs'
 import { createWorkspace } from '../workspace.mjs'
 import { registry } from './registry.mjs'
@@ -21,6 +21,34 @@ const profile = { name:'lab', port:22011, user:'tester', rustdeskId:'123456789',
   identityFile:resolve('key'),exchangeDir:resolve('.') }
 const machine = {integrity:'medium',elevated:false,sessionId:0,state:'ready',os:'Windows',hostname:'WIN',arch:'x64',root:'C:\\Users\\tester\\DshVM\\work\\demo'}
 const runner = {path:'%USERPROFILE%\\DshVM\\runtime'}
+
+test('bundled guides have valid JSON examples, internal navigation and packaged images',async()=>{
+  const root = new URL('../', import.meta.url)
+  const pkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8'))
+  const files = new Set(['package.json', ...pkg.files])
+  const docs = new Map()
+  for (const file of files) {
+    if (file.endsWith('.md')) docs.set(file, await readFile(new URL(file, root), 'utf8'))
+  }
+  for (const [name, md] of docs) {
+    const body = md.replace(/^\x60{3}([^\n]*)\n([\s\S]*?)^\x60{3}\s*$/gm, (_, language, code) => {
+      if (language.trim() === 'json') assert.doesNotThrow(() => JSON.parse(code), name)
+      return ''
+    })
+    for (const match of body.matchAll(/\]\(([^)\s]+)\)|<img\s+[^>]*src="([^"]+)"/g)) {
+      const ref = match[1] ?? match[2]
+      if (/^(?:https?:|mailto:)/.test(ref)) continue
+      const [path, anchor] = ref.split('#')
+      const file = path ? posix.join(posix.dirname(name), path) : name
+      assert.ok(files.has(file), name + ' -> ' + ref)
+      if (anchor) {
+        const headings = [...docs.get(file).matchAll(/^#+ (.+)$/gm)].map(([, title]) =>
+          title.toLowerCase().trim().replace(/[^\p{L}\p{N}_ -]/gu, '').replaceAll(' ', '-'))
+        assert.ok(headings.includes(anchor), name + ' -> ' + ref)
+      }
+    }
+  }
+})
 
 test('manual helper kit includes its dependencies, with no cross-account staging entry',async()=>{
   const manifest=JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8'))
@@ -197,6 +225,20 @@ test('desktop updates order prereleases numerically and ignore equal, older and 
   for(const candidate of ['0.2.1','0.2.1-beta.11','0.2.0','invalid','0.2.2-beta.1-extra']) {
     assert.equal(newerHelper(candidate,'0.2.1'),false)
   }
+})
+
+test('stable 0.2.3 replaces beta.19 once, without offering a downgrade or a reinstall',async()=>{
+  const dir=await home()
+  for (const version of ['0.2.3-beta.19','0.2.3']) {
+    const manifest=Buffer.from(JSON.stringify({version}))
+    const folder=join(dir,'desktop-'+sha256(manifest).slice(0,24))
+    await mkdir(folder)
+    await writeFile(join(folder,'desktop-manifest.json'),manifest)
+  }
+  assert.equal((await availableUpdate(dir,'0.2.3-beta.19')).version,'0.2.3')
+  assert.equal(await availableUpdate(dir,'0.2.3'),undefined)
+  assert.equal(await availableUpdate(dir,'0.2.4-beta.1'),undefined)
+  assert.equal(newerHelper('0.2.3-beta.19','0.2.3'),false)
 })
 
 test('only matching manifests in managed folders are offered, newest first',async()=>{

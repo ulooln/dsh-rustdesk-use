@@ -684,7 +684,7 @@ window.__ModuleLoader__.load({
           sshInstall && sshInstall.source !== 'same' && hint((sshInstall.source === 'manual' ?
             '该账户尚未设置更新目录。' : '该账户的更新目录与本次运行器目录不同。') + '请使用本次安装入口确认新的更新目录。'),
           failed && h('small',{className:'warn',role:'status'},setup.message),
-          failed && !desktop?.connected && hint('已有助手仍可按 P 配对。助手 beta.7 起可在空闲时按 U 独立联网检查更新。旧版可用下方手动 ZIP。'),
+          failed && !desktop?.connected && hint('已有助手仍可按 P 配对。需要更新时，先用 D 断开配对，再按 U 检查更新。也可用下方的手动 ZIP。'),
           setup?.diagnostic && h('details',{className:'log'},
             h('summary',null,failed ? '查看助手错误日志（已脱敏）' : '查看助手准备日志（已脱敏）'),
             h('pre',null,setup.diagnostic)),

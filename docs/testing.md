@@ -1,6 +1,45 @@
-# Beta 验证清单
+# 验证与回归测试
 
-[部署指南](setup.md) · [报告问题](https://github.com/ulooln/dsh-rustdesk-use/issues)
+[部署指南](setup.md) · [正式版说明](releases/v0.2.3.md) · [构建指南](releasing.md) · [报告问题](https://github.com/ulooln/dsh-rustdesk-use/issues)
+
+## 选择测试范围
+
+日常改动可以定向运行相关用例。准备正式版时，先确认测试依赖和跳过项，再运行完整套件、构建两个安装包并检查更新清单。
+
+| 涉及的功能 | 在仓库根目录运行 |
+| --- | --- |
+| 通道、授权、工作区 | `node --test test/dual.test.mjs test/access.test.mjs test/modes.test.mjs test/vm.test.mjs` |
+| 文件面板与断点续传 | `node --test test/file-manager.test.mjs test/file-resume.test.mjs` |
+| 桌面助手、安装升级、沙箱 | `node --test test/desktop.test.mjs test/desktop-setup.test.mjs test/sandbox.test.mjs` |
+| Computer Use 与持久代码 | `node --test test/computer-use.test.mjs test/cua-program.test.mjs` |
+| 隧道、SSH、登录与部署 | `node --test test/managed.test.mjs test/hostkey.test.mjs test/login.test.mjs test/deploy.test.mjs` |
+| 侧栏和进度 | `node --test test/sidebar.test.mjs test/progress.test.mjs` |
+
+## 从源码复查
+
+Node.js 24 下在仓库根目录运行下列命令。Windows 子进程测试只在 Windows 上运行。设置 `DSH_TOOLS_ENTRY` 为本地开发环境的 `@deepseek-ai/dsh-tools/lib/index.js` 绝对路径，才会运行真实 dsh 工具定义测试。测试临时目录可用 `VM_TEST_DIR` 指向一个已创建的专用目录。
+
+```sh
+npm test
+```
+
+可选的 Windows 沙箱测试从 `VM_TEST_KOFFI_DIR` 读取通过 `npm pack @koromix/koffi-win32-x64@3.1.1 @koromix/koffi-win32-arm64@3.1.1 --ignore-scripts` 预先下载的两个官方 TGZ。测试只对临时目录设置工作区 ACL，未提供压缩包时跳过依赖它的用例。
+
+在已解锁的普通 Windows 测试桌面中设置 `VM_TEST_DESKTOP=1` 可运行原生交互桌面测试。它使用临时工作区，不注册登录启动。
+
+测试不需要真实 RustDesk 密码，也不主动连接任何测试主机。
+
+| 可选测试环境变量 | 启用的检查 |
+| --- | --- |
+| `VM_TEST_DIR` | 已创建的私有临时目录，测试文件与真实项目分开 |
+| `DSH_TOOLS_ENTRY` | DSH 工具定义和持久 Node 运行时，需提供已安装依赖的入口 |
+| `VM_TEST_SFTP` | Git for Windows 的 `usr/lib/ssh/sftp-server.exe`，同一安装的 `usr/bin` 需在测试进程 PATH 内 |
+| `VM_TEST_KOFFI_DIR` | x64、ARM64 的 Koffi 3.1.1 离线压缩包 |
+| `VM_TEST_DESKTOP=1` | 已解锁的普通权限 Windows 桌面 |
+| `VM_TEST_NATIVE_CUA` | 通过校验的原生 CUA 0.3.0-rc.5 目录。用例会打开专用 WinForms 测试窗口 |
+| `VM_TEST_SCROLL=1` | 额外启用真实系统鼠标移动与双轴滚动，仅在空闲测试机上使用 |
+
+如果 Windows PowerShell 5.1 子进程无法找到 `Get-FileHash`，核对它实际加载的 `Microsoft.PowerShell.Utility` 和继承的 `PSModulePath`。在独立测试终端使用系统 Windows PowerShell 模块目录，保留安装器的完整性检查。
 
 ## 双栏文件传输
 
@@ -14,9 +53,9 @@
 
 大目录验收时，从上一级选择含 20,000 个以上小文件的目录，检查直接复制在读完整个目录前已显示写入字节数。分别在两侧使用 **压缩** 的三个选项，核对中文文件名、空文件夹、未改动的原件、同名处理以及解压后的文件哈希。生成 ZIP 后可用 Python 标准库 `python -m zipfile -t 文件名.zip` 独立校验。验证 ZIP64 时加入超过 4 GiB 的文件或至少 65,535 个条目。使用全零文件只验证容量，实测速率应使用真实样本。
 
-## 当前验证范围
+## 历史验证覆盖与待核对场景
 
-| 项目 | 本版证据 |
+| 项目 | 已有测试与实机检查范围 |
 | --- | --- |
 | 助手自动准备 | 在 Windows 验证 SFTP 续传、完整文件恢复、解压复用、冲突保护、HTTPS 备用路径和在线更新来源限制。测试使用本地 HTTP 响应替身，设置 `VM_TEST_SFTP` 指向 Git for Windows 的 `usr/lib/ssh/sftp-server.exe` 可用真实 SFTP 子系统测试。桌面弹窗和双账户实机安装需另行验证 |
 | 助手安装文件 | 校验 ZIP、版本、清单、一次性链接、传输复用、冲突保护和权限限制。用 PowerShell 只读校验模式测试完整包和损坏包，未修改登录启动项 |
@@ -95,17 +134,17 @@ exit $LASTEXITCODE
 
 随后用 `vm_pull` 取回 `version.txt`。每次调用都是新 PowerShell 进程，多步命令要显式核对每个原生程序的退出码。不要假设上次执行中的环境变量或当前路径会延续。
 
-## 验证 beta.10 修复
+## 验证窗口枚举与沙箱准备
 
-- 从 beta.9 更新后重新配对，在普通桌面账户中打开记事本，确认 `getApps` 可列出普通窗口，管理员窗口仍不可用。回归测试会在 Windows PowerShell 5.1 中用仅有查询权限的令牌检查当前进程所属账户和管理员状态。
+- 更新助手并重新配对，在普通桌面账户中打开记事本，确认 `getApps` 可列出普通窗口，管理员窗口仍不可用。回归测试会在 Windows PowerShell 5.1 中用仅有查询权限的令牌检查当前进程所属账户和管理员状态。
 - 在安装版助手上检查 `workspaceSandbox`，选择「工作区操作」，分别测试工作区内写入成功、区外写入被拒绝。模拟断网、包摘要错误和已有冲突文件时，检查失败原因和原文件保留情况。
 - 搜索 50、100 个匹配项应分别在第一页、第二页结束。核对空查询、二进制文件和不存在的任务 ID 的中文错误。检查 `Write-Error` 的即时结果和任务记录查询均保留错误描述及原退出码。
 
 ## 验证原生 CUA、窗口还原与元素操作
 
-beta.12 增加了窗口属性和截图对象的验证。配对测试会检查 WinForms 窗口最小化、还原时的可见性及屏幕范围，并在读树和截图后查询应用级动作定义，再使用原有控件。Node PTC 用例验证重复获取对象、刷新属性和旧助手回退。模拟附件服务另测附件尺寸、模型像素尺寸不同及路径映射缺失的情况。
+配对测试会检查 WinForms 窗口最小化、还原时的可见性及屏幕范围，并在读树和截图后查询应用级动作定义，再使用原有控件。Node PTC 用例验证重复获取对象、刷新属性和旧助手回退。模拟附件服务另测附件尺寸、模型像素尺寸不同及路径映射缺失的情况。
 
-在 beta.11 的测试中，后台用例由独立 WinForms 窗口核对 Ctrl 点击、Shift 右键拖拽、中键拖拽的实际按钮消息、修饰标志和焦点。元素测试检查按钮收到的 Ctrl 标志。只有在空闲的专用测试桌面上，才额外设置 `VM_TEST_SCROLL=1` 测试系统滚轮。此选项会短暂激活测试窗口、移动系统指针并向窗口发送一次双轴滚动，指针仍停在测试点时会还原位置。测试核对两轴的方向和独立授权，不操作用户文件。
+后台用例由独立 WinForms 窗口核对 Ctrl 点击、Shift 右键拖拽、中键拖拽的实际按钮消息、修饰标志和焦点。元素测试检查按钮收到的 Ctrl 标志。只有在空闲的专用测试桌面上，才额外设置 `VM_TEST_SCROLL=1` 测试系统滚轮。此选项会短暂激活测试窗口、移动系统指针并向窗口发送一次双轴滚动，指针仍停在测试点时会还原位置。测试核对两轴的方向和独立授权，不操作用户文件。
 
 Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目录（包含 `cua-helper.json`）。在普通账户的已解锁测试桌面上运行 `node --test test/desktop.test.mjs`。可选实测会编译并短暂显示两个专用测试窗口，经本机回环配对通道分别验证原生和 Win32 还原、焦点、应用授权与重复调用。两个窗口使用同一可执行文件，其中一个设置独立的应用用户模型 ID（AUMID）。测试会在另一窗口读树后改变其 AUMID，验证旧快照被拒绝、重新读树后仍可操作。还原后会在测试窗口中加入输入框、按钮和复选框，核对树的截断和快照替换、文本修改与选择、按钮触发、复选框切换、中文参数、另一窗口保持原状以及不受支持的动作被拒。不会发送按键或抓取桌面。未指定组件目录时跳过此项。
 
@@ -136,12 +175,12 @@ Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目�
 
 1. 运行 `node --test test/computer-use.test.mjs test/cua-program.test.mjs`，核对条件校验、重名、内容转义、不完整控件树、超时、取消、旧助手拦截和过期快照。
 2. 设置 `VM_TEST_NATIVE_CUA` 指向校验通过的 Windows CUA 0.3.0-rc.5，运行 `node --test --test-name-pattern="one paired request|paired Windows CUA restores" test/desktop.test.mjs`。前者模拟多轮窗口查询和锁屏，后者在专用 WinForms 窗口验证真实控件赋值和按钮派发。
-3. 在远程测试机按[操作示例](setup.md#智能等待和结果验证)测试延迟出现的控件。核对多次轮询只有一条桌面请求。改用不会出现的验证文字，核对 `dispatched:true`、`verification.verified:false` 和目标控件的触发次数。
+3. 在远程测试机按[操作示例](computer-use.md#智能等待和结果验证)测试延迟出现的控件。核对多次轮询只有一条桌面请求。改用不会出现的验证文字，核对 `dispatched:true`、`verification.verified:false` 和目标控件的触发次数。
 
 ## 验证持久桌面程序
 
 1. 设置 `DSH_TOOLS_ENTRY` 指向装有 Node PTC 的 dsh 环境中 `@deepseek-ai/dsh-tools` 的入口文件。执行 `node --test test/cua-program.test.mjs test/modes.test.mjs`。运行时测试使用真实 Node 子进程和模拟的桌面回执。未设置时跳过该集成项。
-2. 端到端复核时，按[连续操作示例](setup.md#在对话中连续操作窗口)跨调用读取同一窗口的树和截图。确认只有选中的截图出现在对话中。侧聊读不到主聊变量。
+2. 端到端复核时，按[连续操作示例](computer-use.md#在对话中连续操作窗口)跨调用读取同一窗口的树和截图。确认只有选中的截图出现在对话中。侧聊读不到主聊变量。
 3. 分别拒绝应用和系统键鼠授权，检查后面的动作未派发。用 `reset:true`、撤销连接授权和重新配对分别验证旧变量无法复用。测试窗口使用空白内容，勿在实际文档上试写。
 
 ## 验证 Computer Use 授权卡
@@ -165,7 +204,7 @@ Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目�
 
 1. 在专用虚拟机空白记事本中测试。确认 SSH 通道和旧助手均拒绝 `vm_computer_use`。切换交互桌面通道，核对助手版本、账户和 `capabilities.computerUse`。
 2. 调用 `getApps` 和 `getWindows`。拒绝应用访问后应无法读取标题或截图。重新配对并允许应用后，先截图，使用默认后台消息点击空白区域，确认没有系统键鼠授权卡。再切到前台，重新截图后显式用 `useSystemInput: true` 点击。确认 dsh 单独请求系统键鼠权限，Windows 助手不重复询问。
-3. 核对桌面助手版本至少为 `0.2.3-beta.15`。在 100% 和 150% 缩放下，分别用主屏和位于左侧的副屏验证。窗口未最大化时，边框应贴合可见边缘，多次截图和输入之间不闪烁，截图不含提示层。移动、缩放和最大化后继续跟随。轮次结束后边框淡出，断开时立即清理。
+3. 核对桌面助手版本为 `0.2.3`。在 100% 和 150% 缩放下，分别用主屏和位于左侧的副屏验证。窗口未最大化时，边框应贴合可见边缘，多次截图和输入之间不闪烁，截图不含提示层。移动、缩放和最大化后继续跟随。轮次结束后边框淡出，断开时立即清理。
 4. 使用 `useSystemInput: true` 分别移动、单击、双击、拖动、上下滚动。检查状态条文字、按压次数和落点。点击状态条默认位置时，提示应让开，应用应收到点击。切换系统鼠标与后台消息时，发光箭头应保持连续。系统指针和应用自定义光标应保持原样。空闲 11 秒后状态框应变淡但仍可见，继续操作时恢复亮度。
 5. 调整窗口大小后旧坐标应失效。锁屏、断开、撤销权限或切换侧聊后，原授权不能继续使用。用助手的 D 断开配对。
 
@@ -184,20 +223,6 @@ Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目�
 | 连接后运行器无响应 | 检查主机设置中的运行器目录、读写和执行权限、系统架构及测试账户的登录环境 |
 | `started`、超时或断线 | 通过 `vm_status` 加任务 ID 读取记录。无法确认时先检查远端进程，避免重复执行安装或构建 |
 | 输出截断 | 每路只保留末尾 24 KiB。完整日志写入文件后下载，单文件不超过 64 MiB |
-
-## 从源码复查
-
-Node.js 24 下在仓库根目录运行下列命令。Windows 子进程测试只在 Windows 上运行。设置 `DSH_TOOLS_ENTRY` 为本地开发环境的 `@deepseek-ai/dsh-tools/lib/index.js` 绝对路径，才会运行真实 dsh 工具定义测试。测试临时目录可用 `VM_TEST_DIR` 指向一个已创建的专用目录。
-
-```sh
-npm test
-```
-
-可选的 Windows 沙箱测试从 `VM_TEST_KOFFI_DIR` 读取通过 `npm pack @koromix/koffi-win32-x64@3.1.1 @koromix/koffi-win32-arm64@3.1.1 --ignore-scripts` 预先下载的两个官方 TGZ。测试只对临时目录设置工作区 ACL，未提供压缩包时跳过依赖它的用例。
-
-在已解锁的普通 Windows 测试桌面中设置 `VM_TEST_DESKTOP=1` 可运行原生交互桌面测试。它使用临时工作区，不注册登录启动。
-
-测试不需要真实 RustDesk 密码，也不主动连接任何测试主机。
 
 ## 多窗口观察回归
 
@@ -220,6 +245,8 @@ node scripts/benchmark-cua.mjs --compare 'C:\lab\before\report.json' 'C:\lab\aft
 前两条 Node 命令会分别打印报告路径，比较时使用这两个路径。报告默认保存在临时目录，可用 `VM_TEST_DIR` 指定已有目录。启动脚本前请核对源码目录，脚本会导入该目录的插件和助手。
 
 脚本编译临时 WinForms 窗口，建立本机回环配对，检查原生能力并还原窗口。先连续读取 10 次辅助功能树，再执行 10 组截图和 Ctrl 后台点击。每次点击只发往测试窗口，核对实际按下和抬起次数以及未激活状态。新版还检查窗口组件和通用连接复用计数。测试使用模拟授权和内存图片附件，经过真实的桌面核验、窗口读取、原生组件和配对协议。没有经过跨机 RustDesk、SSH 或模型服务。
+
+下表保留引入连接复用时的历史对照数据。当前版本的现场性能请按上面的命令重新测量。
 
 | 操作 | beta.12 中位数 | beta.13 中位数 | 耗时降低 |
 | --- | ---: | ---: | ---: |
