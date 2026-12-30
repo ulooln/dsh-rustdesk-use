@@ -594,6 +594,7 @@ window.__ModuleLoader__.load({
       const [pending,setPending] = useState('')
       const desktop = active.desktop
       const version = active.kitVersion
+      const beta = version?.includes('-beta.')
       const current = desktop?.connected ? desktop.helperVersion : undefined
       const previous = !desktop?.connected && (desktop?.helperVersion || active.helperSetup?.lastPaired)
       const installed = !!current && current === version
@@ -673,7 +674,7 @@ window.__ModuleLoader__.load({
             result.value && button('复制',async()=>setResult({...result,message:await copy(result.value,'已复制。')}),{disabled}),
             result.digest && h('details',null,h('summary',null,'核对 ZIP 的 SHA-256'),h('code',null,result.digest)))))
       return h('details',{className:'setup kit',open:failed || (!installed && (setup || current)) ? true : undefined},
-        h('summary',null,title + ' · 目标 ' + version),
+        h('summary',null,title + ' · 目标 ' + version + (beta ? ' · 测试版 dev' : ' · 稳定版 main')),
         box('sub',
           current && hint('当前运行 ' + current + (installed ? '，与插件配套。' :
             newer ? '，高于插件配套版本。请更新插件，保留现有助手。' : '，低于插件配套版本。')),
@@ -684,16 +685,16 @@ window.__ModuleLoader__.load({
           sshInstall && sshInstall.source !== 'same' && hint((sshInstall.source === 'manual' ?
             '该账户尚未设置更新目录。' : '该账户的更新目录与本次运行器目录不同。') + '请使用本次安装入口确认新的更新目录。'),
           failed && h('small',{className:'warn',role:'status'},setup.message),
-          failed && !desktop?.connected && hint('已有助手仍可按 P 配对。需要更新时，先用 D 断开配对，再按 U 检查更新。也可用下方的手动 ZIP。'),
+          failed && !desktop?.connected && hint('已有助手仍可按 P 配对。按 D 断开后用 U 检查同通道更新。切换通道请使用配套安装入口或手动 ZIP。'),
           setup?.diagnostic && h('details',{className:'log'},
             h('summary',null,failed ? '查看助手错误日志（已脱敏）' : '查看助手准备日志（已脱敏）'),
             h('pre',null,setup.diagnostic)),
           ready && !installed && !newer && box('sub',
-            hint('首次使用或旧版未提示时，先在旧助手按 Q 退出。在桌面账户按 Win + R 打开下方本次入口，确认目标版本为 ' + version + '。'),
+            hint('首次使用、切换通道或旧版未提示时，先在旧助手按 Q 退出。在桌面账户按 Win + R 打开本次入口，确认目标版本为 ' + version + '。'),
             h('code',{'aria-label':'助手安装入口'},'"'+setup.path+'"'),
             box('line',button('复制安装入口',async()=>setCopied(await copy('"'+setup.path+'"','已复制。')),{disabled:!!busy}),
               copied && hint(copied)),
-            hint((setup.reused ? '已复用校验过的文件。' : '安装文件已准备并校验。')+'助手在桌面解锁且空闲时提示新版。等待配对或已连接时，按 D 断开后再检查。支持 U 的助手可按 U 重试。'),
+            hint((setup.reused ? '已复用校验过的文件。' : '安装文件已准备并校验。')+'桌面解锁且空闲时助手会提示同通道新版。按 D 断开后可按 U 重试。'),
             hint('若桌面账户看不到入口，请核对运行器目录的读取权限。')),
           setup && (failed || (!installed && !newer)) && button(failed?'重试准备助手':'重新检查助手',
             ()=>run('checkKit',{revision,scope}),{disabled}),

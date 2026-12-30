@@ -13,10 +13,10 @@ if ($fromUpdate) {
   }
   $source = [IO.Path]::GetFullPath($PackageDirectory)
   if ($trusted -notmatch '^[a-z]:\\' -or [IO.Path]::GetDirectoryName($source) -ne $trusted -or
-      [IO.Path]::GetFileName($source) -notmatch '^desktop-[a-f0-9]{24}$') { throw '更新来源与首次确认的目录不一致。' }
+      [IO.Path]::GetFileName($source) -notmatch '^desktop-(beta-)?[a-f0-9]{24}$') { throw '更新来源与首次确认的目录不一致。' }
 }
 $folder = [IO.Path]::GetFileName($source)
-$managed = $folder -match '^desktop-[a-f0-9]{24}$'
+$managed = $folder -match '^desktop-(beta-)?[a-f0-9]{24}$'
 $parent = [IO.Path]::GetDirectoryName($source)
 $files = 'package.json','desktop-setup.ps1','desktop-helper.mjs','desktop-channel.mjs','runner.mjs','wire.mjs','sandbox.mjs','LICENSE','windows-acl-ed8a775ed6f36afb.mjs'
 if (!$Remove) {
@@ -32,7 +32,7 @@ if (!$Remove) {
       $part = [IO.Path]::GetDirectoryName($part)
     }
     $hash = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash
-    if ($folder -ne ('desktop-' + $hash.Substring(0,24))) { throw '助手清单与来源不一致。' }
+    if (!$folder.EndsWith($hash.Substring(0,24),[StringComparison]::OrdinalIgnoreCase)) { throw '助手清单与来源不一致。' }
   }
   $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
   foreach ($file in $files) {
@@ -45,7 +45,16 @@ if (!$Remove) {
   }
   $package = Get-Content -LiteralPath (Join-Path $source 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
   if ($package.name -ne 'dsh-rustdesk-use' -or $package.version -ne $manifest.version -or
-      $package.version -notmatch '^\d+\.\d+\.\d+(-beta\.\d+)?$') { throw '助手版本信息不一致。' }
+      $package.version -cnotmatch '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(-beta\.[0-9]{1,6})?$') { throw '助手版本信息不一致。' }
+  $beta = $package.version -cmatch '-beta\.'
+  $channel = if ($beta) { '测试版（dev）' } else { '稳定版（main）' }
+  if ($managed -and (($folder -match '^desktop-beta-') -ne $beta)) { throw '安装包通道与目录不一致。' }
+  if ($fromUpdate) {
+    $running = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($running.name -ne 'dsh-rustdesk-use' -or
+        $running.version -cnotmatch '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(-beta\.[0-9]{1,6})?$' -or
+        ($running.version -cmatch '-beta\.') -ne $beta) { throw '更新通道不一致。切换通道请使用对应插件的安装入口。' }
+  }
   Write-Host '已核对桌面助手文件' $package.version
 }
 if ($VerifyOnly) { return }
@@ -96,7 +105,7 @@ if (Test-Path -LiteralPath $entry) {
   if (!$fromUpdate) { Write-Host '当前版本' $current '。请先在旧助手中输入 Q 并回车，正在运行的测试可能被中断。' }
 }
 Write-Host $action $package.version '到' $dest
-$message = "将$action DSH 桌面测试助手 $($package.version) 到 $dest。"
+$message = "将$action DSH 桌面测试助手 $($package.version) 到 $dest。`n更新通道 $channel。"
 if ($current) { $message += "`n当前版本 $current。" }
 if ($Online) { $message += "`n本次更新来自 GitHub · ulooln/dsh-rustdesk-use。保留原来的本机更新目录。" }
 elseif ($managed) { $message += "`n仅信任自己的测试主机。以后从下列目录检查更新，每次仍需你确认。`n$parent" }

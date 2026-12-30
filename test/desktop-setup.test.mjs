@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import { sendSftp } from '../sftp.mjs'
 import { PassThrough } from 'node:stream'
 import { EventEmitter } from 'node:events'
-import { availableUpdate, newerHelper, updateChecks, githubSource } from '../desktop-helper.mjs'
+import { availableUpdate, newerHelper, updateChecks, githubSource, helperBranch, helperFolder } from '../desktop-helper.mjs'
 import { desktopKit } from '../desktop-kit.mjs'
 import { sha256 } from '../wire.mjs'
 import { copyFile, mkdtemp, readFile, mkdir, writeFile, unlink, rename } from 'node:fs/promises'
@@ -122,7 +122,7 @@ test('Windows resumes an SFTP partial, finalizes a complete file and preserves c
     const dir=await home(), path=join(dir,'测试 runtime')
     await mkdir(path)
     const kit=await desktopKit()
-    const zip=join(path,'desktop-'+kit.manifestHash.slice(0,24)+'.zip')
+    const zip=join(path,helperFolder(kit.version,kit.manifestHash)+'.zip')
     const part=zip+'.part'
     const {run,transfers,upload}=localKitReceiver(dir)
     const prepare=()=>deploy.prepareDesktopKit(profile,{path},signal,undefined,run,upload)
@@ -190,12 +190,18 @@ test('Windows prepares a verified installer alongside the runner without running
     assert.ok(embedded.includes(JSON.stringify(source)))
     assert.match(embedded,/prepareDesktopSandbox\(helperDir/)
     assert.doesNotMatch(embedded,/new WindowsPrincipal\(owner\)\.IsInRole/)
-    assert.equal((await availableUpdate(path,'0.0.1')).folder,folder)
+    const beta=first.version.includes('-beta.')
+    assert.equal((await availableUpdate(path,beta?'0.0.1-beta.1':'0.0.1')).folder,folder)
+    assert.equal(await availableUpdate(path,beta?'0.0.1':'0.0.1-beta.1'),undefined)
+    assert.match(basename(folder),beta?/^desktop-beta-[a-f0-9]{24}$/:/^desktop-[a-f0-9]{24}$/)
     assert.equal(await availableUpdate(path,first.version),undefined)
     const local=join(dir,'installed')
     await mkdir(local)
     const installer=join(local,'desktop-setup.ps1')
     await copyFile(join(folder,'desktop-setup.ps1'),installer)
+    const installedPackage=join(local,'package.json')
+    const setInstalled=version=>writeFile(installedPackage,JSON.stringify({name:'dsh-rustdesk-use',version}))
+    await setInstalled(beta?'0.0.1-beta.1':'0.0.1')
     const verify=(file,...args)=>promisify(execFile)('powershell.exe',
       ['-NoProfile','-NonInteractive','-File',file,'-VerifyOnly',...args],{env,windowsHide:true,timeout:12000})
     await verify(join(folder,'desktop-setup.ps1'))
@@ -205,6 +211,11 @@ test('Windows prepares a verified installer alongside the runner without running
     await assert.rejects(checkUpdate(),{code:1})
     await writeFile(record,path)
     await checkUpdate()
+    await setInstalled(beta?'0.0.1':'0.0.1-beta.1')
+    await assert.rejects(checkUpdate(),{code:1})
+    // An explicit switch via the new installer remains possible.
+    await verify(join(folder,'desktop-setup.ps1'))
+    await setInstalled(beta?'0.0.1-beta.1':'0.0.1')
     const script=join(folder,'wire.mjs')
     await writeFile(script,'local change')
     await assert.rejects(checkUpdate(),{code:1})
@@ -227,17 +238,22 @@ test('desktop updates order prereleases numerically and ignore equal, older and 
   }
 })
 
-test('stable 0.2.3 replaces beta.19 once, without offering a downgrade or a reinstall',async()=>{
+test('local scans isolate stable and beta, including old and mislabelled directories',async()=>{
   const dir=await home()
-  for (const version of ['0.2.3-beta.19','0.2.3']) {
+  for (const [version,prefix] of [['0.2.3','desktop-'],['0.2.4-beta.2','desktop-beta-'],
+    ['0.3.0-beta.1','desktop-'],['0.4.0','desktop-beta-']]) {
     const manifest=Buffer.from(JSON.stringify({version}))
-    const folder=join(dir,'desktop-'+sha256(manifest).slice(0,24))
+    const folder=join(dir,prefix+sha256(manifest).slice(0,24))
     await mkdir(folder)
     await writeFile(join(folder,'desktop-manifest.json'),manifest)
   }
-  assert.equal((await availableUpdate(dir,'0.2.3-beta.19')).version,'0.2.3')
+  assert.equal((await availableUpdate(dir,'0.2.2')).version,'0.2.3')
+  assert.equal((await availableUpdate(dir,'0.2.4-beta.1')).version,'0.2.4-beta.2')
   assert.equal(await availableUpdate(dir,'0.2.3'),undefined)
-  assert.equal(await availableUpdate(dir,'0.2.4-beta.1'),undefined)
+  assert.equal(await availableUpdate(dir,'0.2.4-beta.2'),undefined)
+  assert.equal(await availableUpdate(dir,'0.3.0-beta.1'),undefined)
+  // Version ordering still applies to an explicit switch and pairing status.
+  assert.equal(newerHelper('0.2.3','0.2.3-beta.19'),true)
   assert.equal(newerHelper('0.2.3-beta.19','0.2.3'),false)
 })
 
@@ -245,7 +261,7 @@ test('only matching manifests in managed folders are offered, newest first',asyn
   const dir=await home()
   for(const version of ['0.2.1-beta.10','0.2.1-beta.5','0.2.1-beta.11']) {
     const data=Buffer.from(JSON.stringify({version}))
-    const folder=join(dir,'desktop-'+sha256(data).slice(0,24))
+    const folder=join(dir,helperFolder(version,sha256(data)))
     await mkdir(folder)
     await writeFile(join(folder,'desktop-manifest.json'),version.endsWith('.11')?'{"version":"9.9.9"}':data)
   }
@@ -319,7 +335,7 @@ test('connection publishes installer status to the panel, respects opt-out and i
 
 const base=Buffer.from('C:\\Users\\lab\\DshVM\\runtime').toString('base64')
 const missing='DSH_KIT_MISSING '+base
-const ready=kit=>'DSH_KIT_READY '+Buffer.from('C:\\Users\\lab\\DshVM\\runtime\\desktop-'+kit.manifestHash.slice(0,24)+'\\Install-Desktop.cmd').toString('base64')
+const ready=kit=>'DSH_KIT_READY '+Buffer.from('C:\\Users\\lab\\DshVM\\runtime\\'+helperFolder(kit.version,kit.manifestHash)+'\\Install-Desktop.cmd').toString('base64')
 const pinFile=async()=>JSON.parse(await readFile(new URL('../windows-update.json',import.meta.url)))
 
 test('SFTP failure rechecks committed content before HTTPS and reports only acknowledged bytes',async()=>{
@@ -395,6 +411,63 @@ test('failed HTTPS preserves both diagnoses but not command output or sensitive 
   })
 })
 
+test('only the installed version selects main or dev, and mismatched feeds never fetch sources',async()=>{
+  const root='https://raw.githubusercontent.com/ulooln/dsh-rustdesk-use/'
+  for (const [current,branch,next,other] of [
+    ['0.2.3','main','0.2.4','0.2.5-beta.1'],
+    ['0.2.4-beta.1','dev','0.2.4-beta.2','0.2.4']
+  ]) {
+    const calls=[]
+    const pin={version:next,commit:'a'.repeat(40),manifestHash:'b'.repeat(64)}
+    const download=async url=>{
+      calls.push(url)
+      return new Response(JSON.stringify(pin))
+    }
+    const check=()=>githubSource(null,null,signal,null,download,current)
+    assert.deepEqual(await check(),pin)
+    pin.version=other
+    await assert.rejects(check(),/^Error: CHANNEL$/)
+    await assert.rejects(githubSource(pin,null,signal,null,download,current),/^Error: CHANNEL$/)
+    assert.deepEqual(calls,Array(2).fill(root+branch+'/windows-update.json'))
+  }
+  for (const invalid of ['../main','main','dev','0.2.4-rc.1','1.2.3-beta.1/main',null]) {
+    await assert.rejects(githubSource(null,null,signal,null,assert.fail,invalid),/INDEX/)
+  }
+})
+
+test('U and background checks never propose changes of channel, stale versions or substituted downloads',async()=>{
+  for (const [current,other,next] of [
+    ['0.2.3','1.0.0-beta.1','0.2.4'],
+    ['0.2.4-beta.1','0.2.4','0.2.4-beta.2']
+  ]) {
+    const logs=[], calls=[], reviews=[]
+    const directory=await home()
+    let version=other, downloaded=other
+    const updater=updateChecks({directory,current,source:'C:\\Local',idle:()=>true,log:text=>logs.push(text),
+      finish:assert.fail, inspect:async()=>({sessionId:1,user:'tester',interactive:true,elevated:false,active:true}),
+      find:async()=>({version:other,folder:'wrong-feed'}),
+      remote:async pin=>{
+        calls.push(pin?'download':'index')
+        return pin?{version:downloaded,folder:'online'}:{version,commit:'a'.repeat(40)}
+      },
+      review:async folder=>{reviews.push(folder);return false}})
+    await updater.check()
+    assert.deepEqual(calls,[])
+    await updater.check(true)
+    assert.match(logs.at(-1),/通道/)
+    version=current
+    await updater.check(true)
+    assert.deepEqual(calls,['index','index'])
+    version=next
+    await updater.check(true)
+    assert.deepEqual(reviews,[])
+    downloaded=next
+    await updater.check(true)
+    assert.deepEqual(reviews,['online'])
+    assert.deepEqual(calls,['index','index','index','download','index','download'])
+  }
+})
+
 test('HTTPS sources reconstruct the exact manifest, reject altered input and never execute the package',async()=>{
   const pin=await pinFile(), kit=await desktopKit()
   const dir=await home()
@@ -403,7 +476,7 @@ test('HTTPS sources reconstruct the exact manifest, reject altered input and nev
     assert.equal(opts.redirect,'error')
     const prefix='https://raw.githubusercontent.com/ulooln/dsh-rustdesk-use/'
     assert.ok(url.startsWith(prefix))
-    if(url===prefix+'main/windows-update.json')return new Response(JSON.stringify(pin))
+    if(url===prefix+helperBranch(kit.version)+'/windows-update.json')return new Response(JSON.stringify(pin))
     assert.ok(url.startsWith(prefix+pin.commit+'/'))
     const file=url.slice((prefix+pin.commit+'/').length)
     if(tamper&&file==='runner.mjs')return new Response('changed')
@@ -411,7 +484,7 @@ test('HTTPS sources reconstruct the exact manifest, reject altered input and nev
   }
   assert.deepEqual(await githubSource(null,null,signal,null,download),pin)
   await assert.rejects(githubSource({...pin,commit:'../other'},dir,signal,null,download),/INDEX/)
-  const folder=join(dir,'desktop-'+kit.manifestHash.slice(0,24))
+  const folder=join(dir,helperFolder(kit.version,kit.manifestHash))
   tamper=true
   await assert.rejects(githubSource(pin,dir,signal,null,download),/MANIFEST/)
   await assert.rejects(readFile(join(folder,'package.json')),{code:'ENOENT'})
@@ -426,7 +499,7 @@ test('HTTPS sources reconstruct the exact manifest, reject altered input and nev
 test('U independently downloads updates when unpaired, requires review and never polls GitHub in background',async()=>{
   let idle=true, requests=0, reviews=0, finished=0
   const directory=await home()
-  const updater=updateChecks({directory,source:'',idle:()=>idle,log(){},finish:()=>finished++,
+  const updater=updateChecks({directory,current:'1.0.0',source:'',idle:()=>idle,log(){},finish:()=>finished++,
     inspect:async()=>({sessionId:1,user:'tester',interactive:true,elevated:false,active:true}),
     remote:async(pin,dir)=>{
       requests++
@@ -476,6 +549,7 @@ test('Windows runs the pinned HTTPS fallback in the verified runner and accepts 
     await mkdir(cache,{recursive:true})
     const installer=join(installed,'desktop-setup.ps1')
     await copyFile(join(dirname(result.path),'desktop-setup.ps1'),installer)
+    await copyFile(join(dirname(result.path),'package.json'),join(installed,'package.json'))
     const verify=folder=>promisify(execFile)('powershell.exe',
       ['-NoProfile','-NonInteractive','-File',installer,'-VerifyOnly','-Online','-PackageDirectory',folder],
       {windowsHide:true,timeout:10000})
@@ -587,7 +661,7 @@ test('the helper can retry a failed or declined update without overlapping a pai
   let idle=false, finish=0, reviews=0, scans=0, locked=false
   const logs=[]
   const updater=updateChecks({
-    source:'C:\\Local',idle:()=>idle,log:t=>logs.push(t),finish:()=>finish++,
+    current:'0.2.2-beta.8',source:'C:\\Local',idle:()=>idle,log:t=>logs.push(t),finish:()=>finish++,
     find:async()=>{scans++;return {version:'0.2.2-beta.9',folder:'candidate'}},
     inspect:async()=>({sessionId:1,user:'tester',interactive:true,elevated:false,active:!locked}),
     review:async folder=>{
@@ -622,7 +696,7 @@ test('the helper can retry a failed or declined update without overlapping a pai
 
 test('a pairing started during a scan cancels the update before the prompt',async()=>{
   let idle=true
-  const updater=updateChecks({source:'C:\\Local',idle:()=>idle,
+  const updater=updateChecks({current:'0.2.2-beta.8',source:'C:\\Local',idle:()=>idle,
     find:async()=>({version:'0.2.2-beta.9',folder:'candidate'}),
     inspect:async()=>{idle=false;return {sessionId:1,user:'tester',interactive:true,elevated:false,active:true}},
     log:assert.fail,review:assert.fail,finish:assert.fail})

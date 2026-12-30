@@ -50,11 +50,12 @@ mkdir -p "$HOME/vm-exchange"
 
 在运行 Web 服务的 Linux 账户、容器及 `DSH_HOME` 下操作。使用自定义 profile 时，请把下文的 `web` 换成启动时的名称。选一种方法安装。
 
-- 源码目录安装时，进入本项目中包含 `package.json` 的目录，运行 `dsh plugin --profile web add "$PWD"`。保留此目录。
+- 从 GitHub 安装时，稳定版使用 `github:ulooln/dsh-rustdesk-use`，测试版使用 `github:ulooln/dsh-rustdesk-use#dev`。在 GitHub 发布页看到的 Latest 指正式版。
+- 源码目录安装时，先确认分支。稳定版用 `main`，测试版用 `dev`。进入包含 `package.json` 的目录，运行 `dsh plugin --profile web add "$PWD"`。保留此目录。
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.3.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.1.tgz"
 ```
 
 ### 检查侧栏入口
@@ -64,7 +65,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，第二条应输出 `0.2.3`。如果缺少包或版本不符，请核对 Web 服务实际使用的账户、容器、`DSH_HOME` 和 profile。
+第一条命令应列出 `dsh-rustdesk-use`，测试版的第二条应输出 `0.2.4-beta.1`。如果缺少包或版本不符，请核对 Web 服务实际使用的账户、容器、`DSH_HOME` 和 profile。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -73,8 +74,8 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ### 从旧版升级
 
 1. 先结束正在执行的桌面操作，记录远端任务 ID。等传输完成，或在文件面板暂停、确认已出现待续传任务。
-2. 源码链接安装时，在原目录的 `main` 分支运行 `git pull --ff-only`。若使用 TGZ，重新安装 `dsh-rustdesk-use-0.2.3.tgz`。核对实际加载的版本，重启对应 Web 服务并刷新网页。
-3. 重新连接原主机。只用 SSH 时无需安装桌面助手。使用桌面时请按[升级到 0.2.3](windows.md#升级到-023)更新实际登录桌面的账户 B，重新配对并检查 `desktop.helperVersion`。仅刷新浏览器不会更新 Windows。
+2. 源码链接安装时，在原目录的对应分支运行 `git pull --ff-only`。若使用 TGZ，重新安装 `dsh-rustdesk-use-0.2.4-beta.1.tgz`。核对实际加载的版本，重启对应 Web 服务并刷新网页。
+3. 重新连接原主机。只用 SSH 时无需安装桌面助手。使用桌面时请按[更新通道说明](windows.md#更新通道)更新实际登录桌面的账户 B，重新配对并检查 `desktop.helperVersion`。仅刷新浏览器不会更新 Windows。
 4. 重新检查各通道的账户、目录和授权。有未完成的文件任务时回到原工作区及原 SSH 账户，在[待续传队列](files.md#断点续传)确认后继续。
 
 若此前使用内部 `0.2.0` 包，请先停用旧插件，或使用独立的测试 profile。两个包都会注册相同的 `vm_*` 工具。新包使用独立的 `rustdesk-use` 配置目录，不会自动导入旧主机清单。可在侧栏重新添加主机，核对 Windows 运行器目录和 SSH 主机别名。

@@ -1916,6 +1916,20 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
 
 export { newerHelper }
 
+// Also embedded in the runner's pinned HTTPS fallback. Keep these functions
+// self-contained. The installed version selects the feed, never the network.
+export function helperBranch(version) {
+  if (typeof version !== 'string' || !/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?$/.test(version)) return
+  return version.includes('-beta.') ? 'dev' : 'main'
+}
+
+export function helperFolder(version, manifestHash) {
+  const branch = helperBranch(version)
+  if (!branch || !/^[a-f0-9]{64}$/.test(manifestHash)) throw Error('INDEX')
+  // 0.2.3 scans every desktop-<hash> folder. Hide opt-in builds from that scan.
+  return (branch === 'dev' ? 'desktop-beta-' : 'desktop-') + manifestHash.slice(0,24)
+}
+
 // One canonical file list for local ZIPs, pinned Windows downloads and U.
 // Also embedded in the checked runner's stdin script. No downloaded code is
 // imported or run here. The only variable URL component is a git object ID.
@@ -1946,15 +1960,18 @@ export async function helperFiles(version,read,hash) {
   return entries
 }
 
-export async function githubSource(pin,dir,signal,progress,download=fetch) {
+export async function githubSource(pin,dir,signal,progress,download=fetch,current=pkg.version) {
+  const branch=helperBranch(current)
+  if (!branch) throw Error('INDEX')
   const {createHash}=await import('node:crypto')
   const {join,relative}=await import('node:path')
   const fs=await import('node:fs/promises')
   const hash=b=>createHash('sha256').update(b).digest('hex')
   const check=p=>{
-    if(typeof p?.version!=='string'||!(/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?$/.test(p.version))||
+    if(!helperBranch(p?.version)||
        typeof p.commit!=='string'||!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(p.commit)||
        typeof p.manifestHash!=='string'||!/^[a-f0-9]{64}$/.test(p.manifestHash))throw Error('INDEX')
+    if(helperBranch(p.version)!==branch)throw Error('CHANNEL')
     return {version:p.version,commit:p.commit,manifestHash:p.manifestHash}
   }
   let count=0,bytes=0
@@ -1973,13 +1990,13 @@ export async function githubSource(pin,dir,signal,progress,download=fetch) {
     progress?.(++count,bytes)
     return Buffer.concat(chunks)
   }
-  if(!pin)return check(JSON.parse(await get('main/windows-update.json')))
+  if(!pin)return check(JSON.parse(await get(branch+'/windows-update.json')))
   const {version,commit,manifestHash}=check(pin)
   const entries=await helperFiles(version,name=>get(commit+'/'+name),hash)
   if(hash(entries.get('desktop-manifest.json'))!==manifestHash)throw Error('MANIFEST')
   signal.throwIfAborted()
   if(!(await fs.lstat(dir)).isDirectory()||relative(await fs.realpath(dir),dir)!=='')throw Error('PATH')
-  const folder=join(dir,'desktop-'+manifestHash.slice(0,24))
+  const folder=join(dir,helperFolder(version,manifestHash))
   async function verify(root) {
     if(!(await fs.lstat(root)).isDirectory()||(await fs.readdir(root)).length!==entries.size)throw Error('CONFLICT')
     for(const [name,data] of entries) {
@@ -2005,19 +2022,22 @@ export async function githubSource(pin,dir,signal,progress,download=fetch) {
 // Check only the directory approved by the desktop user during installation.
 // No network listener, pairing code, or remote command is involved.
 export async function availableUpdate(dir, current = pkg.version) {
+  const branch = helperBranch(current)
+  if (!branch) return
   if (!(await lstat(dir)).isDirectory() || relative(await realpath(dir),dir) !== '') return
   let best
   for (const entry of await readdir(dir,{withFileTypes:true})) {
-    if (!entry.isDirectory() || !/^desktop-[a-f0-9]{24}$/.test(entry.name)) continue
+    if (!entry.isDirectory() || !/^desktop-(?:beta-)?[a-f0-9]{24}$/.test(entry.name) ||
+        entry.name.startsWith('desktop-beta-') !== (branch === 'dev')) continue
     try {
       const folder = join(dir,entry.name)
       const file = join(folder,'desktop-manifest.json')
       const stat = await lstat(file)
       if (!stat.isFile() || stat.nlink !== 1 || stat.size > 32768) continue
       const bytes = await readFile(file)
-      if ('desktop-'+sha256(bytes).slice(0,24)!==entry.name) continue
+      if (helperFolder(current,sha256(bytes))!==entry.name) continue
       const {version} = JSON.parse(bytes)
-      if (typeof version==='string' && newerHelper(version,best?.version ?? current))
+      if (helperBranch(version)===branch && newerHelper(version,best?.version ?? current))
         best = {version,folder}
     } catch { /* Incomplete packages never trigger a prompt. */ }
   }
@@ -2037,7 +2057,11 @@ async function reviewUpdate(folder,online) {
 // The Windows user can retry a declined or failed review without restarting
 // the helper. An automatic scan must never interrupt pairing or a live session.
 export function updateChecks({source,idle,log,finish,find=availableUpdate,inspect=desktopState,review=reviewUpdate,
-  remote=githubSource, directory=helperDir, signal=new AbortController().signal}) {
+  current=pkg.version, remote=(pin,dir,deadline,progress)=>githubSource(pin,dir,deadline,progress,fetch,current),
+  directory=helperDir, signal=new AbortController().signal}) {
+  const branch=helperBranch(current)
+  if (!branch) throw Error('INDEX')
+  const eligible=version=>helperBranch(version)===branch && newerHelper(version,current)
   let checking = false, reviewing = false, declined, failed
   async function check(manual = false) {
     const local=/^[a-z]:\\/i.test(source)
@@ -2050,7 +2074,10 @@ export function updateChecks({source,idle,log,finish,find=availableUpdate,inspec
     try {
       let candidate, online=false
       if (local) {
-        try { candidate=await find(source) }
+        try {
+          candidate=await find(source,current)
+          if (candidate && !eligible(candidate.version)) candidate=undefined
+        }
         catch { if(manual)log('无法读取本地更新目录。') }
       }
       if (!idle()) return
@@ -2058,13 +2085,14 @@ export function updateChecks({source,idle,log,finish,find=availableUpdate,inspec
         const blocked=desktopBlock(await inspect())
         if (!idle())return
         if (blocked){ log(blocked); return }
-        log('正在从 GitHub 检查新版助手…')
+        log('正在从 GitHub 检查新版助手（'+branch+'）…')
         const deadline=AbortSignal.any([signal,AbortSignal.timeout(60000)])
         try {
           const pin=await remote(null,null,deadline)
           if(!idle())return
-          if(!newerHelper(pin.version,pkg.version)){
-            log('当前版本 '+pkg.version+'，没有可用的新版助手。')
+          if(helperBranch(pin.version)!==branch)throw Error('CHANNEL')
+          if(!eligible(pin.version)){
+            log('当前版本 '+current+'，本通道没有可用的新版助手。')
             return
           }
           log('正在下载 '+pin.version+'，来源为 ulooln/dsh-rustdesk-use · '+pin.commit.slice(0,12))
@@ -2073,9 +2101,12 @@ export function updateChecks({source,idle,log,finish,find=availableUpdate,inspec
           candidate=await remote(pin,root,deadline,(files,bytes)=>{
             if(idle())log('已下载 '+files+' 个文件，共 '+bytes+' 字节。')
           })
+          if(candidate.version!==pin.version)throw Error('VERSION')
           online=true
         } catch(e) {
-          if(idle())log(/^(INDEX|MANIFEST|VERSION|SIZE|CONFLICT|PATH)$/.test(e.message)
+          if(idle())log(e.message==='CHANNEL'
+            ? '更新清单与当前通道（'+branch+'）不符，已保留当前版本。如需切换通道，请使用对应插件的安装入口。'
+            : /^(INDEX|MANIFEST|VERSION|SIZE|CONFLICT|PATH)$/.test(e.message)
             ? '更新来源、文件或目录校验失败，保留当前版本。'
             : '下载未完成，保留当前版本。请核对 raw.githubusercontent.com 的网络和本机写入权限后按 U 重试。')
           return
@@ -2095,7 +2126,7 @@ export function updateChecks({source,idle,log,finish,find=availableUpdate,inspec
           finish()
         } else {
           declined = version
-          log('本次未更新，继续使用 ' + pkg.version + '。按 U 并回车可重新确认。')
+          log('本次未更新，继续使用 ' + current + '。按 U 并回车可重新确认。')
         }
       } catch {
         // A failure may occur after confirmation. Do not re-open a dialog
@@ -2127,6 +2158,7 @@ async function main() {
     console.log('\n  P  生成配对码     D  断开     U  检查更新（本机及 GitHub）     Q  退出\n  N  安装可选原生 CUA 0.3.0-rc.5（Windows x64，从 registry.npmjs.org 下载并校验）\n')
   }
   console.log('\n  DSH · Windows 桌面测试助手 ' + pkg.version + '\n')
+  console.log('  更新通道 · ' + (helperBranch(pkg.version)==='dev' ? '测试版（dev）' : '稳定版（main）'))
   console.log('  配对将允许 dsh 工作区在当前账户下运行 PowerShell、操作桌面和传输文件。')
   console.log('  Computer Use 可截取指定窗口并使用系统键鼠，授权在 dsh 对话中完成。')
   console.log('  仅在专用测试机中使用。不要把配对码发到聊天里。')

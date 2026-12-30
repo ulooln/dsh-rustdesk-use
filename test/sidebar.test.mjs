@@ -222,6 +222,7 @@ test('desktop setup keeps pairing available, marks historical versions and retri
   const failed=render()
   assert.match(failed,/上次配对 0.2.2-beta.1/)
   assert.match(failed,/SSH 账户 test 已安装 0.2.2-beta.2/)
+  assert.match(failed,/测试版 dev/)
   assert.match(failed,/更新目录与本次运行器目录不同/)
   assert.doesNotMatch(failed,/当前运行/)
   assert.match(failed,/查看助手错误日志/)
@@ -233,6 +234,7 @@ test('desktop setup keeps pairing available, marks historical versions and retri
   active.desktop.connected=true
   assert.match(render(),/当前运行 0.2.2-beta.1，低于插件配套版本/)
   assert.ok(buttons.has('复制安装入口'))
+  assert.match(render(),/切换通道/)
   active.desktop.helperVersion='0.2.2-beta.10'
   active.kitRelation='newer'
   assert.match(render(),/高于插件配套版本/)
@@ -241,6 +243,8 @@ test('desktop setup keeps pairing available, marks historical versions and retri
   active.kitRelation='current'
   assert.match(render(),/已是配套版本/)
   assert.ok(!buttons.has('复制安装入口'))
+  active.desktop.helperVersion=active.kitVersion='0.2.3'
+  assert.match(render(),/稳定版 main/)
 })
 
 test('assistant ZIP progress shows confirmed bytes, block count and resumption on connect and on manual retry',()=>{

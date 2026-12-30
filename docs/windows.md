@@ -1,4 +1,4 @@
-# DSH RustDesk Use 0.2.3 · Windows 测试端
+# DSH RustDesk Use 0.2.4-beta.1 · Windows 测试端
 
 只在获准的专用测试机上使用。**SSH 运行器**负责命令行测试，**桌面助手**让已登录的测试账户参与交互。只需要 SSH 时，无需安装或启动桌面助手。此文件也随 Windows ZIP 分发。
 
@@ -30,10 +30,23 @@ B 可以和 A 相同，也可以使用独立的普通测试账户。每个桌面
 
 安装优先使用 `%ProgramFiles%\nodejs\node.exe`（22 或更新，须通过 OpenJS 签名检查）。不可用时优先复用符合固定版本和校验值的运行器 Node.js，必要时从 nodejs.org 下载 Node.js 24.22.1 并校验 SHA-256。离线时，可将同版本同架构的官方 `node.exe` 放到 `Install-Desktop.cmd` 同目录。若组织策略限制 PowerShell 脚本，请联系管理员，也可在已安装 Node.js 的受信目录中手动运行 `node .\desktop-helper.mjs`，手动方式不配置登录启动。
 
-## 升级到 0.2.3
+## 更新通道
+
+通道由已安装的助手版本决定。打开助手查看版本下方的「更新通道」。配对、切换 SSH 账户或按 **U** 都不会改变通道。
+
+| 已安装版本 | 按 U 检查的分支 | 本地更新目录名 |
+| --- | --- | --- |
+| 稳定版，如 `0.2.3` | `main` | `desktop-<摘要>` |
+| 测试版，如 `0.2.4-beta.1` | `dev` | `desktop-beta-<摘要>` |
+
+**首次切换到测试版**。先将 DSH 插件切到 `dev` 并重新连接。在旧助手按 **Q** 退出，再用桌面账户打开新面板提供的安装入口，或手动解压该版 ZIP 并运行 `Install-Desktop.cmd`。核对版本和通道后确认，按 **P** 重新配对。旧版 `0.2.3` 的 **U** 仍查询 `main`，看不到新测试包属于正常情况。
+
+**返回稳定版**。安装器会阻止降级。请等稳定版达到当前测试版对应的正式版本或更高，再从稳定版插件打开配套安装入口。若需要同时测试两条通道，可用不同的 Windows 桌面账户分别安装。
+
+## 同通道升级
 
 1. 先更新 DSH 插件，在 Windows 助手中按 **D** 并回车。保持桌面解锁并用原 SSH 账户重新连接。等待助手提示更新，或在空闲状态按 **U**。
-2. 对照当前版本、目标版本 `0.2.3` 和安装路径。确认后助手更新并重启。若提示重新安装同一旧版本，请取消，检查面板上的配套文件是否准备完毕。
+2. 对照当前版本、通道、目标版本和安装路径。确认后助手更新并重启。若提示重新安装同一旧版本，请取消，检查面板上的配套文件是否准备完毕。
 3. 没有提示时，先确认当前登录的是 B。旧版或手动安装的助手可能没有保存运行器目录。按 **Q** 退出，使用新版面板的「复制安装入口」重新安装，或手动使用配套 ZIP。
 4. 按 **P** 重新配对。核对 `vm_status` 中的 `desktop.helperVersion`。SSH 账户的安装记录和上次配对版本都不能证明当前 B 正在运行哪一版。
 
@@ -41,11 +54,11 @@ B 可以和 A 相同，也可以使用独立的普通测试账户。每个桌面
 
 ### SFTP、HTTPS 与独立更新
 
-插件优先通过现有的 SSH 隧道访问 Windows OpenSSH 的 SFTP 子系统，不需要额外端口。按 8 KiB 分块，面板按服务端的写入回执显示进度。插件在运行器目录暂存 `desktop-<清单摘要前 24 位>.zip.part`。重连时核对已有部分的长度和 SHA-256，只补传缺失的内容。完整 ZIP 通过校验后才会解压。
+插件优先通过现有的 SSH 隧道访问 Windows OpenSSH 的 SFTP 子系统，不需要额外端口。按 8 KiB 分块，面板按服务端的写入回执显示进度。插件在运行器目录暂存 `desktop-<摘要>.zip.part` 或 `desktop-beta-<摘要>.zip.part`，摘要取清单 SHA-256 的前 24 位。重连时核对已有部分的长度和 SHA-256，只补传缺失的内容。完整 ZIP 通过校验后才会解压。
 
 若 SFTP 不可用、传输中断或连续 20 秒没有响应，插件复查文件。仍缺失时由 Windows 的运行器 Node.js 通过 HTTPS 直接从 `raw.githubusercontent.com/ulooln/dsh-rustdesk-use` 下载插件指定提交的文件。按相同文件列表还原安装目录并与插件本地清单摘要核对，成功后才提供安装入口。面板显示下载文件数和字节数。助手准备总时限 135 秒。SSH 身份验证失败、文件冲突、摘要不符时停止，保留原文件。两条路径都失败时，展开日志查看各自的错误，可重新检查或改用手动 ZIP。
 
-在助手中输入 **U** 并回车可独立更新。已有配套新版时优先采用本地更新目录。若本地没有新版，会通过 HTTPS 检查此仓库 `main` 上的 `windows-update.json`，按其中的提交下载源码、核对清单，并在当前助手目录下的 `updates` 中准备文件。此操作信任该 GitHub 仓库和 HTTPS，清单未做独立数字签名。无需 dsh 或 SSH 在线。请核对版本后在 Windows 确认安装，取消会继续使用原版。后台定时检查仍只读取本地目录。
+在助手中输入 **U** 并回车可独立更新。已有配套新版时优先采用本地更新目录。若本地没有新版，会通过 HTTPS 检查所属分支的 `windows-update.json`，按其中的提交下载源码、核对清单，并在当前助手目录下的 `updates` 中准备文件。此操作信任该 GitHub 仓库和 HTTPS，清单未做独立数字签名。无需 dsh 或 SSH 在线。请核对版本后在 Windows 确认安装，取消会继续使用原版。后台定时检查仍只读取本地目录。
 
 **准备日志。** 日志显示目标版本、经过时间、打包、运行器检查、上传、解压与校验结果。失败时按实际返回记录 SSH 退出码、Windows 错误码和脚本行号。插件在传输中断、回执缺失或文件占用时最多自动复查一次，确认缺失后才补传。权限或文件冲突需要先处理原因，再点「重试准备助手」。重新检查不会启动安装程序。
 
@@ -81,7 +94,7 @@ B 可以和 A 相同，也可以使用独立的普通测试账户。每个桌面
 
 助手为同一对话和窗口分别保留一份树快照和一份截图坐标映射，各自最多两分钟，每次配对最多四组。锁屏或重新配对后需重新观察。系统鼠标、后台输入和可定位的控件操作共用 Agent 箭头。蓝框、箭头和状态框允许点击穿透，助手保留系统光标，请避免和模型同时操作。
 
-[应用授权、智能等待、截图与输入说明](https://github.com/ulooln/dsh-rustdesk-use/blob/main/docs/computer-use.md)
+[应用授权、智能等待、截图与输入说明](https://github.com/ulooln/dsh-rustdesk-use/blob/dev/docs/computer-use.md)
 
 ## 交互桌面通道下的工作区写入沙箱
 
@@ -92,7 +105,7 @@ B 可以和 A 相同，也可以使用独立的普通测试账户。每个桌面
 离线环境或手动运行方式下，请退出助手，在 `%LOCALAPPDATA%\DshDesktop`（手动运行时为 `desktop-helper.mjs` 所在目录）检查下列文件。
 
 - 安装器从 ZIP 中复制的 `windows-acl-ed8a775ed6f36afb.mjs`。
-- [依赖说明](https://github.com/ulooln/dsh-rustdesk-use/blob/main/THIRD_PARTY.md)中列出的 Koffi 3.1.1 原生文件，按对应 Node.js 架构命名为 `koffi-3.1.1-x64.node` 或 `koffi-3.1.1-arm64.node`。请核对 SHA-256。离线说明也收录在 ZIP 的 `THIRD_PARTY.md` 中。
+- [依赖说明](https://github.com/ulooln/dsh-rustdesk-use/blob/dev/THIRD_PARTY.md)中列出的 Koffi 3.1.1 原生文件，按对应 Node.js 架构命名为 `koffi-3.1.1-x64.node` 或 `koffi-3.1.1-arm64.node`。请核对 SHA-256。离线说明也收录在 ZIP 的 `THIRD_PARTY.md` 中。
 
 重新启动并配对。助手在配对和每次受限执行前复核组件。沙箱限制写入，不隔离读取或联网。需要操作窗口时请显式选择交互测试并按区外操作授权。
 
@@ -102,6 +115,6 @@ B 可以和 A 相同，也可以使用独立的普通测试账户。每个桌面
 
 工作区文件、SSH 密钥授权与登录启动项分别管理。停用时请在 DSH 断开主机，确认测试进程已经退出，并按需保留测试结果。
 
-[完整部署指南](https://github.com/ulooln/dsh-rustdesk-use/blob/main/docs/setup.md) · [安全说明](https://github.com/ulooln/dsh-rustdesk-use/blob/main/SECURITY.md)
+[完整部署指南](https://github.com/ulooln/dsh-rustdesk-use/blob/dev/docs/setup.md) · [安全说明](https://github.com/ulooln/dsh-rustdesk-use/blob/dev/SECURITY.md)
 
 MIT · ulooln

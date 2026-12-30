@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join, win32 } from 'node:path'
 import { desktopKit, kitVersion } from './desktop-kit.mjs'
-import { helperFiles, githubSource } from './desktop-helper.mjs'
+import { helperBranch, helperFolder, helperFiles, githubSource } from './desktop-helper.mjs'
 import { sendSftp, sftpBlockSize } from './sftp.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
@@ -574,11 +574,13 @@ async function fetchOnWindows(run,target,runner,kit,signal,report,note) {
   if(pin.version!==kit.version||pin.manifestHash!==kit.manifestHash||!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(pin.commit))
     throw failed('INDEX')
   const cmd=moduleCommand(runner)
-  const source=`${helperFiles}
+  const source=`${helperBranch}
+${helperFolder}
+${helperFiles}
 ${githubSource}
 try {
   await githubSource(${JSON.stringify({version:kit.version,commit:pin.commit,manifestHash:kit.manifestHash})},
-    process.cwd(),AbortSignal.timeout(50000),(count,size)=>console.log('DSH_FETCH',count,size))
+    process.cwd(),AbortSignal.timeout(50000),(count,size)=>console.log('DSH_FETCH',count,size),fetch,${JSON.stringify(kit.version)})
   console.log('DSH_FETCH_OK')
 } catch(e) {
   console.log('DSH_FETCH_FAILED',/^(INDEX|HTTP|MANIFEST|VERSION|SIZE|PATH|CONFLICT)$/.test(e.message)
@@ -725,7 +727,7 @@ try {
       if (!kit) {
         begin('build','helperBuild')
         kit = await desktopKit()
-        leaf = 'desktop-' + kit.manifestHash.slice(0,24)
+        leaf = helperFolder(kit.version,kit.manifestHash)
         archive = leaf + '.zip'
         note('ZIP ' + kit.bytes.length + ' 字节 · SHA-256 ' + kit.sha256)
         note('[续传文件] ' + archive + '.part')

@@ -4,7 +4,9 @@
 
 [中文](README.md) · [Setup and troubleshooting](docs/setup.md) · [Windows helper](docs/windows.md) · [Computer Use](docs/computer-use.md) · [File transfers](docs/files.md) · [Changes](CHANGELOG.md)
 
-**Version 0.2.3** lets a DeepSeek Harness workspace on Linux build and test software on a Windows PC or VM. RustDesk supplies the TCP tunnel. OpenSSH authenticates the host and login account. Pair an optional helper for tests that require an interactive desktop.
+**0.2.4-beta.1 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+
+Use a DeepSeek Harness workspace on Linux to build and test software on a Windows PC or VM. RustDesk supplies the TCP tunnel. OpenSSH authenticates the host and login account. Pair an optional helper for tests that require an interactive desktop.
 
 Chats in the same DSH workspace share a connection. You can send a build from the main chat, run tests in a tool-enabled side chat, then retrieve the exit code and logs in either chat.
 
@@ -23,16 +25,17 @@ All three start with an SSH connection. A and B may be the same user or differen
 The plugin requires DSH Web, Node.js 22 or later (24 recommended) and the OpenSSH client. Automatic tunneling supports Linux x64 and ARM64. Use the same service account, container, `DSH_HOME` and profile as your Web service. Replace `web` as needed.
 
 ```sh
-git clone https://github.com/ulooln/dsh-rustdesk-use.git
+git clone --branch dev https://github.com/ulooln/dsh-rustdesk-use.git
 cd dsh-rustdesk-use
 dsh plugin --profile web add "$PWD"
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-- For a linked checkout, run `git pull --ff-only` on `main` in the original installation directory. Keep that directory in place.
-- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.3.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
-- Confirm the version prints `0.2.3`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
-- Upgrade an existing Windows helper separately. End the current pairing with **D**, check for updates with **U**, confirm the target version, then press **P** to pair again. Verify `desktop.helperVersion` in `vm_status`.
+- For a linked checkout, run `git pull --ff-only` on `dev` in the original installation directory. Keep that directory in place.
+- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.1.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
+- Confirm the version prints `0.2.4-beta.1`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
+- In the DSH GitHub installer, use `github:ulooln/dsh-rustdesk-use#dev` to opt into development builds. The default branch `main` tracks stable releases.
+- To switch from stable to beta, exit the Windows helper with **Q**, open the installer prepared by the dev plugin and confirm the target version. Press **P** to pair again. **U** only checks the installed channel. The installer blocks downgrades. To return to stable, wait for a stable version at least as recent as the installed beta and use its installer.
 
 ## First connection
 
