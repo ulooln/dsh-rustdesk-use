@@ -5,6 +5,7 @@ import { isIP } from 'node:net'
 import { Readable } from 'node:stream'
 import { encode, identifier, MAX_FILE, receive } from './wire.mjs'
 import { hostAlias, unknownKeyType } from './hostkey.mjs'
+import { openSSH, rustdeskApp } from './control-platform.mjs'
 import { decodeStderr, errorWithDiagnostic } from './diagnostic.mjs'
 
 export function rustdeskPeer(t, forUri = false) {
@@ -41,7 +42,7 @@ export function targetFor(table, key) {
   if (!Number.isInteger(t.port) || t.port < 1024 || t.port > 65535 ||
       typeof t.identityFile !== 'string' || !isAbsolute(t.identityFile) ||
       typeof t.exchangeDir !== 'string' || !isAbsolute(t.exchangeDir))
-    throw new Error('请检查本地端口、Windows 用户及两个 Linux 绝对路径')
+    throw new Error('请检查本地端口、Windows 用户及 DSH 主控端的两个绝对路径')
   rustdeskPeer(t)
   return { ...t, name }
 }
@@ -132,7 +133,7 @@ export async function runSSH(t, command, input, signal, timeout, maxBuffer = 655
   signal.throwIfAborted()
   const started = performance.now()
   return new Promise((resolve, reject) => {
-    const child = execFile('ssh', sshArgs(t, command), {
+    const child = execFile(openSSH('ssh'), sshArgs(t, command), {
       signal, timeout, maxBuffer,
       windowsHide: true, encoding: 'buffer', env: { ...process.env, LC_ALL: 'C' }
     }, (err, stdout, stderr) => {
@@ -179,7 +180,7 @@ export async function openTunnel(t, signal) {
   if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY)
     throw new Error('此 Linux Host 没有图形会话。请在同一网络命名空间预先建立 RustDesk TCP 映射。')
   signal.throwIfAborted()
-  const app = spawn('rustdesk', ['--port-forward', rustdeskPeer(t, true)],
+  const app = spawn(rustdeskApp(), ['--port-forward', rustdeskPeer(t, true)],
     { detached: true, stdio: 'ignore' })
   await once(app, 'spawn')
   app.unref()

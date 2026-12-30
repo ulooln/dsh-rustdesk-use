@@ -33,7 +33,7 @@
 
 ## 删除与还原
 
-删除只尝试移入原机器的回收站。在对应栏点击 **回收站**，选中后点 **还原**。原目录必须存在且原名未被占用。Linux 项目采用 [freedesktop.org 废纸篓格式](https://specifications.freedesktop.org/trash/latest/)，使用 `$XDG_DATA_HOME/Trash`，默认位于 `~/.local/share/Trash`。面板只列出其中由插件放入的项目。在系统中清空废纸篓也会清掉这些文件。Windows 在 SFTP 登录目录下使用 `.dsh-file-trash` 保存文件和还原位置，仅从面板还原，不调用资源管理器。回收站跨磁盘或无法写入时操作会失败，原件保留。
+删除只尝试移入原机器的回收站。在对应栏点击 **回收站**，选中后点 **还原**。原目录必须存在且原名未被占用。Linux 项目采用 [freedesktop.org 废纸篓格式](https://specifications.freedesktop.org/trash/latest/)，使用 `$XDG_DATA_HOME/Trash`，默认位于 `~/.local/share/Trash`。面板只列出其中由插件放入的项目。在系统中清空废纸篓也会清掉这些文件。Windows、macOS 主控端在 DSH 账户的主目录使用 `.dsh-file-trash`，Windows 测试机在 SSH 登录目录使用同名目录。请分别从面板两侧还原文件。回收站跨磁盘或无法写入时操作会失败，原件保留。
 
 ## 断点续传
 

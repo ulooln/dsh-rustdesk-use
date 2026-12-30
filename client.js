@@ -170,7 +170,7 @@ window.__ModuleLoader__.load({
       repairKeys: [1, '正在修复公钥文件权限', '完成后会重新验证密钥登录。'],
       probe: [2, '正在检查 Windows 运行器', '核对系统架构、文件完整性和可续传的位置。'],
       retry: [2, '连接中断，正在重新检查', '即将核对 Windows 已接收的文件。'],
-      cache: [3, '正在校验本地运行时', '检查 Linux 端缓存的 node.exe。'],
+      cache: [3, '正在校验本地运行时', '检查主控端缓存的 node.exe。'],
       windowsDownload: [3, 'Windows 正在直接下载 node.exe'],
       verify: [3, '正在校验 node.exe', '等待 Windows 确认完整文件的 SHA-256。'],
       launch: [4, '正在启动 Windows 运行器', '等待运行器返回主机信息和工作区。'],
@@ -237,7 +237,7 @@ window.__ModuleLoader__.load({
       const measured = !script && Number.isFinite(bytes) && total > 0
       const percent = measured ? (bytes > 0 && bytes * 100 < total
         ? Math.floor(10000 * bytes / total) / 100 : Math.floor(100 * bytes / total)) : undefined
-      const count = stage === 'download' ? 'Linux 已下载 ' + amount(bytes, total)
+      const count = stage === 'download' ? '主控端已下载 ' + amount(bytes, total)
         : stage === 'windowsDownload' ? 'Windows 已下载 ' + amount(bytes, total)
         : stage === 'helperDownload' && files ? '已下载 ' + files + ' 个文件，共 ' + amount(bytes)
         : kit ? 'Windows 已确认 ' + amount(bytes, total)
@@ -319,7 +319,7 @@ window.__ModuleLoader__.load({
       [/主机指纹|主机公钥|SSH 主机记录|known_hosts|host key verification|identification has changed/i, '主机身份未能核实', '连接的设备可能已更换、重装或更新过 SSH 主机密钥。也可能连到了其他设备。',
         '暂停登录，核对 RustDesk ID、自建服务器和隧道目标。', '通过可信的目标机控制台比对 SSH 主机指纹。', '查明变化原因后再由管理员处理旧记录。不要直接删除记录或关闭主机校验。'],
       [/原 SSH 登录连接已失效/, 'SSH 登录连接已失效', '检查命令已经结束，后续命令需要复用同一次 SSH 登录。插件不会自动重试密码。',
-        '重新连接并核对权限清单。若反复出现，请检查 Linux 主控端的 OpenSSH 连接复用和临时目录权限。'],
+        '重新连接并核对权限清单。若反复出现，请检查主控端的 SSH 连接状态和临时目录权限。'],
       [/Windows 登录脚本已达到运行时限/, 'Windows 登录脚本超时', '本次配置脚本运行达到三分钟，已自行退出。已完成的修改会保留。',
         '展开日志核对最后执行的阶段，在 Windows 上检查公钥文件后重新连接。'],
       [/公钥文件仍被占用/, '公钥文件暂时被占用', '插件已自动重试打开文件。为保护现有授权，没有强制解除其他进程的占用。',
@@ -332,7 +332,7 @@ window.__ModuleLoader__.load({
       [/SSH 身份验证|密钥登录验证|公钥写入|authorized_keys|permission denied \(publickey/i, 'SSH 登录认证失败', '主机指纹用于确认设备身份。Windows 账户还需要接受当前登录密钥。',
         '检查 Windows 用户名是否对应已授权的普通账户。', '断开后重新连接。若出现 Windows 登录框，输入账户密码后会自动检查公钥文件，发现冲突时可确认修复。',
         '检查该用户 .ssh 目录与 authorized_keys 的权限，以及 Windows OpenSSH 日志。'],
-      [/ssh-keygen|ssh-keyscan|OpenSSH 组件|生成 SSH 密钥|专用密钥路径|登录公钥|临时目录|私钥路径|Load key/i, '主控端无法使用密钥', 'Linux 上可能缺少 OpenSSH 工具，或运行 dsh 的账户无法访问密钥目录。',
+      [/ssh-keygen|ssh-keyscan|OpenSSH 组件|生成 SSH 密钥|专用密钥路径|登录公钥|临时目录|私钥路径|Load key/i, '主控端无法使用密钥', '主控端可能缺少 OpenSSH 工具，或运行 dsh 的账户无法访问密钥目录。',
         '在 dsh 所在的机器或容器里检查 ssh、ssh-keygen 和 ssh-keyscan。', '核对运行账户、文件路径和权限。不要把私钥发到对话里。'],
       [/RustDesk 设备密码|wrong password/i, 'RustDesk 设备密码不匹配', '设备密码用于建立隧道，和 Windows 登录密码分开验证。',
         '核对 RustDesk ID 和被控端当前的设备密码。', '临时密码可能已经更新，请在被控端确认后再输入。'],
@@ -340,7 +340,9 @@ window.__ModuleLoader__.load({
         '检查该主机是否已经在其他工作区中连接。', '已有手动映射时选择「连接已有隧道」。否则在高级设置中选择空闲端口。'],
       [/自建|服务器公钥|ID 服务器|网络设置|服务器要求账户/, 'RustDesk 服务器设置需要核对', '主控端与被控端可能使用了不同的服务器，或服务要求账户登录。',
         '确认两端使用相同的公共或自建服务器。', '自建服务请核对 hbbs 地址和服务器公钥。跟随客户端时确认本机能读取网络设置。'],
-      [/rdcli|自动隧道需要 Linux|自动配置登录密钥需要 Linux/i, '主控端组件不可用', '自动连接依赖 Linux 环境和对应架构的工具，下载或执行权限可能受限。',
+      [/缺少 ssh2/i, 'Windows 主控端缺少登录组件', '首次用密码配置 SSH 密钥需要插件依赖 ssh2。已有私钥可以继续使用。',
+        '源码安装时，在插件目录运行 npm ci --ignore-scripts --omit=optional，再重启 DSH Web。', '通过安装包添加时，请核对安装日志和 npm 网络访问。'],
+      [/rdcli|自动隧道支持|不支持自动配置登录密钥/i, '主控端组件不可用', '请检查主控端架构和插件依赖，下载或执行权限可能受限。',
         '确认 dsh Host 的系统、架构和执行权限。', '若下载或校验失败，请按部署指南核对固定版本和文件摘要。'],
       [/桌面配对|桌面助手|交互桌面|配对码|输入桌面/, '检查交互桌面', '桌面助手需要在这台主机已解锁的普通账户下运行。可使用 SSH 登录账户或其他账户。',
         '在桌面账户中运行测试助手，解锁并保持该桌面处于活动状态。', '在助手窗口按 P 并回车，再把新配对码粘贴到本面板。',
@@ -370,8 +372,8 @@ window.__ModuleLoader__.load({
       [/SSH 已登录/, 'SSH 登录后未收到完整结果', '已完成账户认证。SSH 会话可能在 Windows 执行命令或回传结果时中断。',
         '展开日志查看具体阶段、耗时和远端退出状态。密钥交换警告本身无法说明中断原因。',
         '检查同一时间的 Windows OpenSSH 事件。若正在执行测试，请先用 vm_status 核对任务，避免重复执行。'],
-      [/Windows Node\.js/, '无法准备 Windows 运行时', 'Linux 端需要取得与目标 Windows 架构匹配的 Node.js，并验证文件摘要。',
-        '检查 Linux 主控端到 nodejs.org 的网络和插件缓存目录。', '也可按部署文档将经过校验的 node.exe 预置到 Linux 主控端。'],
+      [/Windows Node\.js/, '无法准备 Windows 运行时', '主控端需要取得与目标 Windows 架构匹配的 Node.js，并验证文件摘要。',
+        '检查 DSH 主控端到 nodejs.org 的网络和插件缓存目录。', '也可按部署文档将经过校验的 node.exe 预置到 DSH 主控端。'],
       [/Windows 找不到运行器路径|Windows 运行器缺少脚本|运行器目录|自动部署|运行器文件|运行器检测/, '检查 Windows 运行器', '连接时会通过 SSH 检测文件并补齐缺失项。已有文件冲突、目录权限或传输中断都可能阻止部署。',
         '在「编辑 → 高级设置」中检查 Windows 运行器目录。留空自动选择，也可指定有写入权限的本地专用目录。',
         '确认 Windows 为 x64 或 ARM64，测试账户可使用 PowerShell。若存在文件冲突，请改用新的空目录。',
@@ -519,7 +521,7 @@ window.__ModuleLoader__.load({
           '，首次从 GitHub 下载并校验。设备密码只传给本次隧道进程。公共服务可能需要主控端已登录。'))
     }
 
-    function HostForm({ draft, setDraft, existing, cancel, save, busy, inputRef, canConnect, connected }) {
+    function HostForm({ hostOS, defaults, draft, setDraft, existing, cancel, save, busy, inputRef, canConnect, connected }) {
       const update = patch => setDraft(previous => ({ ...previous, ...patch }))
       function field(label, key, placeholder, props = {}) {
         return h('label', { className: 'field' }, label, h('input', {
@@ -566,7 +568,7 @@ window.__ModuleLoader__.load({
         field('ID 服务器（hbbs）', 'server', 'rd.example.com:21116'),
         field('服务器公钥（Key）', 'publicKey', 'id_ed25519.pub 文件内容'),
         hint('仅用于这台主机。不要填写私钥、密码或 API 令牌。'))
-        : hint(mode === 'public' ? '本次通过 RustDesk 公共服务器查找设备。' : '使用 Linux 端 RustDesk 当前的网络配置。'),
+        : hint(mode === 'public' ? '本次通过 RustDesk 公共服务器查找设备。' : '使用运行 DSH 的主控端上 RustDesk 当前的网络配置。'),
       h('details', { open: existing || undefined }, h('summary', null, '高级设置 · SSH、运行器与文件交换'),
         box('sub', field('本地 TCP 端口', 'port', '22011', { type: 'number', min: 1024, max: 65535 }),
       field('Windows 运行器目录', 'runnerDir', '自动选择，或填写 D:\\Tools\\DshVM', { required: false, maxLength: 180 }),
@@ -576,13 +578,13 @@ window.__ModuleLoader__.load({
         button('Windows 直接下载', () => update({ runtimeSource: 'windows' }), { 'aria-pressed': draft.runtimeSource === 'windows' }))),
       hint(draft.runtimeSource === 'windows'
         ? '缺少 node.exe 时，由 Windows 从 nodejs.org 下载并校验。两个脚本仍通过 SSH 传输。'
-        : 'Linux 准备 node.exe，通过 SSH 分块上传并支持续传。测试机无需联网下载。'),
+        : '主控端准备 node.exe，通过 SSH 分块上传并支持续传。测试机无需联网下载。'),
       h('label',{className:'line'},h('input',{type:'checkbox',checked:draft.desktopSetup!==false,
         onChange:e=>update({desktopSetup:e.target.checked}),style:{minHeight:0,width:'auto'}}),'连接时自动准备桌面助手'),
       hint('优先用 SFTP，传输失败时 Windows 将从 GitHub 直接下载并校验。桌面账户需已有读取权限。只使用 SSH 通道可以关闭。'),
-      field('Linux SSH 私钥路径', 'identityFile', '/home/dev/.ssh/dsh_win11'),
-      field('Linux 文件交换目录', 'exchangeDir', '/home/dev/project/vm-exchange'),
-      hint('请预先建立交换目录。首次连接可使用 Windows 账户密码自动配置登录密钥。已有密钥可在上方填写路径。'))),
+      field('主控端 SSH 私钥路径', 'identityFile', defaults?.identityFile),
+      field('主控端文件交换目录', 'exchangeDir', defaults?.exchangeDir),
+      hint('请在运行 DSH 的主控端' + (hostOS ? '（' + hostOS + '）' : '') + '预先建立交换目录。首次连接可使用 Windows 账户密码自动配置登录密钥。已有密钥可在上方填写路径。'))),
       warning || hint(canConnect ? '连接后进入 Windows 的 default 目录，当前 dsh 工作区内的对话共用连接。' : '请在尚未连接主机的 dsh 工作区中打开对话。'),
       box('bar', button('取消', cancel, { className: 'plain', disabled: busy }),
         button('保存主机', undefined, { type: 'submit', value: 'save', className: canConnect ? 'push' : 'primary push', disabled: busy }),
@@ -1203,7 +1205,7 @@ window.__ModuleLoader__.load({
                   setSnapshot(s => ({ ...s, connecting: null }))
                   void run('list')
                 } : undefined })
-              : draft ? h(HostForm, { draft, setDraft, existing, connected:here && active.name === draft.name, cancel: () => setDraft(null), inputRef: passwordRef, canConnect: !!workspace && !active,
+              : draft ? h(HostForm, { hostOS:snapshot.hostOS, defaults:snapshot.defaults, draft, setDraft, existing, connected:here && active.name === draft.name, cancel: () => setDraft(null), inputRef: passwordRef, canConnect: !!workspace && !active,
                 save: (host, connect) => connect ? automatic(host, true) : run('save', { host, createOnly: !existing }), busy })
               : selected ? details(selected)
               : box('sub', h('strong', null, busy ? '正在读取…' : '添加远程主机'),

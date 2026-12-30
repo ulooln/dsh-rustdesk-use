@@ -6,21 +6,34 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { sha256 } from './wire.mjs'
 import { rustdeskPeer } from './transport.mjs'
+import { managedEnv, rustdeskApp } from './control-platform.mjs'
 import { errorWithDiagnostic, redactDiagnostic } from './diagnostic.mjs'
 
-// Upstream v0.2.0 release digests. Never execute an unverified PATH lookup for rdcli.
+// Preserve the Linux cache. Windows requires a release with native executables.
 const assets = {
-  x64: ['amd64', 'bb7378807a7dc120ce62ddc8c6363c7f99acf16d98f4b721e3c2d9f1180e66eb'],
-  arm64: ['arm64', '4549eb26eec98895a140763a8222b7ee2dd6f26af6e68ac5f84f6eef2f221878']
+  linux: {version:'0.2.0', x64:'bb7378807a7dc120ce62ddc8c6363c7f99acf16d98f4b721e3c2d9f1180e66eb',
+    arm64:'4549eb26eec98895a140763a8222b7ee2dd6f26af6e68ac5f84f6eef2f221878'},
+  darwin: {version:'0.5.0', x64:'dacde969f42f42288b6b4818d39bae08dce543960ae63424614ff26fe2d39af2',
+    arm64:'077caf0b0e2c6a0c06e9fd8044e7e4bbfc719193adff85a36d81255a9015f58b'},
+  win32: {version:'0.5.0', x64:'288d36b24e4a2ba8659656e38f0bc3f0d911896b8cf22f1872bcb114f622cb05',
+    arm64:'6ba29a3aed2319bad32864572962161029af8cd63aef3e3d32f6a1ced65ec8b0'}
+}
+
+export function managedAsset(platform,arch) {
+  if (!Object.hasOwn(assets,platform) || !['x64','arm64'].includes(arch))
+    throw new Error('自动隧道支持 Linux、Windows、macOS 的 x64 和 ARM64 主控端，其他平台请使用手动隧道。')
+  const {version,[arch]:digest}=assets[platform]
+  const cpu=arch==='x64'?'amd64':'arm64'
+  const suffix=platform==='win32' ? 'windows-'+cpu+'.exe' : platform+'-'+cpu
+  return {digest,filename:'rdcli-'+version+'-'+suffix,
+    url:'https://github.com/4nkitd/rustdesk-cli/releases/download/v'+version+'/rdcli-'+suffix}
 }
 
 export async function binary(home, signal, { platform = process.platform, arch = process.arch, download = fetch, report } = {}) {
-  if (platform !== 'linux' || !Object.hasOwn(assets, arch))
-    throw new Error('自动隧道需要 Linux x64 或 ARM64 的 dsh Host，当前平台可用手动隧道。')
-  const [cpu, digest] = assets[arch]
+  const {filename,url,digest}=managedAsset(platform,arch)
   const dir = join(home, 'bin')
   await mkdir(dir, { recursive: true, mode: 0o700 })
-  const path = join(dir, 'rdcli-0.2.0-linux-' + cpu)
+  const path = join(dir, filename)
   let bytes
   try {
     const info = await lstat(path)
@@ -29,7 +42,6 @@ export async function binary(home, signal, { platform = process.platform, arch =
     bytes = await readFile(path, { signal })
   } catch (err) {
     if (err.code !== 'ENOENT') throw err
-    const url = 'https://github.com/4nkitd/rustdesk-cli/releases/download/v0.2.0/rdcli-linux-' + cpu
     try {
       report?.('download', { file: 'rdcli', bytes: 0 })
       const resp = await download(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]) })
@@ -55,14 +67,14 @@ export async function binary(home, signal, { platform = process.platform, arch =
     await rename(temp, path)
   }
   if (sha256(bytes) !== digest) throw new Error('rdcli 文件与固定版本不符，已拒绝启动。')
-  await chmod(path, 0o700)
+  if (platform!=='win32') await chmod(path, 0o700)
   return path
 }
 
 async function option(name, signal) {
   try {
-    const { stdout } = await promisify(execFile)('rustdesk', ['--option', name],
-      { timeout: 5000, maxBuffer: 4096, signal })
+    const { stdout } = await promisify(execFile)(rustdeskApp(), ['--option', name],
+      { timeout: 5000, maxBuffer: 4096, windowsHide:true, signal })
     return stdout.trim()
   } catch {
     throw new Error('无法读取本机 RustDesk 网络设置，请明确选择官方公共或自建服务器。')
@@ -105,8 +117,7 @@ export async function startManaged(home, t, password, signal, deps = {}) {
   deps.report?.('listen')
   const args = [...options, 'tunnel', t.rustdeskId, '-L', t.port + ':127.0.0.1:22']
   let diagnosticSecret = password
-  const env = { HOME: homedir(), RDC_CONFIG: join(home, 'rdcli-empty.toml'), RDC_PASSWORD: password }
-  if (process.env.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME
+  const env = { ...managedEnv(), HOME: homedir(), RDC_CONFIG: join(home, 'rdcli-empty.toml'), RDC_PASSWORD: password }
   let child
   try {
     child = (deps.spawn ?? spawn)(program, args, { env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })

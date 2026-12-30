@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { loginUser, sshBaseArgs } from './transport.mjs'
+import { openSSH } from './control-platform.mjs'
 import { identifier, sha256 } from './wire.mjs'
 import { decodeStderr, errorWithDiagnostic, redactDiagnostic } from './diagnostic.mjs'
 
@@ -41,7 +42,7 @@ export async function loginKey(home, target, signal) {
     const fresh = await mkdtemp(join(root, '.new-'))
     const file = join(fresh, 'id_ed25519')
     try {
-      await run('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'dsh-rustdesk-' + target.name, '-f', file],
+      await run(openSSH('ssh-keygen'), ['-q', '-t', 'ed25519', '-N', '', '-C', 'dsh-rustdesk-' + target.name, '-f', file],
         { signal, timeout: 15000, windowsHide: true })
       await rename(fresh, dir)
     } catch (err) {
@@ -53,7 +54,7 @@ export async function loginKey(home, target, signal) {
     await privatePath(dir, true)
   }
   await privatePath(identityFile, false)
-  const { stdout } = await run('ssh-keygen', ['-y', '-P', '', '-f', identityFile],
+  const { stdout } = await run(openSSH('ssh-keygen'), ['-y', '-P', '', '-f', identityFile],
     { signal, timeout: 10000, windowsHide: true })
   const key = stdout.trim().split(/\s+/).slice(0, 2).join(' ')
   if (!publicKey.test(key)) throw new Error('无法验证插件的 SSH 登录公钥。')
@@ -204,16 +205,20 @@ const askpass = [
   ''
 ].join('\n')
 
-export async function withAskpass(home, password, signal, fn) {
+function validatePassword(password) {
   if (typeof password !== 'string' || !password || password.length > 512 || /[\0\r\n]/.test(password))
     throw new Error('请填写 Windows 账户密码。')
+}
+
+export async function withAskpass(home, password, signal, fn) {
+  validatePassword(password)
   signal.throwIfAborted()
   const dir = await mkdtemp(join(home, 'ask-'))
   const helper = join(dir, 'askpass')
   let socketDir, server
   try {
     await writeFile(helper, askpass, { mode: 0o700, flag: 'wx' })
-    socketDir = await mkdtemp(join(tmpdir(), 'dsh-login-'))
+    socketDir = await mkdtemp(join(process.platform==='darwin'?'/tmp':tmpdir(), 'dsh-login-'))
     const address = process.platform === 'win32' ? '\\\\.\\pipe\\dsh-' + randomUUID() : join(socketDir, 'prompt')
     if (process.platform !== 'win32' && Buffer.byteLength(address) > 100) throw new Error('临时目录路径过长。')
     server = createServer(socket => {
@@ -362,9 +367,13 @@ function commandResult(start, script, phase, signal) {
 }
 
 export async function exchangeLogin(start, build, identityFile, signal, admin = false) {
+  return exchangeSteps((script,phase,active)=>commandResult(start,script,phase,active),build,identityFile,signal,admin)
+}
+
+async function exchangeSteps(runStep, build, identityFile, signal, admin) {
   async function step(plan, active) {
     const phase = plan?.phase ?? (admin ? 'admin' : 'inspect')
-    const result = await commandResult(start,build(plan),phase,active)
+    const result = await runStep(build(plan),phase,active)
     active.throwIfAborted()
     const {err,stdout,stderr,inputError} = result
     const lines = replyLines(stdout.toString('utf8'))
@@ -414,10 +423,28 @@ export function reuseArgs(target, socket, operation) {
   return operation ? [...args,'-O',operation,'127.0.0.1'] : [...args,'127.0.0.1',loginCommand]
 }
 
+function retainReview(result,close) {
+  let consumed=false
+  const cancel=()=>{ consumed=true; result.cancel(); return close() }
+  const idle=setTimeout(cancel,125000)
+  idle.unref()
+  return {
+    review:result.review,
+    cancel() { clearTimeout(idle); return cancel() },
+    async confirm(nextSignal) {
+      if (consumed) throw new Error('权限确认已失效，请重新连接。')
+      consumed=true
+      clearTimeout(idle)
+      try { return await result.confirm(nextSignal) }
+      finally { await close() }
+    }
+  }
+}
+
 export async function loginSession(home, target, password, signal, {key,identityFile,admin=false}, launch=execFile) {
   // A private socket per attempt, never shared by profile, workspace or peer.
-  // Short, fixed Linux parent avoids path expansion and AF_UNIX length limits.
-  const dir = admin ? null : await mkdtemp(join(process.platform==='linux' ? '/tmp' : home, 'dsh-key-'))
+  // Short, fixed Unix parent avoids path expansion and AF_UNIX length limits.
+  const dir = admin ? null : await mkdtemp(join(process.platform==='win32' ? home : '/tmp', 'dsh-key-'))
   const socket = dir && join(dir,'ctl')
   const control = action => new Promise(resolve => {
     const child = launch('ssh',reuseArgs(target,socket,action),
@@ -425,9 +452,8 @@ export async function loginSession(home, target, password, signal, {key,identity
     child.stdin.on('error',()=>{})
     child.stdin.end()
   })
-  let closing, idle
+  let closing
   function close() {
-    clearTimeout(idle)
     if (!dir) return
     return closing ??= (async()=>{
       // ControlPersist also bounds the idle master if the host dies.
@@ -457,21 +483,8 @@ export async function loginSession(home, target, password, signal, {key,identity
       '原 SSH 登录连接已失效，无法等待权限确认，请重新连接。',
       '[阶段] 检查 SSH 连接复用\n[原因] 无法确认原登录连接仍然可用，未发送修复命令。')
     signal.throwIfAborted()
-    let consumed = false
-    const cancel = () => { consumed = true; result.cancel(); return close() }
-    idle = setTimeout(cancel,125000)
-    idle.unref()
     retained = true
-    return {
-      review:result.review, cancel,
-      async confirm(nextSignal) {
-        if (consumed) throw new Error('权限确认已失效，请重新连接。')
-        consumed = true
-        clearTimeout(idle)
-        try { return await result.confirm(nextSignal) }
-        finally { await close() }
-      }
-    }
+    return retainReview(result,close)
   } catch (err) {
     if (err.diagnostic) err.diagnostic = redactDiagnostic(err.diagnostic,[password])
     throw err
@@ -481,8 +494,28 @@ export async function loginSession(home, target, password, signal, {key,identity
   }
 }
 
+export async function windowsLogin(target, password, signal, {key,identityFile,admin=false}, hostKeys) {
+  validatePassword(password)
+  const {connectWindows}=await import('./windows-login.mjs')
+  const session=await connectWindows(target,password,signal,hostKeys)
+  password=undefined
+  let retained=false
+  try {
+    const result=await exchangeSteps(session.run,plan=>installScript(key,target.name,{admin,plan}),identityFile,signal,admin)
+    signal.throwIfAborted()
+    if (!result?.review) return result
+    if (!session.alive()) throw new Error('原 SSH 登录连接已失效，请重新连接。')
+    retained=true
+    return retainReview(result, session.close)
+  } finally {
+    if (!retained) session.close()
+  }
+}
+
 export async function setupLogin(home, target, password, signal, { allowAdmin = false } = {}) {
-  if (process.platform !== 'linux') throw new Error('自动配置登录密钥需要 Linux 端的 dsh Host。')
+  if (!['linux','darwin','win32'].includes(process.platform)) throw new Error('当前主控端不支持自动配置登录密钥，请使用已有私钥。')
+  validatePassword(password)
   const pair = await loginKey(home,target,signal)
+  if (process.platform==='win32') return windowsLogin(target,password,signal,{...pair,admin:allowAdmin})
   return loginSession(home,target,password,signal,{...pair,admin:allowAdmin})
 }

@@ -77,7 +77,8 @@ def main():
         raise ValueError("Duplicate entry in files list")
     plugin = {name: read_source(name) for name in names}
     for entry in ("index.js", "client.js", "cordis.patch.yml", "icon.svg", "README.md",
-                  "workspace.mjs", "text-tools.mjs", "transport.mjs", "managed.mjs", "deploy.mjs", "locale/zh.json", "locale/en.json"):
+                  "workspace.mjs", "text-tools.mjs", "transport.mjs", "managed.mjs", "deploy.mjs", "locale/zh.json", "locale/en.json",
+                  "control-platform.mjs", "windows-login.mjs"):
         if entry not in plugin:
             raise ValueError(f"Missing plugin file: {entry}")
     windows = {name: plugin[name] for name in (

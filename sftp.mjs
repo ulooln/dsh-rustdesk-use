@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawnSSH as spawn } from './control-platform.mjs'
 import { sshBaseArgs } from './transport.mjs'
 
 // OpenSSH's SFTP v3 subsystem. Keep a single request in flight, so progress

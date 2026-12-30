@@ -7,7 +7,7 @@
 下面用 `win11` 作为主机别名，以 `dshtest` 普通用户登录。建议先用获准的测试虚拟机。选择一个独立目录，避免将主目录、密钥目录或含有凭据的整个项目作为交换目录。
 
 ```text
-Linux · DeepSeek Harness                            Windows · 测试机
+DeepSeek Harness Web                               Windows · 测试机
 vm_* → OpenSSH → 127.0.0.1:22011 ── RustDesk TCP ──→ 127.0.0.1:22
                                                      sshd → Node.js 运行器 → PowerShell
 ```
@@ -36,9 +36,24 @@ ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -E sha256
 
 文件面板依赖 SSH 服务的 SFTP 子系统。交互桌面和双通道还需要 SSH 账户获准转发到测试机本地的 `127.0.0.1:49579`。它无需对公网开放。只做命令行测试时可先不配对桌面。
 
-## 2. 准备 Linux
+## 2. 准备主控端
 
-使用运行 dsh Host 的系统账户。需要 OpenSSH 客户端（含 `ssh`、`ssh-keyscan` 和 `ssh-keygen`）及 Node.js 22 或更高版本。自动配置登录密钥需要 OpenSSH 支持 `SSH_ASKPASS_REQUIRE=force`。先创建文件交换目录。
+在运行 DSH Web 服务的机器上准备 Node.js 22 或更高版本、OpenSSH 客户端和文件交换目录。主控端由 DSH 服务进程决定。例如从 Windows 浏览器访问 Linux 上的 DSH 时，仍填写 Linux 路径。下列平台均支持 x64 和 ARM64 自动隧道，远端测试机仍需 Windows。
+
+| 主控端 | 首次配置 SSH 密钥 | 交换目录示例 |
+| --- | --- | --- |
+| Windows | 系统 OpenSSH 客户端与插件依赖 `ssh2`，无需 WSL | `C:\Users\dev\vm-exchange` |
+| Linux | OpenSSH 支持 `SSH_ASKPASS_REQUIRE=force`、连接复用及可写的 `/tmp` | `/home/dev/vm-exchange` |
+| macOS | 同 Linux。系统 RustDesk 可从「应用程序」目录打开 | `/Users/dev/vm-exchange` |
+
+**Windows PowerShell** 下执行以下命令。若未找到工具，可在系统「可选功能」中安装 OpenSSH 客户端。
+
+```powershell
+Get-Command ssh.exe, ssh-keygen.exe, ssh-keyscan.exe
+New-Item -ItemType Directory -Force -Path "$HOME\vm-exchange"
+```
+
+**Linux 或 macOS** 下执行以下命令。
 
 ```sh
 mkdir -p "$HOME/vm-exchange"
@@ -48,14 +63,14 @@ mkdir -p "$HOME/vm-exchange"
 
 ## 3. 安装插件
 
-在运行 Web 服务的 Linux 账户、容器及 `DSH_HOME` 下操作。使用自定义 profile 时，请把下文的 `web` 换成启动时的名称。选一种方法安装。
+在运行 Web 服务的账户、容器及 `DSH_HOME` 下操作。使用自定义 profile 时，请把下文的 `web` 换成启动时的名称。选一种方法安装。
 
 - 从 GitHub 安装时，稳定版使用 `github:ulooln/dsh-rustdesk-use`，测试版使用 `github:ulooln/dsh-rustdesk-use#dev`。在 GitHub 发布页看到的 Latest 指正式版。
-- 源码目录安装时，先确认分支。稳定版用 `main`，测试版用 `dev`。进入包含 `package.json` 的目录，运行 `dsh plugin --profile web add "$PWD"`。保留此目录。
+- 源码目录安装时，先确认分支。稳定版用 `main`，测试版用 `dev`。进入包含 `package.json` 的目录。包含 `package-lock.json` 的版本先运行 `npm ci --ignore-scripts --omit=optional`，再运行 `dsh plugin --profile web add "$PWD"`。保留此目录。Windows 首次用密码配置密钥时加载 [ssh2](https://github.com/mscdex/ssh2)，此操作无需本机 C++ 编译工具。使用已有密钥时仍走系统 OpenSSH。
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.5.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.6.tgz"
 ```
 
 ### 检查侧栏入口
@@ -65,7 +80,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，测试版的第二条应输出 `0.2.4-beta.5`。如果缺少包或版本不符，请核对 Web 服务实际使用的账户、容器、`DSH_HOME` 和 profile。
+第一条命令应列出 `dsh-rustdesk-use`，测试版的第二条应输出 `0.2.4-beta.6`。如果缺少包或版本不符，请核对 Web 服务实际使用的账户、容器、`DSH_HOME` 和 profile。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -74,7 +89,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ### 从旧版升级
 
 1. 先结束正在执行的桌面操作，记录远端任务 ID。等传输完成，或在文件面板暂停、确认已出现待续传任务。
-2. 源码链接安装时，在原目录的对应分支运行 `git pull --ff-only`。若使用 TGZ，重新安装 `dsh-rustdesk-use-0.2.4-beta.5.tgz`。核对实际加载的版本，重启对应 Web 服务并刷新网页。
+2. 源码链接安装时，在原目录的对应分支运行 `git pull --ff-only`，Windows 主控端从旧版升级时再运行 `npm ci --ignore-scripts --omit=optional` 补齐登录依赖。若使用 TGZ，重新安装 `dsh-rustdesk-use-0.2.4-beta.6.tgz`。核对实际加载的版本，重启对应 Web 服务并刷新网页。
 3. 重新连接原主机。只用 SSH 时无需安装桌面助手。使用桌面时请按[更新通道说明](windows.md#更新通道)更新实际登录桌面的账户 B，重新配对并检查 `desktop.helperVersion`。仅刷新浏览器不会更新 Windows。
 4. 重新检查各通道的账户、目录和授权。有未完成的文件任务时回到原工作区及原 SSH 账户，在[待续传队列](files.md#断点续传)确认后继续。
 
@@ -88,9 +103,17 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 | 自建服务器 | hbbs 域名或 IPv4、可选端口和服务器的 `id_ed25519.pub` 公钥。省略端口时使用 21116 | `ID@服务器?key=公钥` |
 | 跟随客户端 | 读取主控端 RustDesk 的自建 ID 服务器和公钥。读取失败时请明确选择公共或自建 | 采用本机 RustDesk 的当前设置 |
 
-**自动连接**。在 Linux x64 或 ARM64 主控端，打开「RustDesk 连接 → 添加主机」。输入 ID、别名、设备密码和 SSH 登录账户，在「高级设置」核对端口、私钥路径、交换目录。默认尝试从 22011 起分配尚未在配置中使用的端口，实际被占用时请更换。点「连接」后要等 Windows 主机名、系统版本和工作区返回。新主机首次进入 `default` 工作区。后续可指定其他工作区名。
+**自动连接**。在 Linux、Windows 或 macOS 主控端，打开「RustDesk 连接 → 添加主机」。输入 ID、别名、设备密码和 SSH 登录账户，在「高级设置」核对端口、私钥路径、交换目录。默认尝试从 22011 起分配尚未在配置中使用的端口，实际被占用时请更换。点「连接」后要等 Windows 主机名、系统版本和工作区返回。新主机首次进入 `default` 工作区。后续可指定其他工作区名。
 
-- 输入密码时请用 localhost 或 HTTPS，并阅读 [安全说明](../SECURITY.md)。首次连接会下载并验证 rdcli 0.2.0。若 Linux 环境无法访问 GitHub，可按 [外部组件清单](../THIRD_PARTY.md) 离线核验后，在插件数据目录下放置 `bin/rdcli-0.2.0-linux-amd64` 或 `bin/rdcli-0.2.0-linux-arm64`，仅允许 dsh 所在用户执行。
+- 输入密码时请用 localhost 或 HTTPS，并阅读 [安全说明](../SECURITY.md)。首次自动连接会下载与主控端匹配的 rdcli。Linux 继续用 [v0.2.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.2.0)，Windows 与 macOS 使用 [v0.5.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.5.0)。插件只使用 `tunnel -L` 监听回环地址。每次启动前均核对内置 SHA-256。
+- 离线时请先核对上游发布摘要，将对应文件放在插件数据目录的 `bin` 下。按架构将下表的 `<cpu>` 换成 `amd64` 或 `arm64`。请保证只有受信任的账户能改写此目录。
+
+| 主控端 | 上游文件 | 缓存文件 |
+| --- | --- | --- |
+| Windows | `rdcli-windows-<cpu>.exe` | `rdcli-0.5.0-windows-<cpu>.exe` |
+| macOS | `rdcli-darwin-<cpu>` | `rdcli-0.5.0-darwin-<cpu>` |
+| Linux | `rdcli-linux-<cpu>` | `rdcli-0.2.0-linux-<cpu>` |
+
 - 自动模式不收集额外账户令牌或两步验证码。需要人工批准、两步验证、单独的 Relay 或 API 配置时，请优先用桌面客户端手动处理。
 
 **手动连接**。只点「保存主机」。在详情中展开「手动隧道」，使用「打开隧道」或「复制连接 ID」在 RustDesk 内建立本机端口到 Windows `127.0.0.1:22` 的映射。保持客户端窗口开启，再点「连接已有隧道」。此模式无需向插件提供设备密码。RustDesk 客户端与 dsh Host 必须能访问同一回环地址，容器环境尤其要注意网络命名空间。参见 [RustDesk TCP 隧道说明](https://github.com/rustdesk/rustdesk/wiki/FAQ/)。
@@ -113,7 +136,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 已确认过主机指纹的用户可以直接重新连接。只要现有密钥能登录，就不会弹出密码框。
 
 1. 若密钥登录被拒绝且 SSH 同时提供密码和公钥认证，插件会弹出「配置 Windows 登录密钥」。核对主机别名和 RustDesk ID，填入普通本地账户名和 Windows 账户密码。请勿使用 Windows Hello PIN 或 RustDesk 设备密码。
-2. 点击 **配置密钥并连接**。Linux 主控端会为该主机和账户创建或复用一对专用 Ed25519 密钥。通过当前隧道进行一次密码登录。插件检查该用户 `%USERPROFILE%\.ssh\authorized_keys` 的访问权限，保留原有条目并按需追加公钥。遇到额外授权会先等待确认。
+2. 点击 **配置密钥并连接**。DSH 主控端会为该主机和账户创建或复用一对专用 Ed25519 密钥。通过当前隧道进行一次密码登录。插件检查该用户 `%USERPROFILE%\.ssh\authorized_keys` 的访问权限，保留原有条目并按需追加公钥。遇到额外授权会先等待确认。
 3. 插件改用密钥验证登录并打开 Windows 工作区。验证通过后保存用户名和专用私钥路径。再次连接仍需建立 RustDesk 隧道，无需重复填写 Windows 密码。
 4. 如果公钥已写入而后续验证失败，远端授权可能已生效。检查 Windows 运行器、OpenSSH 日志和该账户的文件权限。取消或超时后需重新发起连接。
 
@@ -131,7 +154,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 - **检查**。插件通过 SSH 运行只读检查。Windows 进程关闭文件并退出后，dsh 才会显示权限清单。若文件不存在，插件用独立命令新建空文件，检查继承的权限后再决定是否需要确认。
 - **修复**。请在两分钟内点「修复权限并重新连接」。dsh 复用本次 SSH 登录，另起一条命令核对账户、路径、公钥、文件标识、内容、所有者和权限。任何一项变化都会使本次确认失效。
 - 只读检查允许其他进程持有写入句柄。实际修改时需要独占写入权。打开已有文件遇到共享或锁定冲突时，每次最多重试 5 次，累计等待最多 4.2 秒。若仍被占用，请在 Windows 资源监视器的「CPU → 关联的句柄」中搜索 `authorized_keys`，核对所属账户、文件路径和进程。升级不会结束旧版本启动的进程。
-- Linux 主控端需要支持连接复用的 OpenSSH 和可写的 `/tmp`。若出现「SSH 登录连接已失效」，请核对主控端和隧道后重新连接。插件不会另建密码连接来重试修复。
+- Linux 与 macOS 使用 OpenSSH 控制套接字。Windows 主控端通过 `ssh2` 核对 OpenSSH 已信任的主机公钥，并在同一条连接上分阶段执行。若出现「SSH 登录连接已失效」，请核对主控端和隧道后重新连接。插件不会另建密码连接来重试修复。
 - 每条 Windows 命令仍有三分钟的独立退出时限。若日志显示退出码 124，请核对最后执行的阶段和已完成的修改，再重新连接。
 - 原始密码不会保存或再次提交。只有发起连接的对话可以确认，取消或两分钟未确认会关闭本次连接。确认期间权限发生变化、文件是链接、所有者异常或无权修改时，请在 Windows 核对后再连接。
 - 若遇到「SSH 公钥权限修复未确认」，展开「查看具体错误日志（已脱敏）」。先读「阶段」和「原因」，再看 SSH 退出码和完成回执。若已显示「权限写入后已回读核对成功」，但后续步骤断开，可先重新连接验证密钥。缺少完成回执时请先核对 Windows 文件权限，不要反复修改。
@@ -153,13 +176,13 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 - **指定目录**时填写本地绝对路径，例如 `D:\测试 工具\DshVM`。请选择仅受信账户可写的专用目录，避免链接、共享网络路径和盘符根目录。不展开环境变量。修改位置后重新连接，旧文件会保留，工作区仍在 `%USERPROFILE%\DshVM\work`。
 - 自动连接与「连接已有隧道」均会在 SSH 身份验证后检查 `node.exe`、`runner.mjs` 和 `wire.mjs`。只有缺少 `node.exe` 时才会使用选定的运行时来源。两个脚本始终通过 SSH 补传。文件先在同一目录核验 SHA-256，再移动到最终位置。
 - 若内容冲突，插件保留原文件并停止。换一个空目录或核对原文件后再连接。中断后重连将复查已完成的文件。插件不注册开机服务，不修改系统 PATH。手动预装可使用与插件相同的脚本和对应架构的官方 Node.js 22 或 24，非固定摘要的运行时需通过 Windows 的 OpenJS 签名检查。
-- **离线缓存**可在 Linux 端将[对应版本和架构](../THIRD_PARTY.md)的官方二进制文件放在插件数据目录 `bin/node-v24.22.1-win-x64.exe` 或 `bin/node-v24.22.1-win-arm64.exe`。默认目录为 `~/.dsh/rustdesk-use`。缓存仍会校验，Windows 无需下载运行时。
+- **离线缓存**可在主控端将[对应版本和架构](../THIRD_PARTY.md)的官方二进制文件放在插件数据目录 `bin/node-v24.22.1-win-x64.exe` 或 `bin/node-v24.22.1-win-arm64.exe`。默认目录为 `~/.dsh/rustdesk-use`。缓存仍会校验，Windows 无需下载运行时。
 
 ### 选择运行时来源
 
 在 **RustDesk 连接 → 编辑 → 高级设置 → 运行时来源** 选择并保存，重新连接后生效。
 
-- **SSH 上传**是默认选项。Linux 端准备已校验的运行时，每块 32 KiB，压缩后通过同一个 SSH 会话传输。Windows 逐块写入 `.dsh-node-<摘要前缀>.part`，关闭文件后确认。接收端就绪后，连续 30 秒没有新确认会中断本次上传。插件最多自动复查一次，核对已传长度和 SHA-256 后续传。如果旧版上传经短暂等待后仍占用原文件，插件改用同目录中的 `.alt.part` 备用文件。两个文件都被占用时停止写入。
+- **SSH 上传**是默认选项。主控端准备已校验的运行时，每块 32 KiB，压缩后通过同一个 SSH 会话传输。Windows 逐块写入 `.dsh-node-<摘要前缀>.part`，关闭文件后确认。接收端就绪后，连续 30 秒没有新确认会中断本次上传。插件最多自动复查一次，核对已传长度和 SHA-256 后续传。如果旧版上传经短暂等待后仍占用原文件，插件改用同目录中的 `.alt.part` 备用文件。两个文件都被占用时停止写入。
 - **Windows 直接下载**适合测试机能访问 nodejs.org、通过隧道上传反复停住的情况。Windows 通过 HTTPS 下载固定版本和架构的官方 `node.exe`，单独保存在 `.dsh-download-<摘要前缀>.part`，不会打开 SSH 上传文件。单次读取超时或下载中断后，插件最多自动重试三次。以后连接同一目录也能继续下载。服务器返回完整文件时会比对已有部分，期间进度可能暂时不变。安装前必须通过完整文件的 SHA-256 校验。
 
 请保留正在使用的暂存文件。运行时来源不会自动切换。若提示续传范围异常或校验失败，检查代理设置，或选用另一个来源或新的专用空目录重试。
@@ -172,7 +195,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ![运行器上传进度，示例数据](images/connecting.png)
 
-- Linux 或 Windows 下载组件时显示下载方和已下载量。只在已知总大小时显示百分比。SSH 握手和启动等没有固定总量的步骤使用等待动画。
+- 主控端或测试机下载组件时显示下载方和已下载量。只在已知总大小时显示百分比。SSH 握手和启动等没有固定总量的步骤使用等待动画。
 - 上传 `node.exe` 时，进度来自 Windows 已写入的解压后字节数，包含本次续传前已校验的部分。百分比表示当前文件的进度。达到 100% 后仍需完成完整性校验、脚本部署和工作区启动，看到「已验证」后才可以开始测试。
 - 连续 15 秒没有新进度时，面板显示等待时长。进度查询暂时失败会自动重试，不会重新发起连接。关闭进度面板会暂停刷新，在同一工作区的其他对话中也能查看进度。首次登录和指纹确认请在发起连接的对话中完成，期间保持面板打开。
 
@@ -269,7 +292,7 @@ DSH 每次为对话获取工具时，插件按其工作区、连接和实际权�
 
 选择「工作区操作」且写入沙箱可用时，`vm_exec` 启动的 PowerShell 和子进程使用 dsh 的 Windows 写入沙箱，可写 Windows 工作区和私有临时目录。它不隔离文件读取和网络。确需在区外写入时，将这部分命令单独提交，设置 `sandbox_permissions: "require_escalated"` 并用 `justification` 说明目的和范围。批准允许整条命令使用 Windows 登录账户的完整权限。不会自动以更高权限重跑失败的脚本。此操作不会将普通用户提升为管理员。
 
-通过 SSH 首次执行受限命令时，插件自动通过 SSH 部署并校验沙箱组件，无需安装 Windows Sandbox、dsh 或系统服务。Linux 主控端首次下载 Koffi 需要 `tar` 和访问 `registry.npmjs.org` 的能力，也可[提前准备缓存](../THIRD_PARTY.md)。已核验的旧版运行器会保留，必要时并排补充新版脚本。运行器目录应位于 Windows 工作区之外。交互桌面通道下，安装版助手启动时自动检查[写入沙箱组件](windows.md#交互桌面通道下的工作区写入沙箱)，缺失时由 Windows 通过 HTTPS 下载并校验。失败原因显示在面板和桌面助手中。缺少组件时，文件工具仍可用，受限命令返回 `sandbox_unavailable`。
+通过 SSH 首次执行受限命令时，插件自动通过 SSH 部署并校验沙箱组件，无需安装 Windows Sandbox、dsh 或系统服务。DSH 主控端首次下载 Koffi 需要 `tar` 和访问 `registry.npmjs.org` 的能力，也可[提前准备缓存](../THIRD_PARTY.md)。已核验的旧版运行器会保留，必要时并排补充新版脚本。运行器目录应位于 Windows 工作区之外。交互桌面通道下，安装版助手启动时自动检查[写入沙箱组件](windows.md#交互桌面通道下的工作区写入沙箱)，缺失时由 Windows 通过 HTTPS 下载并校验。失败原因显示在面板和桌面助手中。缺少组件时，文件工具仍可用，受限命令返回 `sandbox_unavailable`。
 
 **授权范围**包括同一 dsh 工作区的现有对话、新对话和支持工具调用的侧聊。无需在侧聊中再打开面板。完全权限对话可以执行任意 Windows PowerShell 命令、传输文件和查询任务。工作区写入受限的对话继续使用写入沙箱，交互测试和区外操作按调用者的审批策略处理。单次批准只用于发起申请的那次操作。只读对话保持只读。无法确认写入权限时不自动放行。
 

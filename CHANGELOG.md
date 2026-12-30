@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.2.4-beta.6
+
+- DSH Web 主控端新增 Windows 和 macOS 的 x64、ARM64 自动隧道支持，保留 Linux 原有组件和缓存。被控端仍为 Windows。
+- Windows 主控端首次用密码配置 SSH 密钥时，通过 `ssh2` 核对 OpenSSH 已登记的主机公钥，并在同一连接内完成检查和经用户确认的修复。源码升级请按[部署指南](docs/setup.md#2-准备主控端)补齐依赖。
+- 连接面板按 DSH 主控端显示本机路径和操作系统。Windows、macOS 本机文件使用账户专用回收站。增加自动隧道、登录流程和主机公钥校验的回环测试。
+
 ## v0.2.4-beta.5
 
 - 按工作区、连接和权限动态提供工具。未连接时只提供 `vm_status`。任务列表改用 `vm_status({jobs:true})`，单文件上传和下载合并到 `vm_transfer`。依赖旧名称的配置可启用 [`legacyTools`](docs/setup.md#选择工具和通道)。

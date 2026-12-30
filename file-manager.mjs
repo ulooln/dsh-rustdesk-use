@@ -7,6 +7,7 @@ import { archiveStep, temporary, windowsZip } from './file-archive.mjs'
 import { openJournal, newParts, partPaths, transferScope } from './file-resume.mjs'
 import { sftpFiles } from './sftp-files.mjs'
 import { fileStore, localFiles } from './file-store.mjs'
+import { hostOS } from './control-platform.mjs'
 
 const CHUNK = 32768,
   WINDOW = 16
@@ -769,7 +770,7 @@ export async function panelRequest({
           const dataHome = process.env.XDG_DATA_HOME
           const trash =
             localTrash ??
-            (local.paths === path.posix
+            (process.platform==='linux' && local.paths === path.posix
               ? path.join(
                   dataHome && path.isAbsolute(dataHome) ? dataHome : path.join(localHome, '.local', 'share'),
                   'Trash',
@@ -783,13 +784,7 @@ export async function panelRequest({
             home: homes[i],
             windows: store.windows,
             account: i ? link.target.user + '@' + link.machine.hostname : userInfo().username + '@' + hostname(),
-            os: i
-              ? 'Windows'
-              : process.platform === 'win32'
-                ? 'Windows'
-                : process.platform === 'darwin'
-                  ? 'macOS'
-                  : 'Linux',
+            os: i ? 'Windows' : hostOS,
             bin: i || !trash ? '账户专用回收站' : '系统废纸篓中的 DSH 项目',
           }))
           stores[0].archiveDir = localHome

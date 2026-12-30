@@ -6,6 +6,7 @@ import { programArgs } from './cua-program.mjs'
 import { textOperation } from './text-tools.mjs'
 import { identifier, loadFile, partsOf, saveFile, sha256 } from './wire.mjs'
 import { targetFor, openTunnel, rustdeskPeer, loginUser } from './transport.mjs'
+import { hostOS } from './control-platform.mjs'
 import { createTransport, runnerDirectory } from './deploy.mjs'
 import { loginIdentity, setupLogin } from './login.mjs'
 import { startManaged } from './managed.mjs'
@@ -850,7 +851,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     const table = await read()
     if (action === 'list' && connectionProgress(id, sessionId)) result.connecting = pending.get(id).target.name
     return { ...result, workspace: workspace ? { id, title: workspace.title, path: workspace.path } : null,
-      defaults: { user: 'dshtest', identityFile: join(homedir(), '.ssh', 'dsh_vm'),
+      hostOS, defaults: { user: 'dshtest', identityFile: join(homedir(), '.ssh', 'dsh_vm'),
       exchangeDir: join(homedir(), 'vm-exchange') }, hosts: Object.keys(table).map(k => {
       const t = profile(targetFor(table, k))
       return { ...t, peer: rustdeskPeer(t) }

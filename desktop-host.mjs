@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawnSSH as spawn } from './control-platform.mjs'
 import { Duplex } from 'node:stream'
 import { sshBaseArgs } from './transport.mjs'
 import { desktopPort, pairChannel } from './desktop-channel.mjs'

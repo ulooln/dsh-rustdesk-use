@@ -72,7 +72,7 @@ export async function runtime(home, arch, signal, download = fetch, report) {
     data = Buffer.concat(chunks, size)
   } catch (err) {
     signal.throwIfAborted()
-    throw errorWithDiagnostic('下载 Windows Node.js 失败，请检查 Linux 主控端到 nodejs.org 的网络或按文档预置缓存。',
+    throw errorWithDiagnostic('下载 Windows Node.js 失败，请检查 DSH 主控端到 nodejs.org 的网络或按文档预置缓存。',
       '[Node.js] ' + url + '\n' + (err.cause?.code || err.message))
   }
   report?.('cache')

@@ -8,6 +8,7 @@
 
 | 涉及的功能 | 在仓库根目录运行 |
 | --- | --- |
+| 主控端适配、自动隧道与 SSH 登录 | `node --test test/platform.test.mjs test/managed.test.mjs test/hostkey.test.mjs test/login.test.mjs` |
 | 按工作区提供工具、按需说明和上下文对照 | `npm run test:context` |
 | 通道、授权、工作区 | `node --test test/dual.test.mjs test/access.test.mjs test/modes.test.mjs test/vm.test.mjs` |
 | 文件面板与断点续传 | `node --test test/file-manager.test.mjs test/file-resume.test.mjs` |
@@ -21,6 +22,7 @@
 Node.js 24 下在仓库根目录运行下列命令。Windows 子进程测试只在 Windows 上运行。设置 `DSH_TOOLS_ENTRY` 为本地开发环境的 `@deepseek-ai/dsh-tools/lib/index.js` 绝对路径，才会运行真实 dsh 工具定义测试。测试临时目录可用 `VM_TEST_DIR` 指向一个已创建的专用目录。
 
 ```sh
+npm ci --ignore-scripts --omit=optional
 npm test
 ```
 
@@ -33,6 +35,7 @@ npm test
 | 可选测试环境变量 | 启用的检查 |
 | --- | --- |
 | `VM_TEST_DIR` | 已创建的私有临时目录，测试文件与真实项目分开 |
+| `VM_TEST_RDCLI` | 与当前主控端匹配的 rdcli 可执行文件。先核验摘要，再验证真实回环端口监听和释放，无需远端设备 |
 | `DSH_TOOLS_ENTRY` | DSH 工具定义和持久 Node 运行时，需提供已安装依赖的入口 |
 | `VM_TEST_SFTP` | Git for Windows 的 `usr/lib/ssh/sftp-server.exe`，同一安装的 `usr/bin` 需在测试进程 PATH 内 |
 | `VM_TEST_KOFFI_DIR` | x64、ARM64 的 Koffi 3.1.1 离线压缩包 |
@@ -41,6 +44,10 @@ npm test
 | `VM_TEST_SCROLL=1` | 额外启用真实系统鼠标移动与双轴滚动，仅在空闲测试机上使用 |
 
 如果 Windows PowerShell 5.1 子进程无法找到 `Get-FileHash`，核对它实际加载的 `Microsoft.PowerShell.Utility` 和继承的 `PSModulePath`。在独立测试终端使用系统 Windows PowerShell 模块目录，保留安装器的完整性检查。
+
+## 主控端适配验证
+
+`test/platform.test.mjs` 校验六种平台和架构组合的下载路径、摘要格式及损坏文件拒绝逻辑。它使用临时目录和回环 SSH 服务，调用系统 OpenSSH 扫描与核对测试主机，验证密码只提交一次、权限确认、取消、异常断开和主机密钥变更。测试服务不执行收到的脚本，不读取个人密钥。配合 `VM_TEST_RDCLI` 可另外验证当前平台的二进制文件。实际跨机连接仍需按下文在目标系统验收。
 
 ## 工具上下文对照
 
@@ -110,7 +117,7 @@ npm test
 
 1. 使用 `vm_status` 查看绑定。使用 `vm_exec` 执行 `[Environment]::OSVersion.VersionString`。预期返回 Windows 版本、`finished` 和退出码 0。
 2. 使用 `vm_exec` 执行 `cmd.exe /d /c exit 7`。预期退出码为 7。记录返回的 `job`，这个命令专门用于确认失败码不会被当作成功。
-3. 在 Linux 交换目录准备一个无敏感信息的小文件 `input.txt`。用 `vm_transfer` 传 `direction:"push"` 上传同名文件，核对字节数和 SHA-256。用 `vm_exec` 执行 `Copy-Item -LiteralPath .\input.txt -Destination .\copy.txt`。用 `vm_transfer` 传 `direction:"pull"` 把 `copy.txt` 下载为新的 `roundtrip.txt`。两端文件摘要应一致。
+3. 在主控端交换目录准备一个无敏感信息的小文件 `input.txt`。用 `vm_transfer` 传 `direction:"push"` 上传同名文件，核对字节数和 SHA-256。用 `vm_exec` 执行 `Copy-Item -LiteralPath .\input.txt -Destination .\copy.txt`。用 `vm_transfer` 传 `direction:"pull"` 把 `copy.txt` 下载为新的 `roundtrip.txt`。两端文件摘要应一致。
 4. 对一次无副作用的命令拒绝授权，确认插件未发起远端执行。在另一个未绑定的工作区调用 `vm_status`，应提示没有绑定。
 5. 断开并重新连接同一账户和工作区。给 `vm_status` 传入第 2 步的任务 ID，应仍能看到退出码 7。断开自动隧道后确认端口已释放。
 6. 分别对公共服务和自建服务器记录结果。没有对应环境的用例请标为未测。
@@ -172,7 +179,7 @@ Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目�
 
 在专用测试机上，选择一个已安装且尚未运行的普通测试应用。用 `findApps` 找到条目，拒绝启动后应无新进程。重新配对并允许启动，确认 `dispatched=true`，若 `windowReady=true` 则使用返回的运行中 ID，否则用 `listApps` 核对。再次对运行中应用调用 `app.launch` 应返回 `alreadyRunning=true`，窗口数不增加。通过 `app.show` 还原窗口后，检查 `getWindows` 和控件树。测试结束后关闭专用程序。
 
-跨机测试请在 Linux dsh Web 重新加载插件，通过 RustDesk 连接并配对 Windows 助手。核对 `getCapabilities`、`getApps`、`getWindows` 和 `show` 返回的窗口标识、最小化状态与实际提供方。0.2.3-beta.1 应保留窗口还原并提示更新后再使用元素操作。锁屏后新请求应被拒绝。
+跨机测试请在主控端 DSH Web 重新加载插件，通过 RustDesk 连接并配对 Windows 助手。核对 `getCapabilities`、`getApps`、`getWindows` 和 `show` 返回的窗口标识、最小化状态与实际提供方。0.2.3-beta.1 应保留窗口还原并提示更新后再使用元素操作。锁屏后新请求应被拒绝。
 
 系统输入和剪贴板自动测试使用替身。请在允许覆盖剪贴板的专用测试机上，打开空白编辑器，分别测试拒绝系统输入、允许后粘贴多行文本和在富文本控件中粘贴 HTML。检查实际内容，确认应用未处于前台时请求被拒绝。检查系统按键按下、抬起和超时释放，结束后确认没有按住的键鼠。
 

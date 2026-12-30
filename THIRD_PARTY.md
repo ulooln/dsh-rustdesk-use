@@ -7,7 +7,9 @@
 | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | 宿主提供工具注册、连接、审批和 React 环境。插件不捆绑宿主。 |
 | [RustDesk](https://github.com/rustdesk/rustdesk) | 用户另行安装客户端，负责被控端授权和手动隧道。插件不分发客户端。 |
 | [rdcli v0.2.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.2.0) | 自动模式在 Linux 主控端按需从上游获取独立进程。上游采用 [AGPL-3.0](https://github.com/4nkitd/rustdesk-cli/blob/v0.2.0/LICENSE)，见[对应源码](https://github.com/4nkitd/rustdesk-cli/tree/v0.2.0)。未随此仓库、插件包或 Windows 包分发。 |
-| [OpenSSH](https://www.openssh.com/) 和 [Node.js](https://nodejs.org/) | 主控端需有 OpenSSH 和 Node.js。Windows 缺少 node.exe 时默认由 Linux 端通过 SSH 部署，也可选择让 Windows 直接下载并校验。仓库及标准脚本包不含二进制文件。 |
+| [rdcli v0.5.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.5.0) | Windows 和 macOS 主控端按需下载上游程序用于回环端口映射。[对应源码](https://github.com/4nkitd/rustdesk-cli/tree/v0.5.0)及[许可证](https://github.com/4nkitd/rustdesk-cli/blob/v0.5.0/LICENSE)由上游提供。安装包不包含该程序。 |
+| [ssh2 2.0.0](https://www.npmjs.com/package/ssh2/v/2.0.0) | Windows 主控端首次用密码配置登录密钥时加载。插件安装器通过 npm 获取依赖，使用 [MIT 许可](https://github.com/mscdex/ssh2/blob/master/LICENSE)。测试机助手不加载此依赖。 |
+| [OpenSSH](https://www.openssh.com/) 和 [Node.js](https://nodejs.org/) | 主控端需有 OpenSSH 和 Node.js。Windows 测试机缺少 node.exe 时默认由主控端通过 SSH 部署，也可选择让测试机直接下载并校验。仓库及标准脚本包不含二进制文件。 |
 
 ## DeepSeek Harness Node PTC
 
@@ -62,6 +64,15 @@ Windows 运行时采用 [Node.js v24.22.1](https://nodejs.org/dist/v24.22.1/)，
 | --- | --- |
 | `rdcli-linux-amd64` | `bb7378807a7dc120ce62ddc8c6363c7f99acf16d98f4b721e3c2d9f1180e66eb` |
 | `rdcli-linux-arm64` | `4549eb26eec98895a140763a8222b7ee2dd6f26af6e68ac5f84f6eef2f221878` |
+
+Windows 和 macOS 对应 [rdcli v0.5.0 发布文件](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.5.0)。
+
+| 主控端文件 | SHA-256 |
+| --- | --- |
+| `rdcli-windows-amd64.exe` | `288d36b24e4a2ba8659656e38f0bc3f0d911896b8cf22f1872bcb114f622cb05` |
+| `rdcli-windows-arm64.exe` | `6ba29a3aed2319bad32864572962161029af8cd63aef3e3d32f6a1ced65ec8b0` |
+| `rdcli-darwin-amd64` | `dacde969f42f42288b6b4818d39bae08dce543960ae63424614ff26fe2d39af2` |
+| `rdcli-darwin-arm64` | `077caf0b0e2c6a0c06e9fd8044e7e4bbfc719193adff85a36d81255a9015f58b` |
 
 每次启动前都会校验文件。下载被阻止时可按 [部署指南](docs/setup.md) 离线放置上游文件，或使用 RustDesk 桌面客户端的手动隧道。
 

@@ -1585,7 +1585,7 @@
             '</span><h2>' +
             names[i] +
             '</h2><span class="host trunc" title="' +
-            (i ? 'Windows SSH 登录账户' : '运行 DSH 的 Linux 主机') +
+            (i ? 'Windows SSH 登录账户' : '运行 DSH 的 ' + esc(meta[i].os) + ' 主机') +
             '">' +
             esc(meta[i].account) +
             '<span class="osname">' +

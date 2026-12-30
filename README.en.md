@@ -4,9 +4,9 @@
 
 [中文](README.md) · [Setup and troubleshooting](docs/setup.md) · [Windows helper](docs/windows.md) · [Computer Use](docs/computer-use.md) · [File transfers](docs/files.md) · [Changes](CHANGELOG.md)
 
-**0.2.4-beta.5 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4-beta.6 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
 
-Use a DeepSeek Harness workspace on Linux to build and test software on a Windows PC or VM. RustDesk supplies the TCP tunnel. OpenSSH authenticates the host and login account. Pair an optional helper for tests that require an interactive desktop.
+Use DeepSeek Harness Web on Linux, Windows or macOS to build and test software on a Windows PC or VM. RustDesk supplies the TCP tunnel. OpenSSH authenticates the host and login account. Pair an optional helper for tests that require an interactive desktop.
 
 Chats in the same DSH workspace share a connection. You can send a build from the main chat, run tests in a tool-enabled side chat, then retrieve the exit code and logs in either chat.
 
@@ -20,27 +20,30 @@ Chats in the same DSH workspace share a connection. You can send a build from th
 
 All three start with an SSH connection. A and B may be the same user or different users. Even a single Windows account may have different access tokens on the two channels. Check `vm_status` for the actual accounts, integrity levels and working directories. Use a dedicated, recoverable test VM with standard accounts where possible.
 
-## Install or upgrade on Linux
+## Install or upgrade on the DSH host
 
-The plugin requires DSH Web, Node.js 22 or later (24 recommended) and the OpenSSH client. Automatic tunneling supports Linux x64 and ARM64. Use the same service account, container, `DSH_HOME` and profile as your Web service. Replace `web` as needed.
+The plugin requires DSH Web, Node.js 22 or later (24 recommended) and the OpenSSH client including `ssh-keygen` and `ssh-keyscan`. Automatic tunneling supports x64 and ARM64 on Linux, Windows and macOS. Use the same service account, container, `DSH_HOME` and profile as your Web service. Replace `web` as needed.
+
+On Windows, use PowerShell and the Windows OpenSSH Client optional feature. Source installs need the `ssh2` dependency for first-time password enrollment. Linux and macOS use OpenSSH for enrollment. See the [host setup guide](docs/setup.md#2-准备主控端).
 
 ```sh
 git clone --branch dev https://github.com/ulooln/dsh-rustdesk-use.git
 cd dsh-rustdesk-use
+npm ci --ignore-scripts --omit=optional
 dsh plugin --profile web add "$PWD"
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-- For a linked checkout, run `git pull --ff-only` on `dev` in the original installation directory. Keep that directory in place.
-- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.5.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
-- Confirm the version prints `0.2.4-beta.5`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
+- For a linked checkout, run `git pull --ff-only` on `dev` in the original installation directory. On Windows, run `npm ci --ignore-scripts --omit=optional` to install the new first-login dependency. Keep the directory in place.
+- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.6.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
+- Confirm the version prints `0.2.4-beta.6`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
 - In the DSH GitHub installer, use `github:ulooln/dsh-rustdesk-use#dev` to opt into development builds. The default branch `main` tracks stable releases.
 - In an installed helper, use **D** to disconnect, then **C** to switch channels. Confirm the target version on Windows. A beta can roll back to the current stable build on `main`. **U** only checks the current channel. On `0.2.4-beta.1`, use **U** first. After returning to `0.2.3`, which has no **C** command, use **Q** and open the installer prepared by the dev plugin to try beta again. Switching the helper leaves the DSH plugin source unchanged.
 
 ## First connection
 
 1. On Windows x64 or ARM64, enable RustDesk TCP tunneling, start OpenSSH Server and prepare a Windows login with access to PowerShell 5.1. The file panel needs the SFTP subsystem.
-2. Open a DSH workspace. In **RustDesk 连接 → 添加主机**, enter the device ID, RustDesk password and Windows SSH username. Choose the public service, your own ID server and key, or the local client configuration. Select **连接** to start the tunnel. To use an existing tunnel, map a Linux loopback port to Windows `127.0.0.1:22` and choose **连接已有隧道**.
+2. Open a DSH workspace. In **RustDesk 连接 → 添加主机**, enter the device ID, RustDesk password and Windows SSH username. Choose the public service, your own ID server and key, or the local client configuration. Select **连接** to start the tunnel. To use an existing tunnel, map a DSH host loopback port to Windows `127.0.0.1:22` and choose **连接已有隧道**.
 3. Check the SSH host fingerprint from a trusted Windows console before accepting it. For an ED25519 host key, use `ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -E sha256` in PowerShell. If prompted to provision a login key, enter the Windows account password in the trusted panel. Review any proposed changes to `authorized_keys` permissions before confirming.
 4. Wait for the panel to confirm the host and workspace. The default runner location is `%USERPROFILE%\DshVM\runtime`. Advanced settings can change its location or let Windows fetch the pinned Node.js executable directly.
 5. Choose an access policy. For a first check, ask the model to run `vm_status`, report the selected host and user, then run `Get-Date` with `vm_exec`. Check the exit code.
@@ -85,7 +88,7 @@ Select **RustDesk 连接 → 文件传输**. The left pane shows the DSH service
 - Send or retrieve files directly. Drag between panes to copy, or hold Shift to move. Use the address bar, multi-select, rename and clipboard shortcuts as in a file manager.
 - For many small files, select the folder and choose **压缩 → 压缩传输，完成后自动解压**. Each top-level item becomes a separate ZIP. Allow space for both the archive and extracted data.
 - After a disconnect, reconnect the same workspace, host and SSH account. Open **待续传** and click **▶**. The helper verifies saved progress for ordinary files, directories and ZIP transfers.
-- Restore deleted items in the source pane. Linux uses the desktop trash format. Windows uses the plugin's `.dsh-file-trash` under the SSH login directory. Cross-machine moves verify the destination before recycling the source.
+- Restore deleted items in the source pane. Linux uses the desktop trash format. Windows and macOS use `.dsh-file-trash` under the respective account’s home directory. Cross-machine moves verify the destination before recycling the source.
 
 ## Permissions and tools
 
