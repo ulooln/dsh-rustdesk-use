@@ -706,7 +706,22 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     for (const send of fixtureCommand) await send('controls')
     const target={appId,windowId:ids[0]}
     const tree=async extra=>{
-      const result=await call('getAccessibilityTree',{...target,...extra})
+      const params={...target,...extra}
+      let result=await call('getAccessibilityTree',params)
+      // rc.5 may report an external event while either fixture is appearing.
+      // A blocked read cannot expose an incomplete tree or a usable snapshot.
+      // Refresh the read once, retaining the notice. Never retry a dispatch.
+      if (result.reason==='window_activity') {
+        assert.equal(result.state,'blocked')
+        assert.equal(result.executed,false)
+        assert.equal(result.recentActivity,'external-input')
+        assert.equal(result.snapshotId,undefined)
+        assert.equal(result.tree,undefined)
+        t.diagnostic('Fixture changed during observation. Checking a fresh tree and its activity notice.')
+        await wait(750)
+        result=await call('getAccessibilityTree',params)
+        assert.equal(result.recentActivity,'external-input')
+      }
       assert.equal(result.state,'ok',result.message)
       assert.equal(result.authorization.systemInput,'not_required')
       return result
@@ -748,25 +763,8 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     assert.equal(unsupported.reason,'unsupported_action')
     assert.match(unsupported.message,/Toggle\.Toggle/)
     assert.equal(unsupported.executed,false)
-    // rc.5 can report an external input during the first read of the
-    // second fixture. In that branch the partial tree must be discarded.
-    // Only refresh the observation, never replay input or accept stale IDs.
-    const second={appId,windowId:ids[1],showDiff:true}
-    let other=await call('getAccessibilityTree',second)
-    if (other.reason==='window_activity') {
-      assert.equal(other.state,'blocked')
-      assert.equal(other.executed,false)
-      assert.equal(other.recentActivity,'external-input')
-      assert.equal(other.snapshotId,undefined)
-      assert.equal(other.tree,undefined)
-      await assert.rejects(performOn('invoke','Button',{snapshotId:after.snapshotId}),/快照/)
-      t.diagnostic('Second fixture changed during observation. Checking a fresh tree and its activity notice.')
-      await wait(750)
-      other=await tree(second)
-      assert.equal(other.recentActivity,'external-input')
-    }
-    assert.equal(other.state,'ok',other.message)
-    assert.equal(other.authorization.systemInput,'not_required')
+    const other=await tree({windowId:ids[1],showDiff:true})
+    await assert.rejects(performOn('invoke','Button',{snapshotId:after.snapshotId}),/快照/)
     assert.match(other.tree,/hello world/)
     assert.match(other.tree,/Text "Ready"/)
     assert.match(other.tree,/CheckBox .*"false"/)
