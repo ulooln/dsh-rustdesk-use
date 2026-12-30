@@ -4,7 +4,7 @@
 
 [中文](README.md) · [Setup and troubleshooting](docs/setup.md) · [Windows helper](docs/windows.md) · [Computer Use](docs/computer-use.md) · [File transfers](docs/files.md) · [Changes](CHANGELOG.md)
 
-**0.2.4-beta.9 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4-beta.10 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
 
 Use DeepSeek Harness Web on Linux, Windows or macOS to build and test software on a Windows PC or VM. RustDesk supplies the TCP tunnel. OpenSSH authenticates the host and login account. Pair an optional helper for tests that require an interactive desktop.
 
@@ -34,8 +34,8 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ```
 
 - For a linked checkout, run `git pull --ff-only` on `dev` in the original installation directory. Keep the directory in place.
-- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.9.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
-- Confirm the version prints `0.2.4-beta.9`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
+- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.10.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
+- Confirm the version prints `0.2.4-beta.10`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
 - In the DSH GitHub installer, use `github:ulooln/dsh-rustdesk-use#dev` to opt into development builds. The default branch `main` tracks stable releases.
 - In an installed helper, use **D** to disconnect, then **C** to switch channels. Confirm the target version on Windows. A beta can roll back to the current stable build on `main`. **U** only checks the current channel. On `0.2.4-beta.1`, use **U** first. On `0.2.3` or earlier, including `0.2.3-beta.18`, **U** only checks main. Copy the installer path from the dev plugin, quit the helper with **Q**, then use **Win + R** to open the installer. Switching the helper leaves the DSH plugin source unchanged.
 - If workspace sandbox initialization fails, check the stage and reason in the Windows helper. Press **D** to disconnect, **R** to retry and **P** to pair again after verification.

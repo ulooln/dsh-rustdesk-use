@@ -10,7 +10,7 @@ const { name } = JSON.parse(await readFile(new URL('../package.json', import.met
 assert.match(code, /查看具体错误日志/)
 assert.match(code, /diagnostic/)
 
-function register(layout, overlay = true, react) {
+function register(layout, overlay = true, react, env = {}) {
   const entries = new Map()
   const slots = {
     inject(key, fn) { if (overlay || key !== 'shell.overlay') fn() },
@@ -32,7 +32,7 @@ function register(layout, overlay = true, react) {
     plugin.apply(ctx)
   }
   runInNewContext(code, {
-    window: { isSecureContext:true, location:{hostname:'localhost'}, __ModuleLoader__: { load } },
+    ...env, window: { isSecureContext:true, location:{hostname:'localhost'}, matchMedia:()=>({matches:false}), __ModuleLoader__: { load } },
     document: { createElement: () => ({ dataset: {} }), head: { appendChild() {} } }
   })
   return entries
@@ -125,6 +125,90 @@ for (const [label, service, overlay] of [
     }
   })
 }
+
+async function openFiles(fetch) {
+  const host={name:'demo',user:'tester'}
+  const active={...host,mode:'lite',access:{revision:'r'},verifiedAt:1}
+  const state=[], messages=[], view={contentWindow:{postMessage:m=>messages.push(m)}}
+  let next=0, open, panel, mount, effect, error, port
+  const ui=register(null,false,{
+    useEffect(fn){ if(mount) effect=fn },
+    useRef:current=>({current}),
+    useState(value) {
+      if (mount) return [value,v=>{if(typeof v==='string') error=v}]
+      if (value?.hosts) return [{hosts:[host],active,workspace:{id:'demo'}},()=>{}]
+      const i=next++
+      return [state[i]??value,v=>{state[i]=v}]
+    },
+    createElement(type,props,...children) {
+      if(type==='button' && children[0]==='文件传输') open=props.onClick
+      if(type.name==='FilePanel') panel={type,props}
+      if(mount && type==='iframe') props.ref.current=view
+      if(mount && type==='dialog') props.ref.current={showModal(){},close(){}}
+      return {type,props,children}
+    }
+  },{fetch,AbortController,MessageChannel:class {
+    constructor(){port=this.port1={close(){},postMessage:m=>messages.push(m)};this.port2={}}
+  }})
+  const main=ui.get('main').render({useSessions:()=> 'session'})
+  main.type(main.props)
+  open()
+  next=0
+  main.type(main.props)
+  mount=true
+  panel.type(panel.props)
+  const close=effect()
+  await new Promise(resolve=>setImmediate(resolve))
+  return {view,port,messages,close,error}
+}
+
+test('file button obtains a one-use grant, keeps both secrets outside the frame and reuses the ticket',async()=>{
+  const calls=[]
+  const replies={fileAuthorize:{grant:'one-use'},fileOpen:{ticket:'live',page:'html',meta:[]},fileRequest:{entries:[]}}
+  const panel=await openFiles(async(url,init)=>{
+    const body=JSON.parse(init.body)
+    calls.push({url,init,body})
+    return Response.json({ok:true,value:replies[body.action]})
+  })
+  assert.equal(panel.error,undefined)
+  assert.equal(panel.view.srcdoc,'html')
+  panel.view.onload()
+  await panel.port.onmessage({data:{id:1,request:{op:'list',side:0}}})
+  assert.deepEqual(calls.map(x=>x.body.action),['fileAuthorize','fileOpen','fileRequest'])
+  for(const {url,init,body} of calls) {
+    assert.equal(url,'api/rustdesk-use')
+    assert.equal(init.headers['x-dsh-file-panel'],'1')
+    assert.equal(init.headers['x-dsh-rustdesk-use'],'1')
+    assert.equal(init.redirect,'error')
+    assert.equal(init.credentials,'same-origin')
+    assert.equal(body.sessionId,'session')
+    assert.equal(body.expectedWorkspaceId,'demo')
+    assert.equal(body.revision,'r')
+    assert.equal(body.grant,body.action==='fileOpen'?'one-use':undefined)
+    assert.equal(body.ticket,body.action==='fileRequest'?'live':undefined)
+  }
+  assert.doesNotMatch(JSON.stringify(panel.messages),/one-use|live/)
+  assert.deepEqual(panel.messages[1].value.entries,[])
+  panel.close()
+})
+
+test('file panel explains host and plugin denials without displaying arbitrary response text or replaying',async()=>{
+  for(const [status,code,hint] of [[401,null,/登录已失效/],[403,null,/代理拒绝/],[403,'file_origin',/来源与/],
+    [403,'file_desktop_auth',/桌面会话/],[403,'file_headers',/面板标识/],[403,'file_source_missing',/验证请求来源/],
+    [403,'cross_site',/跨站/],[403,'request_headers',/请求标识/],[404,null,/插件接口/],[502,null,/服务暂时不可用/]]) {
+    let count=0
+    const panel=await openFiles(async()=>{
+      count++
+      return code?Response.json({code,message:'private'},{status}):new Response('private',{status})
+    })
+    assert.equal(count,1)
+    assert.match(panel.error,hint)
+    assert.match(panel.error,new RegExp('HTTP '+status))
+    assert.doesNotMatch(panel.error,/private/)
+    assert.equal(panel.view.srcdoc,undefined)
+    panel.close()
+  }
+})
 
 test('runtime buttons follow the pending choice immediately and return on cancel', () => {
   const host={name:'demo',user:'test'}

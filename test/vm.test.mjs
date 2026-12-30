@@ -277,14 +277,55 @@ test('real DSH defineTool, route header and no remote tools before attachment',
       method: 'POST', headers, body: JSON.stringify({ action: 'list' })
     }))
     assert.equal((await call({})).status, 403)
-    const panel=extra=>route.fetch(new Request('http://localhost/api/rustdesk-use',{
+    const panel=(extra,action='fileOpen',url='http://localhost/api/rustdesk-use')=>route.fetch(new Request(url,{
       method:'POST',headers:{'content-type':'application/json','x-dsh-rustdesk-use':'1',...extra},
-      body:JSON.stringify({action:'fileOpen'})
+      body:JSON.stringify({action})
     }))
     assert.equal((await panel({'sec-fetch-site':'same-origin'})).status,403)
     assert.equal((await panel({'sec-fetch-site':'cross-site','x-dsh-file-panel':'1'})).status,403)
     assert.equal((await panel({'x-dsh-file-panel':'1'})).status,403)
     assert.equal((await (await panel({'sec-fetch-site':'same-origin','x-dsh-file-panel':'1'})).json()).ok,false)
+    const desktop={'x-dsh-file-panel':'1',cookie:'dsh-desktop-session='+'a'.repeat(43)}
+    const internal='http://dsh.internal/api/rustdesk-use'
+    const web={'x-dsh-file-panel':'1',host:'lab.local:9000',origin:'http://lab.local:9000'}
+    for(const action of ['fileAuthorize','fileOpen','fileRequest']) {
+      const check=async(extra,status,code,url=internal)=>{
+        const res=await panel(extra,action,url)
+        assert.equal(res.status,status,action)
+        assert.equal(res.headers.get('cache-control'),'no-store')
+        const body=await res.json()
+        if(status===403)assert.deepEqual(body,{ok:false,code})
+        else assert.match(body.message,/文件管理会话已变化/) // accepted at HTTP, still gated by workspace
+      }
+      await check(web,200)
+      await check({...web,origin:'https://lab.local:9000','sec-fetch-site':'same-origin'},200)
+      await check({...web,origin:'https://elsewhere.example'},403,'file_origin')
+      await check({'x-dsh-file-panel':'1',origin:'http://localhost'},200,undefined,'http://localhost/api/rustdesk-use')
+      await check({'x-dsh-file-panel':'1'},403,'file_source_missing')
+      await check({cookie:desktop.cookie},403,'file_headers')
+      ctx.connection.authentication=undefined
+      await check(desktop,403,'file_desktop_auth')
+      const calls=[]
+      ctx.connection.authentication={authenticate({headers}) {
+        calls.push(headers)
+        return headers.cookie===desktop.cookie ? {peer:{principal:{kind:'owner'},signal}} : {rejection:401}
+      }}
+      await check({...desktop,'sec-fetch-site':'same-site'},403,'file_origin')
+      await check({...desktop,origin:'null'},403,'file_origin')
+      await check({...desktop,origin:'https://elsewhere.example','sec-fetch-site':'same-origin'},403,'file_origin')
+      await check({...desktop,'sec-fetch-site':'cross-site'},403,'cross_site')
+      await check({...desktop,cookie:desktop.cookie+'; extra=abc'},403,'file_source_missing')
+      assert.equal(calls.length,0)
+      await check({...desktop,authorization:'other'},200)
+      assert.deepEqual(calls,[{cookie:desktop.cookie}])
+      await check({...desktop,cookie:'dsh-desktop-session=wrong'},403,'file_desktop_auth')
+      for(const peer of [{principal:{kind:'remote'},signal},{principal:{kind:'owner'},signal:AbortSignal.abort()}]){
+        ctx.connection.authentication={authenticate:()=>({peer})}
+        await check(desktop,403,'file_desktop_auth')
+      }
+      ctx.connection.authentication={authenticate(){throw Error('private')}}
+      await check(desktop,403,'file_desktop_auth')
+    }
     assert.equal((await route.fetch(new Request('http://localhost/api/rustdesk-use?desktopKit=bad'))).status,404)
     assert.equal((await (await call({ 'content-type': 'application/json', 'x-dsh-rustdesk-use': '1' })).json()).ok, true)
     const program = registered.get('vm_cua_run_code')

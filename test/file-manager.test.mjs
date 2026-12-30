@@ -207,9 +207,9 @@ test('pause, cancel, staged cleanup and failed SHA-256 verification preserve sou
 test('only a live operator panel can address this workspace and connection', async (t) => {
   const { home, dirs } = await folders()
   const sessions = new Map(
-    ['a', 'child', 'other'].map((id) => [id, { id, header: id === 'child' ? { origin: 'subagent' } : {} }]),
+    ['a', 'b', 'child', 'other'].map((id) => [id, { id, header: id === 'child' ? { origin: 'subagent' } : {} }]),
   )
-  const workspaceRegistry = registry(['a', 'child'], ['other'])
+  const workspaceRegistry = registry(['a', 'b', 'child'], ['other'])
   workspaceRegistry.get('workspace-0').path = dirs[0]
   const vm = createWorkspace(home, {
     sessions,
@@ -229,15 +229,33 @@ test('only a live operator panel can address this workspace and connection', asy
   const scope = { expectedWorkspaceId: 'workspace-0', revision: active.access.revision }
   await assert.rejects(ui('fileOpen', { ...scope, sessionId: 'child' }))
   await assert.rejects(ui('fileOpen', { ...scope, sessionId: 'other' }))
-  const { ticket, page } = await ui('fileOpen', scope)
+  for (const sessionId of ['child','other']) await assert.rejects(ui('fileAuthorize',{...scope,sessionId}))
+  await assert.rejects(ui('fileAuthorize',{...scope,revision:'old'}))
+  await assert.rejects(ui('fileOpen',scope),/打开凭证/)
+  const expired=await ui('fileAuthorize',scope)
+  const now=performance.now()
+  const clock=t.mock.method(performance,'now',()=>now+30001)
+  try { await assert.rejects(ui('fileOpen',{...scope,...expired}),/打开凭证/) }
+  finally { clock.mock.restore() }
+  const {grant}=await ui('fileAuthorize',scope)
+  assert.ok(grant)
+  assert.ok(!JSON.stringify(await ui('list')).includes(grant))
+  assert.ok(!JSON.stringify(await vm.tool('status',{}, {agent:{session:sessions.get('a')},signal:new AbortController().signal})).includes(grant))
+  await assert.rejects(ui('fileOpen',{...scope,sessionId:'b',grant}),/打开凭证/)
+  await assert.rejects(ui('fileOpen',{...scope,revision:'wrong',grant}))
+  const { ticket, page } = await ui('fileOpen', {...scope,grant})
+  await assert.rejects(ui('fileOpen',{...scope,grant}),/打开凭证/)
+  assert.ok(ticket && ticket!==grant && !page.includes(grant) && !page.includes(ticket))
   assert.match(page, /传输队列/)
   assert.doesNotMatch(page, /模拟数据|SDK-Windows.zip|skyer@/)
   const args = { ...scope, ticket, request: { op: 'list', side: 0, path: dirs[0] } }
   await assert.rejects(ui('fileRequest', { ...args, ticket: 'bad' }))
   assert.equal((await ui('fileRequest', args)).entries.length, 0)
   assert.ok(!JSON.stringify(await ui('list')).includes(ticket))
+  const stale=await ui('fileAuthorize',scope)
   await ui('disconnect', scope)
-  await ui('connect', { name: 'test', project: 'demo' })
+  const next=await ui('connect', { name: 'test', project: 'demo' })
+  await assert.rejects(ui('fileOpen',{...scope,...stale,revision:next.active.access.revision}),/打开凭证/)
   await assert.rejects(ui('fileRequest', args))
 })
 

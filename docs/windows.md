@@ -1,4 +1,4 @@
-# DSH RustDesk Use 0.2.4-beta.9 · Windows 测试端
+# DSH RustDesk Use 0.2.4-beta.10 · Windows 测试端
 
 DSH Web 主控端支持 Windows、macOS 和 Linux。新版插件能引导旧助手升级。要使用桌面状态检测重试和 **R** 键，请同时更新 Windows 桌面账户的助手。
 
@@ -41,7 +41,7 @@ B 可以和 A 相同，也可以使用独立的普通测试账户。每个桌面
 | 已安装版本 | 按 U 检查的分支 | 本地更新目录名 |
 | --- | --- | --- |
 | 稳定版，如 `0.2.3` | `main` | `desktop-<摘要>` |
-| 测试版，如 `0.2.4-beta.9` | `dev` | `desktop-beta-<摘要>` |
+| 测试版，如 `0.2.4-beta.10` | `dev` | `desktop-beta-<摘要>` |
 
 **从 0.2.3 或更早的版本切到测试版**。这些助手的 **U** 只查询 `main`，包括 `0.2.3-beta.18`。不用先升级到 0.2.3，也不用卸载旧助手。
 

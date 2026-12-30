@@ -144,14 +144,39 @@ window.__ModuleLoader__.load({
       h('rect', { x: 2.5, y: 3.5, width: 19, height: 13, rx: 2.5 }),
       h('path', { d: 'M12 17v3.5M8 20.5h8m-9-13 2.5 2.4L7 12.5m5 0h4' }))
 
+    async function httpError(response, panel) {
+      const status = response.status
+      const prefix = (panel ? '文件面板' : 'DSH 请求') + '（HTTP ' + status + '）'
+      if (status === 401) return prefix + '登录已失效，请重新登录 DSH。'
+      if (status === 403) {
+        let code
+        try { code = (await response.json())?.code } catch { /* DSH or proxy rejection */ }
+        const hints = {
+          cross_site:'已拒绝跨站请求。请从 DSH 原窗口打开插件。',
+          request_headers:'缺少插件请求标识或请求格式不正确。请刷新 DSH，并检查代理是否保留请求头。',
+          file_headers:'缺少文件面板标识。请刷新 DSH，并检查代理是否保留 X-DSH-File-Panel。',
+          file_origin:'来源与 DSH 地址不匹配。请从 DSH 原窗口打开，并检查代理的 Host 和 Origin 配置。',
+          file_source_missing:'未能验证请求来源。桌面版请完全退出并重新打开 DSH，Web 版请核对访问地址和代理设置。',
+          file_desktop_auth:'DSH 桌面会话验证失败。请完全退出并重新打开 DSH，然后重新连接。'
+        }
+        return prefix + (typeof code==='string' && Object.hasOwn(hints,code) ? hints[code] :
+          'DSH 或代理拒绝访问。请检查当前 DSH 登录状态和访问权限。')
+      }
+      if (status === 404) return prefix + '未找到插件接口，请检查插件是否已加载并刷新 DSH。'
+      if (status >= 500) return prefix + '服务暂时不可用，请检查 DSH 服务或代理状态。'
+      return prefix + '请求失败。'
+    }
+
     async function api(action, sessionId, extra = {}, signal) {
+      const panel = ['fileAuthorize','fileOpen','fileRequest'].includes(action)
       const response = await fetch('api/rustdesk-use', {
         method: 'POST', credentials: 'same-origin', signal,
+        ...(panel && {redirect:'error',cache:'no-store'}),
         headers: { 'content-type': 'application/json', 'x-dsh-rustdesk-use': '1',
-          ...(['fileOpen','fileRequest'].includes(action) && {'x-dsh-file-panel':'1'}) },
+          ...(panel && {'x-dsh-file-panel':'1'}) },
         body: JSON.stringify({ action, sessionId, ...extra })
       })
-      if (!response.ok) throw new Error('dsh 请求失败，HTTP ' + response.status)
+      if (!response.ok) throw new Error(await httpError(response,panel))
       const reply = await response.json()
       if (!reply.ok) {
         const error = new Error(reply.message)
@@ -954,7 +979,11 @@ window.__ModuleLoader__.load({
         const dialog=modal.current, view=frame.current
         let port
         dialog.showModal()
-        api('fileOpen',sessionId,scope,controller.signal).then(({ticket,page,meta})=>{
+        async function open() {
+          const {grant}=await api('fileAuthorize',sessionId,scope,controller.signal)
+          if (controller.signal.aborted) return
+          if (!grant) throw new Error('未取得文件面板凭证，请核对插件版本并刷新 DSH。')
+          const {ticket,page,meta}=await api('fileOpen',sessionId,{...scope,grant},controller.signal)
           if(controller.signal.aborted)return
           const {port1,port2}=new MessageChannel()
           port=port1
@@ -976,7 +1005,8 @@ window.__ModuleLoader__.load({
             setReady(true)
           }
           view.srcdoc=page
-        }).catch(e=>{if(!controller.signal.aborted)setError(e.message)})
+        }
+        open().catch(e=>{if(!controller.signal.aborted)setError(e.message)})
         return ()=>{controller.abort();port?.close();view.onload=null;dialog.close()}
       },[sessionId,workspaceId,revision])
       return h('dialog',{className:'panel',ref:modal,'aria-label':'SFTP 文件传输',

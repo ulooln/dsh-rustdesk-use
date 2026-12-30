@@ -763,7 +763,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     if (action === 'progress') return { progress: connectionProgress(id, sessionId) }
     if (body.expectedWorkspaceId != null && body.expectedWorkspaceId !== id)
       throw new Error('dsh 工作区已变化，请刷新状态后重试。')
-    if (action==='fileOpen'||action==='fileRequest') {
+    if (action==='fileAuthorize'||action==='fileOpen'||action==='fileRequest') {
       const link=links.get(id), session=sessions?.get(sessionId)
       // File manager is an operator control, independent of model grants.
       const revision=body.revision
@@ -775,7 +775,26 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
           throw new Error('文件管理会话已变化，请重新打开连接面板。')
       }
       guard()
-      if(action==='fileOpen')await checkTarget(link.target)
+      // Mint a short-lived opening grant only for this live link. Keep
+      // the panel's existing independent ticket for all later requests.
+      if (action==='fileAuthorize') {
+        signal.throwIfAborted()
+        const now=performance.now()
+        const grants=link.fileOpenings??=new Map()
+        for (const [key,entry] of grants) if (entry.expires<=now) grants.delete(key)
+        if (grants.size>=16) grants.delete(grants.keys().next().value)
+        const grant=randomUUID()
+        grants.set(grant,{session,revision,expires:now+30000})
+        return {grant}
+      }
+      if (action==='fileOpen') {
+        const entry=link.fileOpenings?.get(body.grant)
+        if (!entry || entry.session!==session || entry.revision!==revision || performance.now()>=entry.expires)
+          throw new Error('文件面板的打开凭证已失效或不匹配，请返回连接面板重新打开。若反复出现，请刷新 DSH 客户端。')
+        link.fileOpenings.delete(body.grant)
+        signal.throwIfAborted()
+        await checkTarget(link.target)
+      }
       return panelRequest({...filePanelOptions,home,link,workspace,session,body,signal,guard})
     }
     const result = {}

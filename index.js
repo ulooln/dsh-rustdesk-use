@@ -11,6 +11,41 @@ import { redactDiagnostic } from './diagnostic.mjs'
 export const name = 'dsh-rustdesk-use'
 export const inject = ['tools', 'connection', 'approval', 'workspaceRegistry', 'sessions']
 
+// Desktop's protocol handler checks dsh-app://app, removes the browser
+// origin headers and replaces the complete Cookie header. Ask DSH to
+// verify just that credential, never a bearer token or another cookie.
+function fileSource(request, connection) {
+  const site = request.headers.get('sec-fetch-site')
+  const origin = request.headers.get('origin')
+  if (site !== null && site !== 'same-origin') return 'file_origin'
+  if (origin !== null) {
+    const url = new URL(request.url)
+    if (url.origin !== 'http://dsh.internal') return origin === url.origin ? null : 'file_origin'
+    // The DSH HTTP bridge constructs a synthetic URL after validating
+    // Host. Compare the browser's origin with the original authority.
+    const host = request.headers.get('host')
+    if (host && !/[\s\\/@?#,]/.test(host)) {
+      try {
+        const {protocol} = new URL(origin)
+        if (['http:','https:'].includes(protocol) && new URL(protocol+'//'+host).origin === origin) return null
+      } catch { /* malformed origin or host */ }
+    }
+    return 'file_origin'
+  }
+  if (site === 'same-origin') return null
+  const cookie = request.headers.get('cookie')
+  if (!cookie || !/^dsh-desktop-session=[A-Za-z0-9_-]+$/.test(cookie)) return 'file_source_missing'
+  try {
+    const result = connection.authentication?.authenticate({headers:{cookie}, signal:request.signal})
+    if (result?.peer?.principal?.kind === 'owner' && !result.peer.signal?.aborted) return null
+  } catch { /* do not expose credential or provider details */ }
+  return 'file_desktop_auth'
+}
+
+function forbidden(code) {
+  return Response.json({ok:false,code},{status:403,headers:{'cache-control':'no-store'}})
+}
+
 export function apply(ctx, config) {
   const legacy=config?.legacyTools===true || typeof ctx.tools.include!=='function'
   let scheduled=false, disposed=false
@@ -55,18 +90,16 @@ export function apply(ctx, config) {
           'x-content-type-options':'nosniff', 'referrer-policy':'no-referrer'
         }})
       }
+      if (request.headers.get('sec-fetch-site') === 'cross-site') return forbidden('cross_site')
       if (request.headers.get('x-dsh-rustdesk-use') !== '1' ||
-          !/^application\/json\b/i.test(request.headers.get('content-type') ?? '') ||
-          request.headers.get('sec-fetch-site') === 'cross-site') return new Response(null, { status: 403 })
+          !/^application\/json\b/i.test(request.headers.get('content-type') ?? '')) return forbidden('request_headers')
       const options = { headers: { 'cache-control': 'no-store' } }
       try {
         const body = await request.json()
-        if (body?.action === 'fileOpen' || body?.action === 'fileRequest') {
-          const site = request.headers.get('sec-fetch-site')
-          const origin = request.headers.get('origin')
-          // Fetch Metadata may be absent on an HTTP-only LAN deployment.
-          const same = site === 'same-origin' || (!site && origin && origin !== 'null' && origin === new URL(request.url).origin)
-          if (!same || request.headers.get('x-dsh-file-panel') !== '1') return new Response(null, {status:403})
+        if (['fileAuthorize','fileOpen','fileRequest'].includes(body?.action)) {
+          if (request.headers.get('x-dsh-file-panel') !== '1') return forbidden('file_headers')
+          const denied = fileSource(request, ctx.connection)
+          if (denied) return forbidden(denied)
         }
         const value = await vm.ui(body, request.signal)
         return Response.json({ ok: true, value }, options)
