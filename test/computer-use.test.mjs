@@ -10,7 +10,7 @@ import { sha256 } from '../wire.mjs'
 import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { mkdtemp } from 'node:fs/promises'
-import { animationWorker, preparedRequest, pointerHint, elementGeometry, elementHint } from '../desktop-helper.mjs'
+import { animationWorker, preparedRequest, pointerHint, elementGeometry, elementHint, waitForDesktop, verifyDesktopResult } from '../desktop-helper.mjs'
 import { appPermissions, createComputerUse, computerOutput, computerSpec } from '../computer-use.mjs'
 
 const appId='a'.repeat(24), windowId='123:456:789'
@@ -59,6 +59,117 @@ function harness() {
   const discover=async()=>{await call('getApps');await call('getWindows')}
   return {call,discover,services,scope,calls,prompts,images}
 }
+
+function localWait(method,params,samples) {
+  let clock=0, index=0
+  const action=computerAction({method,appId,...(method!=='waitForWindow' && {windowId}),timeoutMs:600,intervalMs:100,...params})
+  return waitForDesktop(action,{signal:new AbortController().signal,now:()=>clock,sleep:async ms=>{clock+=ms},
+    read:async()=>{
+      const sample=samples[Math.min(index++,samples.length-1)]
+      const row=typeof sample==='string'?{treeData:Buffer.from(sample),snapshotId:randomUUID()}:sample
+      return {state:'ok',...row}
+    }})
+}
+
+test('smart wait conditions are bounded and strictly validated on both sides',()=>{
+  const click={method:'click',...target,x:1,y:2,snapshotId:randomUUID()}
+  for (const verify of [{},{text:''},{text:'done',gone:true},{role:'Edit',enabled:1},{name:'x',timeoutMs:30001},
+    {text:'a',intervalMs:0},{text:'ok',method:'click'},{role:'Button',windowId},{name:'a',stableMs:100,timeoutMs:100}])
+    assert.throws(()=>computerAction({...click,verify}))
+  for (const params of [{method:'waitForWindow',title:'test',titleIncludes:'te'},
+    {method:'waitForElement',windowId,enabled:true},{method:'waitForIdle',windowId,stableMs:0},
+    {method:'waitForText',windowId,text:'hello',useSystemInput:true},{method:'activate',windowId,verify:{text:'ok'}}])
+    assert.throws(()=>computerAction({appId,...params}))
+  const valid=computerAction({...click,verify:{role:'Text',gone:true}})
+  assert.deepEqual(computerAction(valid),valid)
+  assert.equal(valid.verify.timeoutMs,5000)
+  for (const method of ['waitForWindow','waitForIdle','waitForChange','waitForText','waitForElement','waitForElementGone'])
+    assert.ok(computerSpec[2].method.enum.includes(method))
+})
+
+test('smart waits distinguish JSON quoted values, transient matches, metadata and incomplete AX reads',async()=>{
+  const text='Line 1\n"quoted"'
+  const row='  - [1/2] Edit focused "field" = '+JSON.stringify(text)+' helpText="private" automationId="box" patterns=["Value", "Text"] bounds=[0,0,5,6]'
+  const busy='- [3] Text "busy"'
+  const selector={role:'Edit',automationId:'box',name:'field',enabled:true,value:text,stableMs:200}
+  const match=await localWait('waitForElement',selector,[busy,row,busy,row,row,row])
+  assert.equal(match.polls,6)
+  assert.equal(match.verified,true)
+  assert.equal(match.elementId,'1/2')
+  assert.doesNotMatch(JSON.stringify(match),/private|field|quoted/)
+  assert.equal((await localWait('waitForText',{text:'quoted'},[row])).verified,true)
+  assert.equal((await localWait('waitForText',{text:'private'},[row])).reason,'wait_timeout')
+  assert.equal((await localWait('waitForElement',{role:'Edit'},[row+'\n'+row])).reason,'wait_ambiguous')
+  const gone={role:'Edit'}
+  for (const missing of [{truncated:true},{hasUnreadableElements:true}]) {
+    const partial={treeData:Buffer.from(busy),...missing}
+    assert.equal((await localWait('waitForElementGone',gone,[partial])).reason,'wait_incomplete')
+    assert.equal((await localWait('waitForIdle',{},[partial])).reason,'wait_incomplete')
+  }
+  assert.equal((await localWait('waitForElementGone',gone,['- [2] Edit "unfinished'])).reason,'wait_incomplete')
+  assert.equal((await localWait('waitForElementGone',gone,[row,busy])).polls,2)
+  assert.equal((await localWait('waitForChange',{},[busy,busy,row])).polls,3)
+  assert.equal((await localWait('waitForIdle',{stableMs:200},[busy,row,row,row])).polls,4)
+  assert.equal((await localWait('waitForText',{text:'done'},[{state:'blocked',reason:'desktop_unavailable'},row])).polls,1)
+  assert.equal((await localWait('waitForText',{text:'field'},[{treeData:Buffer.from(row),recentActivity:'agent'}])).reason,'window_activity')
+})
+
+test('window waits ignore minimized windows, reject ambiguity and abort during the local sleep',async()=>{
+  const win={windowId,title:'Save dialog'}
+  const found=await localWait('waitForWindow',{titleIncludes:'Save'},[{windows:[{...win,minimized:true}]},{windows:[win]}])
+  assert.equal(found.polls,2)
+  assert.deepEqual(found.window,win)
+  assert.equal((await localWait('waitForWindow',{title:win.title},[{windows:[win,win]}])).reason,'wait_ambiguous')
+  const controller=new AbortController()
+  let reads=0
+  const action=computerAction({method:'waitForWindow',appId,title:'Missing'})
+  const task=waitForDesktop(action,{signal:controller.signal,read:async()=>{reads++;return {state:'ok',windows:[]}}})
+  setImmediate(()=>controller.abort())
+  await assert.rejects(task,/abort/i)
+  assert.equal(reads,1)
+})
+
+test('a failed or interrupted verification preserves dispatch and never retries input',async()=>{
+  const signal=new AbortController().signal
+  const verify={text:'Saved'}
+  let reads=0
+  const wait=async action=>{reads++;assert.equal(action.method,'waitForText');throw Error('private data')}
+  for (const result of [{state:'blocked',executed:false},{state:'ok',dispatched:false},{state:'ok',dispatched:true,recentActivity:'agent'}])
+    assert.ok(!(await verifyDesktopResult(result,verify,wait,signal)).verification?.verified)
+  assert.equal(reads,0)
+  const failed=await verifyDesktopResult({state:'ok',dispatched:true},verify,wait,signal)
+  assert.equal(failed.verification.reason,'observation_failed')
+  assert.equal(failed.dispatched,true)
+  assert.equal(failed.executed,undefined)
+  assert.doesNotMatch(JSON.stringify(failed),/private/)
+  assert.equal(reads,1)
+})
+
+test('smart wait protocol gates dispatch and binds exact window, caller, snapshot, and verification receipts',async()=>{
+  const {call,scope,discover,calls,prompts}=harness()
+  scope.desktop.machine={computerProtocol:3,observationProtocol:1,performanceProtocol:1,inputProtocol:1,elementProtocol:1}
+  const args={key:'enter',verify:{text:'ok'}}
+  assert.equal((await call('pressKey',args)).reason,'helper_update_required')
+  assert.equal((await call('waitForText',{text:'ready'})).executed,false)
+  assert.equal(calls.length,0)
+  scope.desktop.machine.waitProtocol=1
+  scope.desktop.machine.windowMessageProtocol=1
+  await discover()
+  const receipt={verified:true,polls:4,elapsedMs:760}
+  const snapshotId=randomUUID()
+  scope.send=async a=>({meta:{state:'ok',method:a.method,appId,windowId,elementId:'1/8',snapshotId,...receipt}})
+  const match=await call('waitForElement',{role:'Button'})
+  assert.equal(match.snapshotId,snapshotId)
+  scope.send=async a=>({meta:{state:'ok',method:a.method,appId,windowId,verification:receipt,dispatched:true}})
+  const invoke={elementId:match.elementId,snapshotId,verify:{text:'Saved'}}
+  assert.deepEqual((await call('invoke',invoke)).verification,receipt)
+  assert.equal(prompts.length,1)
+  await assert.rejects(call('invoke',invoke),/快照/)
+  scope.send=async()=>({meta:{state:'ok',method:'waitForText',appId,windowId:'1:1:1',...receipt}})
+  await assert.rejects(call('waitForText',{text:'done'}),/不匹配/)
+  scope.send=async()=>({meta:{state:'ok',dispatched:true}})
+  await assert.rejects(call('pressKey',args),/回执/)
+})
 
 test('dsh approvals separate app discovery, content and input by caller and link',async()=>{
   const {call,prompts,scope,discover}=harness()

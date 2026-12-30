@@ -19,7 +19,7 @@ export function installCua() {
         const key=keyOf(row.appId,row.windowId)
         const prior=observations?.get(key)
         const shot=method==='screenshot' && result.snapshotId===row.screenshotId ? result : prior?.shot
-        const tree=method==='getAccessibilityTree' && result.snapshotId===row.treeId ? result : prior?.tree
+        const tree=(method==='getAccessibilityTree'||method==='waitForElement') && result.snapshotId===row.treeId ? result : prior?.tree
         next.set(key,{
           shot:shot?.snapshotId===row.screenshotId?shot:undefined,shotUntil:now+row.shotMs,
           tree:tree?.snapshotId===row.treeId?tree:undefined,treeUntil:now+row.treeMs,
@@ -64,6 +64,24 @@ export function installCua() {
     const lastTree=()=>!observations?legacyTree:Date.now()<view()?.treeUntil?view().tree:undefined
     const lastScreenshot=()=>Date.now()<view()?.shotUntil?view().shot:undefined
     const element = (method,elementId,params) => call(method,{...params,elementId,snapshotId:lastTree()?.snapshotId})
+    async function waitForElement(selector) {
+      const result=await call('waitForElement',selector)
+      const {elementId,snapshotId}=result
+      // A subsequent observation may reuse an ID for another element.
+      // Handles never silently switch to the new underlying snapshot.
+      const use=(method,params)=>{
+        if (observations && lastTree()?.snapshotId!==snapshotId)
+          throw new Error('控件快照已变化，请重新等待或读取控件树。')
+        return call(method,{...params,elementId,snapshotId})
+      }
+      return Object.defineProperties(result,{
+        click:{value:options=>use('click',options)},
+        invoke:{value:options=>use('invoke',options)},
+        setValue:{value:(value,options)=>use('setValue',{...options,value})},
+        selectText:{value:(text,options)=>use('selectText',{...options,text})},
+        performAction:{value:(action,argument,options)=>use('performAction',{...options,action,argument})}
+      })
+    }
     function pointer(method,p,options,params) {
       if (options!==undefined && (!options || typeof options!=='object' || Array.isArray(options)))
         throw new Error('指针操作的选项必须是对象。')
@@ -85,6 +103,11 @@ export function installCua() {
       get onCurrentSpace(){return info()?.onCurrentSpace??null},
       show:async()=>shown(await call('show')),
       activate:()=>call('activate'),
+      waitForElement,
+      waitForElementGone:selector=>call('waitForElementGone',selector),
+      waitForText:(text,options)=>call('waitForText',{...options,text}),
+      waitForChange:options=>call('waitForChange',options),
+      waitForIdle:options=>call('waitForIdle',options),
       async getScreenshot() {
         const result = await call('screenshot')
         if (!observations) {
@@ -101,14 +124,18 @@ export function installCua() {
         }
         return tree.tree
       },
-      get lastTree() { return lastTree() },
+      get lastTree() {
+        const snapshot=lastTree()
+        // A wait returns a usable ID, but its tree stayed on Windows.
+        return typeof snapshot?.tree==='string'?snapshot:undefined
+      },
       get lastScreenshot() { return lastScreenshot() },
       listActions:async id=>(await element('listActions',id)).actions,
       getActionSchema:async action=>(await call('getActionSchema',{action})).schema,
-      invoke:id=>element('invoke',id),
-      setValue:(id,value)=>element('setValue',id,{value}),
+      invoke:(id,options)=>element('invoke',id,options),
+      setValue:(id,value,options)=>element('setValue',id,{...options,value}),
       selectText:(id,text,options)=>element('selectText',id,{...options,text}),
-      performAction:(id,action,argument)=>element('performAction',id,{action,argument}),
+      performAction:(id,action,argument,options)=>element('performAction',id,{...options,action,argument}),
       mouseMove:(p,options)=>pointer('mouseMove',p,options),
       click:(p,options)=>pointer('click',p,options),
       drag:(from,to,options)=>pointer('drag',from,options,{toX:point(to).x,toY:to[1]}),
@@ -190,6 +217,11 @@ export function installCua() {
         return (await getWindow(target)).activate()
       },
       getWindows:windows,
+      async waitForWindow(options) {
+        const {window}=await call('waitForWindow',options)
+        records.set(window.windowId,window)
+        return getWindow(window.windowId)
+      },
       getWindow
     }
     if (selectedApps.size>=512) selectedApps.delete(selectedApps.keys().next().value)

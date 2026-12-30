@@ -396,6 +396,40 @@ test('native desktop worker roundtrips a binary, PowerShell environment, exit co
     assert.equal((await request('status',{job})).meta.exitCode,7)
     assert.deepEqual((await request('pull',{remote:'output.bin'})).data,input)
   })
+test('one paired request polls Windows locally, stops on lock and cannot dispatch without verification support',async t=>{
+  let polls=0,locked=false,roundTrips=0
+  const appId='a'.repeat(24),windowId='123:456:789'
+  const owner='1'.repeat(36)
+  const {enter}=await listen(t,{inspect:async()=>({...active,active:!locked}),sandbox:async()=>null,
+    run:async()=>encode({state:'ready'}),nativeLocations:[],computer:async action=>{
+      if (action.method==='getCapabilities') return {state:'ok',native:{available:false}}
+      assert.deepEqual(action,{method:'getWindows',appId})
+      polls++
+      if (polls===4) locked=true
+      return {state:'ok',windows:polls===3?[{windowId,title:'Test',minimized:false}]:[]}
+    }})
+  const request=await enter()
+  const {meta}=await request('open')
+  assert.equal(meta.waitProtocol,1)
+  const call=async args=>{
+    roundTrips++
+    return (await request('computer_use',{action:{...computerAction({appId,...args}),observationProtocol:1,
+      inputOwner:owner,clientOwner:owner}})).meta
+  }
+  const lookup={method:'waitForWindow',title:'Test',intervalMs:100}
+  const found=await call(lookup)
+  assert.equal(found.polls,3,found.message)
+  assert.equal(found.window.windowId,windowId)
+  assert.equal(roundTrips,1)
+  const blocked=await call({method:'pressKey',key:'enter',windowId,verify:{text:'done'}})
+  assert.equal(blocked.reason,'verification_unavailable')
+  assert.equal(blocked.executed,false)
+  const stopped=await call(lookup)
+  assert.equal(stopped.reason,'desktop_unavailable')
+  assert.equal(stopped.executed,false)
+  assert.equal(polls,4)
+})
+
 test('animation lifecycle packets stay one-way and never reach the action dispatcher',async t=>{
   const events=[]
   const owner='a'.repeat(32)
@@ -749,6 +783,31 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     const update=await call('performAction',{appId,windowId:ids[1],snapshotId:other.snapshotId,elementId:edit,
       action:'Value.SetValue',argument:'原生控件测试'})
     assert.equal(update.dispatched,true,update.message)
+    assert.ok(caps.smartWait.methods.includes('waitForElement'))
+    assert.ok(caps.smartWait.verify.includes('setValue'))
+    const ready=await call('waitForWindow',{appId:scoped,title:'DSH CUA restore test'})
+    assert.equal(ready.windowId,ids[0],ready.message)
+    const otherTarget={appId,windowId:ids[1]}
+    const waited=await call('waitForElement',{...otherTarget,role:'Edit',name:'Memo',value:'原生控件测试',stableMs:200})
+    assert.equal(waited.verified,true,waited.message)
+    assert.ok(waited.polls>=2)
+    assert.equal(waited.tree,undefined)
+    const verified=await call('setValue',{...otherTarget,snapshotId:waited.snapshotId,elementId:waited.elementId,
+      value:'原生控件测试 beta19',verify:{role:'Edit',name:'Memo',value:'原生控件测试 beta19'}})
+    assert.equal(verified.dispatched,true,verified.message)
+    assert.equal(verified.verification.verified,true,verified.message)
+    const quiet=await call('waitForIdle',{...otherTarget,stableMs:200})
+    assert.equal(quiet.verified,true,quiet.message)
+    assert.ok(quiet.polls>=2)
+    const button=await call('waitForElement',{...otherTarget,role:'Button',name:'Count'})
+    assert.equal(button.verified,true,button.message)
+    const failed=await call('invoke',{...otherTarget,snapshotId:button.snapshotId,elementId:button.elementId,
+      verify:{text:'Not on this form',timeoutMs:700}})
+    assert.equal(failed.dispatched,true,failed.message)
+    assert.equal(failed.verification.reason,'wait_timeout',failed.message)
+    assert.equal(points.filter(p=>p.method==='invoke').length,2)
+    assert.equal((await call('waitForText',{...otherTarget,text:'Invoked'})).verified,true)
+    assert.equal((await call('waitForElementGone',{...otherTarget,role:'Text',name:'Ready'})).verified,true)
     const updated=await tree({windowId:ids[1]})
     assert.match(updated.tree,/原生控件测试/)
     // PID, executable, start time and HWND stay the same, but the native ID has changed.

@@ -132,6 +132,24 @@ test('screenshot objects map only the DSH attachment and distinguish file dimens
   }
 })
 
+test('a failed postcondition stops the program and retains the previous dispatch receipt',async()=>{
+  let sent=0
+  const {call}=fixture(async step=>{
+    await step({method:'pressKey',key:'enter',appId,windowId,verify:{text:'Saved'}})
+    await step({method:'getWindows',appId})
+  })
+  const verification={verified:false,polls:5,elapsedMs:1000,reason:'wait_timeout'}
+  const result=await call({dispatch:async()=>{
+    sent++
+    return {state:'error',reason:'verification_failed',message:'unconfirmed',dispatched:true,verification}
+  }})
+  assert.equal(sent,1)
+  assert.equal(result.reason,'verification_failed')
+  assert.equal(result.actions[0].dispatched,true)
+  assert.deepEqual(result.actions[0].verification,verification)
+  assert.equal(result.retained,false)
+})
+
 test('programs keep each step timing, including a blocked action',async()=>{
   const {call}=fixture(async step=>{
     await step({method:'getApps'})
@@ -310,6 +328,35 @@ test('real DSH Node REPL keeps variables, objects, AX and screenshot handles acr
     const cleared=await run('await w.click([18,19]); [!w.lastTree,!w.lastScreenshot,alt.lastScreenshot===altPic]')
     assert.deepEqual(cleared.value,[true,true,true],cleared.message)
     assert.equal(captures,2)
+    const waited=[]
+    const verified={verified:true,polls:3,elapsedMs:520}
+    base.dispatch=async action=>{
+      waited.push(action)
+      if (action.method==='waitForWindow') return {state:'ok',window:{windowId,title:'Save'},observations:[],...verified}
+      if (action.method==='waitForElement') return {state:'ok',snapshotId,elementId:'1/2',...verified,
+        observations:[{appId,windowId,treeId:snapshotId,treeMs:30000}]}
+      return {state:'ok',...verified,observations:[],...(action.verify && {dispatched:true,verification:verified})}
+    }
+    const ready=await run(`
+      const dialog=await app.waitForWindow({title:"Save"})
+      const submit=await dialog.waitForElement({role:"Button",name:"OK",enabled:true})
+      if (dialog.lastTree) throw new Error("wait must not manufacture a full tree")
+      const done=await submit.click({verify:{text:"Saved"}})
+      await dialog.waitForText("Saved")
+      await dialog.waitForElementGone({name:"Saving"})
+      await dialog.waitForChange()
+      await dialog.waitForIdle({stableMs:400})
+      let stale=false
+      try {await submit.invoke()} catch {stale=true}
+      ;[done.verification.verified,dialog.title,stale]
+    `)
+    assert.deepEqual(ready.value,[true,'Save',true],ready.message)
+    assert.deepEqual(ready.actions[2].verification,verified)
+    assert.equal(ready.actions[1].polls,3)
+    assert.equal(waited.length,7)
+    assert.equal(waited[2].snapshotId,snapshotId)
+    assert.equal(waited[2].elementId,'1/2')
+    assert.equal(waited[2].verify.text,'Saved')
     base.dispatch=async action=>action.method==='getCapabilities'?{state:'ok',methods:['getApps']}:
       action.method==='getApps'?{state:'ok',apps:[{name:'Legacy',appId}]}:reply(action)
     const fallback=await run('const oldState=await cua.getState(); oldState.apps[0].displayName')

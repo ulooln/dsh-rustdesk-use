@@ -417,6 +417,44 @@ if (b.lastTree) inspect(b.lastTree.tree)
 - 普通后台悬停后，界面未改变时可直接用同一截图点击。若悬停打开菜单、移动了控件或改变了布局，先重新观察。使用系统鼠标、按住键鼠移动、点击、拖动、滚动和输入后，请用新观察核对结果。
 - 重新枚举发现窗口关闭、最小化或尺寸改变时会移除对应观察。助手检测到锁屏或配对结束后清理观察。应用权限、近期活动检查和系统输入授权仍逐步执行。出现冲突先暂停，勿自动重放。
 
+### 智能等待和结果验证
+
+两端更新到 `0.2.3-beta.19`，在 Windows 助手中按 **D** 断开旧配对，按 **U** 更新，再按 **P** 重新配对。查看 `getCapabilities` 返回的 `smartWait.methods` 和 `smartWait.verify`。只有等窗口可以单用 Win32，其余功能需要 Windows x64 原生 CUA 和辅助功能权限。旧助手会在派发带验证条件的操作前停止。
+
+在 `vm_cua_run_code` 中，先通过 `cua.getApp` 选定已运行的测试应用。假设 `app` 是该应用，标题和控件名请按实测替换。
+
+```js
+const win = await app.waitForWindow({title:"设置", timeoutMs:10000})
+const save = await win.waitForElement({role:"Button", name:"保存", enabled:true})
+const receipt = await save.invoke({verify:{text:"保存成功", timeoutMs:8000}})
+inspect(receipt.verification)
+```
+
+以上三步分别发送一次请求。最后一步只派发一次，随后在 Windows 本机轮询同一窗口。中间的控件树不传回 DSH。条件满足时返回 `verified:true`、`polls`（检查次数）和 `elapsedMs`（核对耗时）。结果仅证明观察到了指定条件。如果旧的成功提示还在，建议先等待它消失，或检查本次输入的具体值。
+
+| 对象 API | 检查条件 |
+|---|---|
+| `app.waitForWindow({titleIncludes:"设置"})` | 已授权应用内的唯一可见、未最小化窗口。用 `title` 精确匹配，两项只选一项 |
+| `win.waitForElement({role:"Edit",automationId:"path"})` | 唯一控件。至少指定 `role`、`name`、`automationId` 之一，可附加字符串 `value` 和布尔值 `enabled`。文字区分大小写，按属性精确匹配 |
+| `win.waitForElementGone({name:"加载中"})` | 完整控件树中已无匹配项。树被截断或存在不可读项时不确认消失 |
+| `win.waitForText("完成")` | 控件名称或值中包含指定文字。不会对图片做 OCR |
+| `win.waitForChange()` | 本次等待期间，完整的控件树相对首次采样发生变化 |
+| `win.waitForIdle({stableMs:500})` | 连续采样的完整控件树保持一致。进度条动画、时钟或焦点变化可能使它持续等待，不能据此判断后台任务已经结束 |
+
+每次等待默认最多 5000 毫秒，`timeoutMs` 允许 100–30000。两次采样间隔 `intervalMs` 默认 250 毫秒，范围 100–2000。可用 `stableMs` 要求连续满足一段时间，范围 0–10000 且小于时限，等待稳定时必须大于 0。原生组件正在进行的读取可能延长实际返回时间。每次等待或带验证的操作计入程序的一步，程序总时限仍然有效。
+
+`waitForElement` 返回的对象可直接调用 `click`、`invoke`、`setValue`、`selectText` 和 `performAction`。对象绑定当次快照，重新读树或验证后需要重新定位。单步工具 `vm_computer_use` 将查询字段放在顶层，使用返回的 `elementId` 和 `snapshotId` 配对操作。例如先查找输入框，再验证赋值。
+
+```json
+{"method":"waitForElement","appId":"<应用 ID>","windowId":"<窗口 ID>","role":"Edit","name":"备注"}
+```
+
+```json
+{"method":"setValue","appId":"<应用 ID>","windowId":"<窗口 ID>","snapshotId":"<快照 ID>","elementId":"<控件 ID>","value":"样例","verify":{"role":"Edit","name":"备注","value":"样例"}}
+```
+
+`verify` 可使用 `{text:"完成"}`、控件属性或带 `gone:true` 的控件条件。可用操作见 `smartWait.verify`。验证沿用应用授权，系统输入仍要单独授权。多项匹配、目标失效、锁屏或用户活动冲突时先重新观察。收到 `verification_failed` 时查看 `dispatched` 和 `verification.reason`。若已派发，操作可能已经生效，切勿直接重发。代码工具的 `actions` 会保留这些字段。
+
 ### Computer Use 耗时统计
 
 两端更新至 `0.2.3-beta.13` 并重新配对后，`getCapabilities` 返回 `stageTimings: true`。`vm_computer_use` 的结果中查看 `timings`，`vm_cua_run_code` 的每步查看 `actions[i].timings`。旧助手可能没有这些字段。单位为毫秒，次数除外。

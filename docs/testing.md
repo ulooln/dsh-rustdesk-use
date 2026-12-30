@@ -132,6 +132,12 @@ Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目�
 3. 先截图再读树，用截图 ID 和像素坐标悬停。交换两类 ID、混用控件和坐标、使用旧树或跨对话操作均应被拒绝。
 4. 单独运行 Windows 实测可用 `node --test --test-name-pattern="paired native AX keeps" test/desktop.test.mjs`。需要设置 `VM_TEST_NATIVE_CUA`，并在测试时保持桌面空闲。
 
+## 验证智能等待和结果验证
+
+1. 运行 `node --test test/computer-use.test.mjs test/cua-program.test.mjs`，核对条件校验、重名、内容转义、不完整控件树、超时、取消、旧助手拦截和过期快照。
+2. 设置 `VM_TEST_NATIVE_CUA` 指向校验通过的 Windows CUA 0.3.0-rc.5，运行 `node --test --test-name-pattern="one paired request|paired Windows CUA restores" test/desktop.test.mjs`。前者模拟多轮窗口查询和锁屏，后者在专用 WinForms 窗口验证真实控件赋值和按钮派发。
+3. 在远程测试机按[操作示例](setup.md#智能等待和结果验证)测试延迟出现的控件。核对多次轮询只有一条桌面请求。改用不会出现的验证文字，核对 `dispatched:true`、`verification.verified:false` 和目标控件的触发次数。
+
 ## 验证持久桌面程序
 
 1. 设置 `DSH_TOOLS_ENTRY` 指向装有 Node PTC 的 dsh 环境中 `@deepseek-ai/dsh-tools` 的入口文件。执行 `node --test test/cua-program.test.mjs test/modes.test.mjs`。运行时测试使用真实 Node 子进程和模拟的桌面回执。未设置时跳过该集成项。

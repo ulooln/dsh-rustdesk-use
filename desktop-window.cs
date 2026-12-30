@@ -371,6 +371,11 @@ public static class DshWindow {
             switch (a.method) {
                 case "screenshot": return "窗口截图";
                 case "getAccessibilityTree": return "读取辅助功能树";
+                case "waitForText": return "等待文字";
+                case "waitForElement": return "等待控件";
+                case "waitForElementGone": return "等待控件消失";
+                case "waitForIdle": return "等待界面稳定";
+                case "waitForChange": return "等待界面变化";
                 case "listActions": return "查询控件动作";
                 case "getActionSchema": return "查询动作参数";
                 case "invoke": return "触发控件";

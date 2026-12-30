@@ -156,7 +156,9 @@ export const inputGap = Object.freeze({
   useSystemInput:Object.freeze({quietForMs:500,maxWaitMs:1000,events:'all'})
 })
 export const maxClickHoldMs = 5000
-export const computerMethods = [...basicComputerMethods,...accessibilityMethods,...appMethods,...nativeInputMethods]
+export const waitMethods = ['waitForWindow','waitForElement','waitForElementGone','waitForText','waitForIdle','waitForChange']
+export const verifiableMethods = ['click','invoke','setValue','selectText','performAction','pressKey','typeText','paste','drag','scroll']
+export const computerMethods = [...basicComputerMethods,...accessibilityMethods,...appMethods,...nativeInputMethods,...waitMethods]
 export const maxTreeBytes = 256*1024
 export const treeLifetime = 120000
 export const pointerMethods = ['mouseMove','click','scroll','drag']
@@ -170,7 +172,7 @@ const pointerFields = {
   drag:['toX','toY','button','mouseButton','modifiers'],
   scroll:['lines','deltaLinesX','deltaLinesY']
 }
-const basePointerFields = new Set(['method','appId','windowId','snapshotId','x','y','relative','normalized','useSystemInput'])
+const basePointerFields = new Set(['method','appId','windowId','snapshotId','x','y','relative','normalized','useSystemInput','verify'])
 
 // A dropped modifier or button can turn a selection into an open or a copy into a move.
 function gestureOptions(args,action,need) {
@@ -321,10 +323,10 @@ export function observationStore() {
   }
   function touch(slot,{method,useSystemInput}) {
     if (!slot.windowId) return
-    const reading=method==='screenshot' || method==='getAccessibilityTree'
+    const reading=method==='screenshot' || method==='getAccessibilityTree' || method==='waitForElement'
     // The same HWND can be discovered by path and by native app selector.
     // Once input may have changed it, an alias must not replay stale pixels.
-    if (!reading && !actionQuery(method) && !(method==='mouseMove' && !useSystemInput))
+    if (!reading && !waitMethods.includes(method) && !actionQuery(method) && !(method==='mouseMove' && !useSystemInput))
       drop(s=>s!==slot && s.windowId===slot.windowId)
     if (!slots.delete(slot) && !reading) return
     if (slots.size>=observationLimit) {
@@ -370,11 +372,70 @@ export function observationStore() {
   return {lookup,touch,reconcile,describe,drop,clear:()=>drop(()=>true)}
 }
 
+// Conditions are data only. No regex, remote callbacks, or nested actions.
+function waitOptions(args,method,need,nested=false) {
+  const allowed=['timeoutMs','intervalMs','stableMs']
+  const out = {}
+  const literal=(key,max,empty=false)=>{
+    const s=args[key]
+    need(typeof s==='string' && s.isWellFormed() && (empty || s.trim().length>0) && !s.includes('\0') && s.length<=max,key)
+    out[key]=s
+  }
+  for (const [key,min,max,fallback] of [['timeoutMs',100,30000,5000],['intervalMs',100,2000,250],
+      ['stableMs',0,10000,method==='waitForIdle'?500:0]]) {
+    const n=args[key]===undefined?fallback:args[key]
+    need(Number.isInteger(n) && n>=min && n<=max,key)
+    out[key]=n
+  }
+  need(out.stableMs<out.timeoutMs && (method!=='waitForIdle'||out.stableMs>0),'stableMs')
+  if (method==='waitForWindow') {
+    need((args.title!==undefined)!==(args.titleIncludes!==undefined),'title / titleIncludes')
+    const key=args.title===undefined?'titleIncludes':'title'
+    allowed.push(key)
+    literal(key,1024)
+  } else if (method==='waitForText') {
+    allowed.push('text')
+    literal('text',4096)
+  } else if (method==='waitForElement' || method==='waitForElementGone') {
+    need(['role','name','automationId'].some(k=>args[k]!==undefined),'role / name / automationId')
+    for (const k of ['role','name','automationId','value']) {
+      allowed.push(k)
+      if (args[k]!==undefined) literal(k,k==='role'?64:k==='value'?16384:1024,k==='value')
+    }
+    allowed.push('enabled')
+    if (args.enabled!==undefined) {
+      need(typeof args.enabled==='boolean','enabled')
+      out.enabled=args.enabled
+    }
+    if (nested && args.gone!==undefined) {
+      need(typeof args.gone==='boolean','gone')
+      allowed.push('gone')
+      out.gone=args.gone
+    }
+  }
+  if (!nested) allowed.push('method','appId',...(method==='waitForWindow'?[]:['windowId']))
+  for (const k of Object.keys(args)) need(args[k]===undefined || allowed.includes(k),k)
+  return out
+}
+
+export function verifyMethod(v) {
+  return v.text!==undefined?'waitForText':v.gone?'waitForElementGone':'waitForElement'
+}
+
 export function computerAction(args) {
   const method = args?.method
   function need(ok, name) { if (!ok) throw new Error('Computer Use 参数无效或缺少 ' + name) }
   need(computerMethods.includes(method),'method')
   const action = {method}
+  if (args.verify!==undefined) {
+    const v=args.verify
+    need(verifiableMethods.includes(method) && v && typeof v==='object' && !Array.isArray(v),'verify')
+    action.verify=waitOptions(v,verifyMethod(v),need,true)
+  }
+  if (!waitMethods.includes(method)) {
+    for (const k of ['timeoutMs','intervalMs','stableMs','title','titleIncludes','role','name','automationId','enabled'])
+      need(args[k]===undefined,k)
+  }
   if (!pointerMethods.includes(method)) {
     for (const key of ['modifiers','mouseButton','clickCount','count','lines','deltaLinesX','deltaLinesY','toX','toY'])
       need(args[key]===undefined,key)
@@ -442,6 +503,10 @@ export function computerAction(args) {
     action[key] = args[key]
   }
   token('appId',/^[a-f0-9]{24}$/)
+  if (waitMethods.includes(method)) {
+    if (method!=='waitForWindow') token('windowId',/^\d{1,10}:\d{1,20}:\d{1,20}$/)
+    return {...action,...waitOptions(args,method,need)}
+  }
   if (method === 'getWindows' || appMethods.includes(method)) return action
   if (method!=='getActionSchema' || args.windowId!==undefined) token('windowId',/^\d{1,10}:\d{1,20}:\d{1,20}$/)
   if (method==='getAccessibilityTree') {
