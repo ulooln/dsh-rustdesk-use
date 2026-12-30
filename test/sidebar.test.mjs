@@ -247,6 +247,43 @@ test('desktop setup keeps pairing available, marks historical versions and retri
   assert.ok(!buttons.has('复制安装入口'))
   active.desktop.helperVersion=active.kitVersion='0.2.3'
   assert.match(render(),/稳定版 main/)
+  active.kitVersion='0.2.4-beta.8'
+  active.kitRelation='older'
+  for(const version of ['0.2.3-beta.18','0.2.3']){
+    active.desktop.helperVersion=version
+    const guide=render()
+    assert.match(guide,/旧助手升级指引/)
+    assert.match(guide,/U 只检查稳定版 main/)
+    assert.match(guide,/按 Q .*退出/)
+    assert.match(guide,/Win \+ R/)
+    assert.match(guide,/确认安装 0\.2\.4-beta\.8/)
+    assert.doesNotMatch(guide,/按 C 切换|按 U 重试/)
+    assert.equal(buttons.get('复制安装入口').className,'primary')
+  }
+  active.desktop.helperVersion='0.2.4-beta.1'
+  assert.match(render(),/按 U 更新后再使用 C/)
+  active.desktop.helperVersion='0.2.4-beta.2'
+  active.helperSetup.sshInstall={version:'0.2.3',source:'same'}
+  assert.doesNotMatch(render(),/旧助手升级指引/)
+  active.desktop=undefined
+  assert.match(render(),/如果桌面仍在使用 0\.2\.3/)
+  active.helperSetup={state:'error',message:'连接失败',lastPaired:'0.2.3-beta.18'}
+  const historical=render()
+  assert.match(historical,/如果桌面仍在使用 0\.2\.3-beta\.18/)
+  assert.match(historical,/将 ZIP 解压到空目录/)
+  assert.ok(buttons.has('重试准备助手'))
+  assert.ok(!buttons.has('复制安装入口'))
+  active.helperSetup={state:'ready',path:'new/Install-Desktop.cmd'}
+  assert.match(render(),/0.2.3 及以前的版本无法用 U 更新到 dev/)
+  active.helperSetup.lastPaired=active.kitVersion
+  active.helperSetup.sshInstall={version:'0.2.3',source:'same'}
+  assert.match(render(),/如果桌面仍在使用 0.2.3/)
+  active.desktop={connected:true,helperVersion:active.kitVersion,workspaceExec:false,sandboxRetry:true}
+  active.kitRelation='current'
+  assert.doesNotMatch(render(),/没有 C 切换通道|旧助手升级指引/)
+  assert.match(JSON.stringify(runtime.type(runtime.props)),/按 R 重试写入沙箱/)
+  active.desktop.sandboxRetry=false
+  assert.doesNotMatch(JSON.stringify(runtime.type(runtime.props)),/按 R 重试写入沙箱/)
 })
 
 test('assistant ZIP progress shows confirmed bytes, block count and resumption on connect and on manual retry',()=>{

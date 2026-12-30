@@ -211,10 +211,15 @@ test('Windows prepares a verified installer alongside the runner without running
     await assert.rejects(checkUpdate(),{code:1})
     await writeFile(record,path)
     await checkUpdate()
-    await setInstalled(beta?'0.0.1':'0.0.1-beta.1')
+    await setInstalled(beta?'0.2.3':'0.0.1-beta.1')
     await assert.rejects(checkUpdate(),{code:1})
     // An explicit switch via the new installer remains possible.
     await verify(join(folder,'desktop-setup.ps1'))
+    if (beta) {
+      await setInstalled('0.2.3-beta.18')
+      await verify(join(folder,'desktop-setup.ps1'))
+      assert.match(await readFile(installedPackage,'utf8'),/0\.2\.3-beta\.18/)
+    }
     await setInstalled(beta?'0.0.1-beta.1':'0.0.1')
     const script=join(folder,'wire.mjs')
     await writeFile(script,'local change')

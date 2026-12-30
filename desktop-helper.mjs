@@ -72,11 +72,96 @@ public static class DesktopProbe {
 } finally { $proc.Dispose(); $id.Dispose() }
 `
 
-export async function desktopState() {
+async function readDesktopState(options) {
   const shell = join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe')
-  const {stdout} = await promisify(execFile)(shell, ['-NoProfile','-NonInteractive','-Command',probe],
-    {windowsHide:true, timeout:12000, maxBuffer:16384})
-  return JSON.parse(stdout.trim())
+  return promisify(execFile)(shell, ['-NoProfile','-NonInteractive','-Command',probe], options)
+}
+
+// This read-only probe can be slow on a cold PowerShell / Add-Type start.
+// Never retry a command, an authorization decision or a failed session check.
+export async function desktopState({signal, log=()=>{}, run=readDesktopState, pause=delay}={}) {
+  const timeout = 30000
+  for (let attempt=1; attempt<=2; attempt++) {
+    signal?.throwIfAborted()
+    const started = performance.now()
+    try {
+      const {stdout} = await run({windowsHide:true, timeout, maxBuffer:16384, signal})
+      signal?.throwIfAborted()
+      const state = JSON.parse(stdout.trim())
+      if (!Number.isInteger(state?.sessionId) || typeof state.interactive!=='boolean' ||
+          typeof state.elevated!=='boolean') throw new SyntaxError()
+      return state
+    } catch (err) {
+      signal?.throwIfAborted()
+      const timedOut = err.code==='ETIMEDOUT' || (err.killed && err.code!=='ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
+      const retryable = timedOut || ['EAGAIN','EBUSY'].includes(err.code)
+      const reason = timedOut ? 'PowerShell 超时（上限 '+timeout/1000+' 秒）' :
+        err instanceof SyntaxError ? 'PowerShell 返回的桌面状态不完整' :
+        err.code==='ENOENT' ? '未找到 Windows PowerShell' :
+        ['EACCES','EPERM'].includes(err.code) ? '无权启动 Windows PowerShell' :
+        /Cannot verify integrity/.test(err.stderr) ? '无法核对当前账户的完整性级别' :
+        /Add-Type|TYPE_ALREADY_EXISTS|COMPILER_ERRORS/i.test(err.stderr) ? 'PowerShell 无法加载桌面检测组件（Add-Type）' :
+        Number.isInteger(err.code) ? 'PowerShell 退出码 '+err.code :
+        err.code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'PowerShell 输出过长' :
+        retryable ? '系统暂时繁忙' : '无法运行 PowerShell 探测'
+      const message = '[桌面状态] 第 '+attempt+'/2 次，耗时 '+((performance.now()-started)/1000).toFixed(1)+' 秒。'+reason+'。'
+      if (!retryable || attempt===2) {
+        // execFile errors contain the complete command, stderr and local paths.
+        throw Object.assign(new Error(message),{code:'DESKTOP_PROBE'})
+      }
+      log(message+'1 秒后自动重试。')
+      await pause(1000,undefined,{signal})
+    }
+  }
+}
+
+// Startup and R share the same check. P waits for the latest result, including
+// a failed manual retry, instead of reusing an earlier initialization promise.
+export function sandboxChecks({installed, idle, signal, log, inspect=desktopState,
+  prepare=options=>prepareDesktopSandbox(helperDir,options)}) {
+  let preparing=false, issue, ready=Promise.resolve()
+  async function check() {
+    const started=performance.now()
+    let stage='桌面状态'
+    const report=name=>{
+      stage=name
+      const elapsed=((performance.now()-started)/1000).toFixed(1)
+      log('[写入沙箱 +'+elapsed+' 秒] '+stage+'…')
+    }
+    try {
+      report(stage)
+      const state=await inspect({signal,log})
+      signal.throwIfAborted()
+      if (state.elevated!==false || (state.integrity && !['low','medium'].includes(state.integrity))) {
+        issue='[桌面状态] 助手权限过高或无法核实，请以普通权限重新启动。'
+      } else if (state.interactive!==true || !(state.sessionId>0)) {
+        issue='[桌面状态] 当前会话没有交互桌面，请在测试账户登录后打开助手。'
+      } else {
+        log('[桌面状态] 通过。缺少 Koffi 时将从 registry.npmjs.org 下载并校验。')
+        stage='写入沙箱'
+        const problem=await prepare({signal,report})
+        issue=problem && '['+stage+'] '+problem
+      }
+    } catch(err) {
+      if (signal.aborted) return
+      issue=err.code==='DESKTOP_PROBE' ? err.message : '['+stage+'] 检查异常，请核对当前账户及助手安装目录。'
+    } finally {
+      preparing=false
+    }
+    if (signal.aborted) return
+    const elapsed=((performance.now()-started)/1000).toFixed(1)
+    log((issue || '写入沙箱组件校验通过。')+'共耗时 '+elapsed+' 秒。')
+    if (issue) log('排除问题后按 R 并回车重试写入沙箱。若已配对，请先按 D 断开。')
+  }
+  function start() {
+    if (signal.aborted) return
+    if (!installed) return log('请在当前桌面账户安装的助手中重试写入沙箱。')
+    if (preparing) return log('写入沙箱检查正在进行，请稍候。')
+    if (!idle()) return log('请等待安装或更新完成，按 D 结束配对或连接后再按 R。')
+    preparing=true
+    ready=check()
+  }
+  return {start,get ready(){return ready},get preparing(){return preparing},get issue(){return issue}}
 }
 
 export function desktopBlock(state, needsInput = true) {
@@ -1972,7 +2057,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
             cueProtocol:1,computerProtocol:3,performanceProtocol:1,observationProtocol:1,objectProtocol:1,pointerProtocol:1,elementProtocol:1,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
-            computerUse:true,waitProtocol:1,locatorProtocol:1,transitionProtocol:1,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
+            computerUse:true,waitProtocol:1,locatorProtocol:1,transitionProtocol:1,workspaceExec,...(!workspaceExec && {sandboxRetry:!!sandboxIssue,sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
         }
@@ -2155,7 +2240,7 @@ async function reviewUpdate(folder,online,change) {
 
 // The Windows user can retry a declined or failed review without restarting
 // the helper. An automatic scan must never interrupt pairing or a live session.
-export function updateChecks({source,idle,log,finish,find=availableUpdate,inspect=desktopState,review=reviewUpdate,
+export function updateChecks({source,idle,log,finish,find=availableUpdate,inspect,review=reviewUpdate,
   current=pkg.version, remote=(pin,dir,deadline,progress,switching)=>githubSource(pin,dir,deadline,progress,fetch,current,switching),
   directory=helperDir, signal=new AbortController().signal}) {
   const branch=helperBranch(current)
@@ -2175,6 +2260,7 @@ export function updateChecks({source,idle,log,finish,find=availableUpdate,inspec
     }
     checking = true
     try {
+      const checkState=inspect ?? (()=>desktopState({signal,log:manual ? log : undefined}))
       let candidate, online=false, change
       if (local) {
         try {
@@ -2185,7 +2271,7 @@ export function updateChecks({source,idle,log,finish,find=availableUpdate,inspec
       }
       if (!idle()) return
       if (!candidate && manual) {
-        const blocked=desktopBlock(await inspect())
+        const blocked=desktopBlock(await checkState())
         if (!idle())return
         if (blocked){ log(blocked); return }
         log('正在从 GitHub 检查'+(switching?'目标通道':'新版助手')+'（'+target+'）…')
@@ -2222,7 +2308,7 @@ export function updateChecks({source,idle,log,finish,find=availableUpdate,inspec
       if (!candidate || !idle()) return
       const {version,folder} = candidate
       if (!manual && (declined === version || failed === folder)) return
-      const blocked = desktopBlock(await inspect())
+      const blocked = desktopBlock(await checkState())
       if (!idle()) return
       if (blocked) { if (manual) log(blocked); return }
       reviewing = true
@@ -2241,11 +2327,13 @@ export function updateChecks({source,idle,log,finish,find=availableUpdate,inspec
         if (!switching) failed = folder
         log('未完成更新，请在 dsh 重新检查助手，核对文件和权限后按 '+key+' 重试。')
       }
-    } catch {
-      if (manual) log('无法检查更新，请核对已确认的更新目录、读取权限和桌面状态。')
+    } catch(err) {
+      if (manual && !signal.aborted) log(err.code==='DESKTOP_PROBE' ? err.message :
+        '无法检查更新，请核对已确认的更新目录、读取权限和桌面状态。')
     } finally { reviewing = checking = false }
   }
-  return {check:(manual=false)=>run(manual,false),switchChannel:()=>run(true,true),get reviewing() { return reviewing }}
+  return {check:(manual=false)=>run(manual,false),switchChannel:()=>run(true,true),
+    get checking(){return checking},get reviewing() { return reviewing }}
 }
 
 async function main() {
@@ -2263,6 +2351,7 @@ async function main() {
   }
   function menu() {
     console.log('\n  P  生成配对码     D  断开     U  同通道更新     Q  退出')
+    console.log('  R  重试写入沙箱（未配对时可用）')
     console.log('  C  切换到' + (helperBranch(pkg.version)==='dev' ? '稳定版（main，可回退）' : '测试版（dev）') + '，需在桌面确认')
     console.log('  N  安装可选原生 CUA 0.3.0-rc.5（Windows x64，从 registry.npmjs.org 下载并校验）\n')
   }
@@ -2279,51 +2368,41 @@ async function main() {
   cli.once('close',()=>controller.abort())
   const installed = process.env.LOCALAPPDATA &&
     relative(join(process.env.LOCALAPPDATA,'DshDesktop'),helperDir)===''
-  let sandboxIssue, preparing = !!installed
-  const preparation = (async()=>{
-    if (!installed) return
-    log('正在检查写入沙箱。缺少 Koffi 时将从 registry.npmjs.org 下载并校验。')
-    try {
-      const state = await desktopState()
-      if (state.elevated!==false || !state.interactive || state.sessionId<=0) {
-        sandboxIssue = '请用普通权限在测试账户桌面启动助手。'
-      } else {
-        sandboxIssue = await prepareDesktopSandbox(helperDir,{signal:controller.signal})
-      }
-    } catch { sandboxIssue = '写入沙箱准备失败，请检查助手目录后重启。' }
-    finally { preparing = false }
-    if (!controller.signal.aborted) log(sandboxIssue || '写入沙箱组件校验通过。')
-  })()
-  menu()
-  let closed = false, pairing = false
+  let closed = false, pairing = false, preparingNative = false
+  const idle=()=>!closed && !pending && !current && !pairing && !preparingNative
+  const inspect=()=>desktopState({signal:controller.signal,log})
   const source = (await readFile(new URL('./update-source.txt',import.meta.url),'utf8').catch(()=> '')).trim()
   const updates = updateChecks({source,log,signal:controller.signal,
-    idle:() => !preparing && !closed && !pending && !current && !pairing,
+    idle:() => idle() && !sandbox.preparing,
     finish() { closed = true; cli.close() }
   })
+  const sandbox=sandboxChecks({installed,log,signal:controller.signal,idle:()=>idle() && !updates.checking})
+  if (installed) sandbox.start()
+  menu()
   const timer = source && setInterval(updates.check,20000)
-  if (source) void preparation.then(()=>updates.check())
+  if (source) void sandbox.ready.then(()=>updates.check())
   try {
     for await (const input of cli) {
       const cmd = input.trim().toLowerCase()
       if (updates.reviewing) { log('请先完成或取消桌面更新确认。'); continue }
+      if (cmd === 'r') { sandbox.start(); continue }
       if (cmd === 'n') {
-        if (!installed || preparing || pairing || current || pending) {
+        if (!installed || sandbox.preparing || !idle() || updates.checking) {
           log('请在已安装的助手中断开配对，等待准备完成后再按 N。')
           continue
         }
-        preparing=true
+        preparingNative=true
         try {
-          const state=await desktopState()
+          const state=await inspect()
           if (desktopBlock(state)) { log(desktopBlock(state)); continue }
           if (!(await findCua(cuaLocations)).exe) {
             log('正在下载并校验原生 CUA 组件。')
             await prepareNativeCua(controller.signal)
           }
           log('原生 CUA 文件校验通过。配对后可使用 getCapabilities 检查运行状态。')
-        } catch {
-          log('未能安装原生 CUA。请核对 Windows x64、网络、tar.exe 和组件目录。仍可使用内置窗口还原。')
-        } finally { preparing=false }
+        } catch(err) {
+          log(err.code==='DESKTOP_PROBE' ? err.message : '未能安装原生 CUA。请核对 Windows x64、网络、tar.exe 和组件目录。仍可使用内置窗口还原。')
+        } finally { preparingNative=false }
         continue
       }
       if (cmd === 'u') { void updates.check(true); continue }
@@ -2339,10 +2418,10 @@ async function main() {
       stop()
       pairing = true
       try {
-        if (preparing) log('正在准备写入沙箱，完成后显示配对码。')
-        await preparation
+        if (sandbox.preparing) log('正在准备写入沙箱，完成后显示配对码。')
+        await sandbox.ready
         if (controller.signal.aborted) break
-        const state = await desktopState()
+        const state = await inspect()
         const message = desktopBlock(state)
         if (message) { log(message); continue }
         const code = pairingCode()
@@ -2352,7 +2431,7 @@ async function main() {
           socket.setKeepAlive(true,15000)
           socket.setTimeout(15000, () => socket.destroy())
           socket.once('data', () => socket.setTimeout(0))
-          try { await serveDesktop(socket,{log,sandboxIssue}) }
+          try { await serveDesktop(socket,{log,sandboxIssue:sandbox.issue}) }
           finally {
             socket.destroy()
             if (current === socket) { current = null; log('连接已结束。'); menu() }
@@ -2360,7 +2439,10 @@ async function main() {
         }, () => { pending = null; log('配对码已过期。'); menu() })
         log(state.user + ' · Session ' + state.sessionId)
         console.log('\n  在 dsh 的「交互桌面通道或双通道」中输入下方配对码，2 分钟内有效。\n\n  ' + code + '\n')
-      } catch (err) { log(err.code === 'EADDRINUSE' ? '已有助手正在等待配对，请先关闭它。' : '无法启动配对，请检查交互桌面及 PowerShell。') }
+      } catch (err) {
+        if (!controller.signal.aborted) log(err.code==='DESKTOP_PROBE' ? err.message :
+          err.code === 'EADDRINUSE' ? '已有助手正在等待配对，请先关闭它。' : '无法启动配对，请检查交互桌面及 PowerShell。')
+      }
       finally { pairing = false }
     }
   } finally { closed = true; if (timer) clearInterval(timer); stop(); cli.close() }

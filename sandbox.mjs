@@ -32,37 +32,69 @@ export async function desktopSandbox(dir, arch = process.arch) {
   } catch { return undefined }
 }
 
-// Run locally on the installed helper's startup, before issuing a pairing code.
+// Only expose known system codes. Exceptions can contain user-specific paths,
+// proxy details, the command line or text from an untrusted HTTP endpoint.
+function failureCode(err) {
+  const code=err?.cause?.code ?? err?.code
+  if (err?.name==='TimeoutError' || err?.cause?.name==='TimeoutError' || err?.cause?.killed ||
+      code==='ETIMEDOUT' || code==='UND_ERR_CONNECT_TIMEOUT') return '（超时）'
+  if (['EACCES','ENOENT','EPERM','EBUSY','ENOSPC','EEXIST','EIO','EROFS','ENOTFOUND','EAI_AGAIN',
+       'ECONNREFUSED','ECONNRESET','CERT_HAS_EXPIRED','UNABLE_TO_VERIFY_LEAF_SIGNATURE'].includes(code))
+    return '（'+code+'）'
+  return ''
+}
+
+// Run locally on startup or a desktop user's explicit retry before pairing.
 // No paired request can choose a component, server, path or expected digest.
-export async function prepareDesktopSandbox(dir, {arch=process.arch, signal, download=fetch}={}) {
+export async function prepareDesktopSandbox(dir, {arch=process.arch, signal, download=fetch, report=()=>{}}={}) {
+  signal?.throwIfAborted()
+  report('安装目录')
   if (!Object.hasOwn(hashes,arch)) return '写入沙箱仅支持 Windows x64 和 ARM64。'
   try {
-    if (!(await lstat(dir)).isDirectory() || relative(await realpath(dir),dir)!=='' ||
-        sha256(await loadFile(dir,aclName))!==aclDigest)
-      return '写入沙箱脚本或目录校验失败，请重新安装桌面助手。'
-  } catch { return '无法读取写入沙箱脚本，请核对助手安装目录。' }
+    if (!(await lstat(dir)).isDirectory() || relative(await realpath(dir),dir)!=='')
+      return '助手目录校验失败，请使用本地普通目录。'
+  } catch(err) { return '无法读取助手目录'+failureCode(err)+'，请核对安装位置和访问权限。' }
+  report('沙箱脚本校验')
+  try {
+    if (sha256(await loadFile(dir,aclName))!==aclDigest)
+      return '写入沙箱脚本 SHA-256 校验失败，请重新安装桌面助手。'
+  } catch(err) { return '无法读取 '+aclName+failureCode(err)+'，请核对助手安装目录。' }
   const file = 'koffi-3.1.1-' + arch + '.node'
   const path = join(dir,file)
+  report('本地 Koffi 校验')
+  let exists=true
   try {
     await lstat(path)
-    if (await desktopSandbox(dir,arch)) return
-    return '已有 Koffi 组件校验失败，已保留原文件。请核对组件后重启助手。'
   } catch (err) {
-    if (err.code!=='ENOENT') return '无法读取 Koffi 组件，请检查助手目录权限。'
+    if (err.code!=='ENOENT') return '无法读取 '+file+failureCode(err)+'，请检查助手目录权限。'
+    exists=false
+  }
+  if (exists) {
+    try {
+      if (sha256(await loadFile(dir,file))!==hashes[arch].native)
+        return file+' SHA-256 校验失败，已保留原文件。请核对安装来源。'
+    } catch(err) {
+      return '无法安全读取 '+file+failureCode(err)+'，已保留原文件。请核对文件类型及权限。'
+    }
+    return
   }
   signal?.throwIfAborted()
   let data
+  let stage
   try {
     // Do not search PATH for the Windows extractor.
     const tar = process.platform==='win32' ? join(process.env.SystemRoot,'System32','tar.exe') : 'tar'
-    data = await fetchNative(arch,signal ?? new AbortController().signal,download,tar)
+    data = await fetchNative(arch,signal ?? new AbortController().signal,download,tar,name=>{stage=name; report(name)})
   } catch (err) {
     signal?.throwIfAborted()
-    if (/校验/.test(err.message)) return 'Koffi 下载内容校验失败，未安装。请检查下载来源后重启助手。'
-    if (/解压/.test(err.message)) return 'Koffi 解压失败，请核对 Windows 自带的 tar.exe。'
-    return '无法从 registry.npmjs.org 下载 Koffi，请检查 Windows 网络或离线安装后重启助手。'
+    if (stage==='Koffi 解压') return '解压失败'+failureCode(err)+'，请核对 Windows 自带的 tar.exe。'
+    if (stage==='压缩包校验' || stage==='原生库校验') return 'Koffi SHA-256 校验失败，未安装。请核对下载来源。'
+    if (err.code==='KOFFI_SIZE') return 'Koffi 压缩包超过大小限制，已停止下载。'
+    const reason=Number.isInteger(err.status) ? '（HTTP '+err.status+'）' : failureCode(err)
+    return '无法从 registry.npmjs.org 下载 Koffi'+reason+'，请检查 Windows 网络或离线安装。'
   }
   signal?.throwIfAborted()
+  report('Koffi 安装')
   // Publish only the already verified bytes. A competing writer cannot be
   // replaced, and a partial download cannot become the live library.
   const tmp = join(dir,'.koffi-'+randomUUID()+'.tmp')
@@ -70,42 +102,47 @@ export async function prepareDesktopSandbox(dir, {arch=process.arch, signal, dow
     await writeFile(tmp,data,{flag:'wx',mode:0o600})
     try { await link(tmp,path) }
     finally { await unlink(tmp) }
-  } catch {
+  } catch(err) {
     if (await desktopSandbox(dir,arch)) return
-    return '无法安装 Koffi。请检查助手目录写权限、文件冲突和磁盘空间。'
+    return '无法安装 Koffi'+failureCode(err)+'。请检查助手目录写权限、文件冲突和磁盘空间。'
   }
+  report('安装后复核')
   if (!await desktopSandbox(dir,arch)) return 'Koffi 安装后校验失败，已禁用写入沙箱。'
 }
 
 // Only unpack one known member to stdout, after verifying the entire archive.
 // Neither npm nor an installation script is run on either machine.
-async function fetchNative(arch,signal,download,tarCommand) {
+async function fetchNative(arch,signal,download,tarCommand,report=()=>{}) {
   const expected = hashes[arch]
   const name = 'koffi-win32-' + arch
   const url = 'https://registry.npmjs.org/@koromix/' + name + '/-/' + name + '-3.1.1.tgz'
   let response
+  report('Koffi 下载')
   try {
     response = await download(url, { redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]) })
   } catch (err) {
     signal.throwIfAborted()
-    throw new Error('请检查 dsh 主机访问 registry.npmjs.org 的网络，或预置 Koffi 缓存。' + err.message)
+    throw new Error('请检查 dsh 主机访问 registry.npmjs.org 的网络，或预置 Koffi 缓存。'+failureCode(err),{cause:err.cause??err})
   }
-  if (!response.ok) throw new Error('下载 Windows 沙箱组件失败，HTTP ' + response.status)
+  if (!response.ok) throw Object.assign(new Error('下载 Windows 沙箱组件失败，HTTP ' + response.status),{status:response.status})
   const chunks = []
   let size = 0
   for await (const chunk of response.body) {
-    if ((size += chunk.length) > 1_000_000) throw new Error('沙箱组件压缩包过大。')
+    if ((size += chunk.length) > 1_000_000) throw Object.assign(new Error('沙箱组件压缩包过大。'),{code:'KOFFI_SIZE'})
     chunks.push(chunk)
   }
+  report('压缩包校验')
   const archive = Buffer.concat(chunks)
   if (sha256(archive) !== expected.archive) throw new Error('沙箱组件压缩包校验失败。')
+  report('Koffi 解压')
   const data = await new Promise((resolve, reject) => {
     const tar = execFile(tarCommand, ['-xOzf', '-', 'package/win32_' + arch + '/koffi.node'],
       { windowsHide: true, encoding: 'buffer', signal, timeout: 15000, maxBuffer: 2_000_000 },
-      (err, stdout) => err ? reject(new Error('解压沙箱组件失败，请检查本机的 tar。')) : resolve(stdout))
+      (err, stdout) => err ? reject(new Error('解压沙箱组件失败，请检查本机的 tar。',{cause:err})) : resolve(stdout))
     tar.stdin.on('error', () => {})
     tar.stdin.end(archive)
   })
+  report('原生库校验')
   if (sha256(data) !== expected.native) throw new Error('沙箱原生组件校验失败。')
   return data
 }

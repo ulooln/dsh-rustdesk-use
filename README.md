@@ -4,7 +4,7 @@
 
 [English](README.en.md) · [部署与排错](docs/setup.md) · [Windows 助手](docs/windows.md) · [Computer Use](docs/computer-use.md) · [文件传输](docs/files.md) · [更新记录](CHANGELOG.md)
 
-**0.2.4-beta.7 测试版 · dev**　[稳定版 main](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [最新正式版下载](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4-beta.8 测试版 · dev**　[稳定版 main](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [最新正式版下载](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
 
 在 Linux、Windows 或 macOS 上运行 DeepSeek Harness Web，连接 Windows 主机或虚拟机，构建软件、运行测试、操作窗口并取回结果。RustDesk 提供 TCP 隧道，OpenSSH 核验主机与账户。需要界面测试时，再配对桌面助手。
 
@@ -32,12 +32,14 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ```
 
 - **从源码升级**。进入原安装目录，在 `dev` 分支执行 `git pull --ff-only`。运行上面的命令核对版本。Windows 首次登录组件已随插件提供，无需批准 `ssh2` 和 `cpu-features` 的安装脚本。保留源码目录。
-- **从本地 TGZ 安装**。在包所在目录运行 `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.7.tgz"`。[构建和核验安装包](docs/releasing.md)
-- **确认已加载**。本版应显示 `0.2.4-beta.7`。重启对应的 DSH Web 服务并强制刷新网页，在左侧栏 **自动化任务** 下打开 **RustDesk 连接**。[找不到入口](docs/setup.md#检查侧栏入口)
+- **从本地 TGZ 安装**。在包所在目录运行 `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.8.tgz"`。[构建和核验安装包](docs/releasing.md)
+- **确认已加载**。本版应显示 `0.2.4-beta.8`。重启对应的 DSH Web 服务并强制刷新网页，在左侧栏 **自动化任务** 下打开 **RustDesk 连接**。[找不到入口](docs/setup.md#检查侧栏入口)
 
 通过 DSH 的 GitHub 安装入口使用测试版时，填写 `github:ulooln/dsh-rustdesk-use#dev`。默认分支 `main` 只发布稳定版。已安装的插件不会因创建分支而自动切换。
 
-**Windows 助手切换通道**。在已安装的助手按 **D** 断开、按 **C** 切换，核对弹窗后可从测试版退回当前稳定版。**U** 仍只检查同通道更新。若当前是 `0.2.4-beta.1`，先按 **U** 升级。旧版 `0.2.3` 没有 **C**，切到测试版请按 **Q** 退出后打开 `dev` 插件的安装入口。切换助手不会改变 DSH 插件来源。[操作步骤](docs/windows.md#更新通道)
+**Windows 助手切换通道**。在已安装的助手按 **D** 断开、按 **C** 切换，核对弹窗后可从测试版退回当前稳定版。**U** 仍只检查同通道更新。若当前是 `0.2.4-beta.1`，先按 **U** 升级。`0.2.3` 及更早的版本（包括 `0.2.3-beta.18`）只查 `main`，请按面板指引复制安装入口，按 **Q** 退出旧助手，在桌面按 **Win + R** 粘贴运行。切换助手不会改变 DSH 插件来源。[操作步骤](docs/windows.md#更新通道)
+
+**重试写入沙箱**。新版助手显示失败阶段和原因。排查后按 **D** 断开配对，按 **R** 重试，校验通过后按 **P** 重新配对。
 
 ## 第一次连接
 

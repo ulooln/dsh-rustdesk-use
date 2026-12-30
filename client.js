@@ -121,6 +121,9 @@ window.__ModuleLoader__.load({
 .rdvm .kit code{overflow-wrap:anywhere;user-select:all;font:12px/1.55 ui-monospace,monospace}
 .rdvm .kit .line{gap:6px}
 .rdvm .kit .sub{gap:7px;min-width:0}
+.rdvm .kit .upgrade{display:grid;gap:6px;padding:10px 12px;border-left:3px solid var(--vm-accent);background:color-mix(in srgb,var(--vm-accent) 6%,transparent);border-radius:6px}
+.rdvm .kit .upgrade ol{margin:0;padding-left:19px;font-size:13px}
+.rdvm .kit .upgrade li+li{margin-top:4px}
 .rdvm .access .line small{font-size:12px}
 .rdvm .access>button{justify-self:start}
 .rdvm .code{font-size:12px;font-family:ui-monospace,monospace;letter-spacing:0}
@@ -605,12 +608,19 @@ window.__ModuleLoader__.load({
       const sshInstall = !desktop?.connected && setup?.sshInstall
       const failed = setup?.state === 'error'
       const ready = setup?.state === 'ready'
+      // Old prereleases also read main. Do not infer the desktop account from
+      // an SSH installation, or let a stale pairing override a live report.
+      const oldFeed=v=>/^0\.(?:[01]\.\d+|2\.[0-3])(?:-beta\.\d+)?$/.test(v)
+      const observed=current || [previous,sshInstall?.version].find(oldFeed) || previous || sshInstall?.version
+      const devTarget=beta && !oldFeed(version) && version!=='0.2.4-beta.1'
+      const legacy=devTarget && !newer && oldFeed(observed)
+      const firstBeta=devTarget && observed==='0.2.4-beta.1'
       const [copied,setCopied] = useState('')
       const {scope,revision,canWorkspace,effect} = active.access
       const canSend = (!desktop || desktop.connected) && ['workspace','authorized'].includes(effect)
       const disabled = !!busy || !!pending || !canWorkspace
       if (busy === 'checkKit') return h(ConnectionProgress, {sessionId, action:busy, name:'重新检查助手'})
-      const title = failed ? '未能自动准备助手' : installed ? '桌面助手已是配套版本' :
+      const title = failed ? '未能自动准备助手' : legacy ? '旧助手升级指引' : installed ? '桌面助手已是配套版本' :
         newer ? '桌面助手版本较新' : desktop?.connected ? (current ? '桌面助手可更新' : '助手未报告版本') :
         ready ? '桌面助手安装文件已备好' : '安装或更新桌面助手'
       async function copy(value,ok) {
@@ -658,7 +668,7 @@ window.__ModuleLoader__.load({
         } catch (err) { setResult({error:true,message:err.message}) }
         finally { setPending('') }
       }
-      const fallback = h('details',{className:'sub'},
+      const fallback = h('details',{className:'sub',open:legacy && failed ? true : undefined},
         h('summary',null,'手动获取 ZIP'),
         box('sub',
           hint('备用方式需要在桌面账户下解压后打开 Install-Desktop.cmd。'),
@@ -675,7 +685,7 @@ window.__ModuleLoader__.load({
             result.value && h('code',null,result.value),
             result.value && button('复制',async()=>setResult({...result,message:await copy(result.value,'已复制。')}),{disabled}),
             result.digest && h('details',null,h('summary',null,'核对 ZIP 的 SHA-256'),h('code',null,result.digest)))))
-      return h('details',{className:'setup kit',open:failed || (!installed && (setup || current)) ? true : undefined},
+      return h('details',{className:'setup kit',open:failed || legacy || (!installed && (setup || current)) ? true : undefined},
         h('summary',null,title + ' · 目标 ' + version + (beta ? ' · 测试版 dev' : ' · 稳定版 main')),
         box('sub',
           current && hint('当前运行 ' + current + (installed ? '，与插件配套。' :
@@ -684,21 +694,32 @@ window.__ModuleLoader__.load({
           previous && hint('上次配对 ' + previous + (active.kitRelation === 'older' ? '，低于目标版本。' :
             active.kitRelation === 'newer' ? '，高于目标版本，请勿降级。' : '。') + '本次配对后核实运行版本。'),
           sshInstall && hint('SSH 账户 ' + active.sshUser + ' 已安装 ' + sshInstall.version + '。其他桌面账户需配对后核实。'),
-          sshInstall && sshInstall.source !== 'same' && hint((sshInstall.source === 'manual' ?
+          !legacy && sshInstall && sshInstall.source !== 'same' && hint((sshInstall.source === 'manual' ?
             '该账户尚未设置更新目录。' : '该账户的更新目录与本次运行器目录不同。') + '请使用本次安装入口确认新的更新目录。'),
           failed && h('small',{className:'warn',role:'status'},setup.message),
+          legacy ? box('upgrade',
+            h('strong',null,current ? '首次切换到 dev 需要打开一次安装入口' : '如果桌面仍在使用 '+observed+'，请先升级'),
+            hint('该版 U 只检查稳定版 main，没有 C 切换通道。请在实际登录桌面的账户下操作。'),
+            h('ol',null,
+              h('li',null,ready ? '复制下方安装入口。在旧助手按 Q 并回车退出。' :
+                (failed?'重试准备助手或从下方获取 ZIP。':'从下方获取 ZIP。')+'备好安装文件后按 Q 退出旧助手。'),
+              h('li',null,ready ? '按 Win + R，粘贴入口并运行。无法访问时请改用手动 ZIP。' :
+                '将 ZIP 解压到空目录，运行 Install-Desktop.cmd。'),
+              h('li',null,'确认安装 '+version+'（dev）。新助手启动后按 P 重新配对，以后按 U 更新。'))) :
+          firstBeta ? hint('0.2.4-beta.1 已使用 dev。请按 D 断开，按 U 更新后再使用 C 切换通道。') :
+          devTarget && !observed ? hint('先看 Windows 助手版本。0.2.3 及以前的版本无法用 U 更新到 dev，请按 Q 退出，使用本次安装入口或手动 ZIP。') :
           hint('助手更新通道在 Windows 端切换。按 D 断开，按 U 检查同通道更新，按 C 切换并确认。切换助手不会更改 DSH 插件来源。'),
-          failed && !desktop?.connected && hint('已有助手仍可按 P 配对。旧助手没有 C 时，请用配套安装入口或手动 ZIP 更新。'),
+          failed && !desktop?.connected && hint('已有助手仍可按 P 配对。'),
           setup?.diagnostic && h('details',{className:'log'},
             h('summary',null,failed ? '查看助手错误日志（已脱敏）' : '查看助手准备日志（已脱敏）'),
             h('pre',null,setup.diagnostic)),
           ready && !installed && !newer && box('sub',
-            hint('首次使用或旧版没有切换通道入口时，先在旧助手按 Q 退出。在桌面账户按 Win + R 打开本次入口，确认目标版本为 ' + version + '。'),
+            !legacy && hint('首次使用或旧版没有切换通道入口时，先在旧助手按 Q 退出。在桌面账户按 Win + R 打开本次入口，确认目标版本为 ' + version + '。'),
             h('code',{'aria-label':'助手安装入口'},'"'+setup.path+'"'),
-            box('line',button('复制安装入口',async()=>setCopied(await copy('"'+setup.path+'"','已复制。')),{disabled:!!busy}),
+            box('line',button('复制安装入口',async()=>setCopied(await copy('"'+setup.path+'"','已复制。')),{disabled:!!busy,className:legacy?'primary':undefined}),
               copied && hint(copied)),
-            hint((setup.reused ? '已复用校验过的文件。' : '安装文件已准备并校验。')+'桌面解锁且空闲时助手会提示同通道新版。按 D 断开后可按 U 重试。'),
-            hint('若桌面账户看不到入口，请核对运行器目录的读取权限。')),
+            !legacy && observed && hint((setup.reused ? '已复用校验过的文件。' : '安装文件已准备并校验。')+'桌面解锁且空闲时助手会提示同通道新版。按 D 断开后可按 U 重试。'),
+            !legacy && hint('若桌面账户看不到入口，请核对运行器目录的读取权限。')),
           setup && (failed || (!installed && !newer)) && button(failed?'重试准备助手':'重新检查助手',
             ()=>run('checkKit',{revision,scope}),{disabled}),
           fallback))
@@ -796,6 +817,8 @@ window.__ModuleLoader__.load({
           active.capabilities?.commandsWhenLocked ? '锁屏可运行普通命令' : '运行命令需要解锁'
         ].join(' · ')),
         !selecting && paired && !active.capabilities?.workspaceSandbox && desktop.sandboxIssue && hint(desktop.sandboxIssue),
+        !selecting && paired && !desktop.workspaceExec && desktop.sandboxRetry &&
+          hint('在 Windows 助手按 D 断开，按 R 重试写入沙箱。校验通过后按 P 重新配对。'),
         !selecting && paired && hint(active.capabilities?.computerUse
           ? 'Computer Use 可用。应用授权包含截图和后台窗口操作。系统键鼠需在当前对话单独授权。粘贴会覆盖 Windows 剪贴板。'
           : '使用 Computer Use 需更新 Windows 桌面助手并重新配对。'),

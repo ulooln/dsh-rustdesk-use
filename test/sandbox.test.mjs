@@ -130,15 +130,44 @@ test('desktop startup provisions verified Koffi locally and preserves an existin
     assert.match(await prepareDesktopSandbox(dir,{arch,download:async()=>new Response('bad')}),/校验失败/)
     await assert.rejects(readFile(file),{code:'ENOENT'})
     assert.match(await prepareDesktopSandbox(dir,{arch,download:async()=>{throw new Error('offline')}}),/Windows 网络/)
-    assert.equal(await prepareDesktopSandbox(dir,{arch,download}),undefined)
+    const stages=[]
+    assert.equal(await prepareDesktopSandbox(dir,{arch,download,report:name=>stages.push(name)}),undefined)
+    assert.deepEqual(stages,['安装目录','沙箱脚本校验','本地 Koffi 校验','Koffi 下载','压缩包校验','Koffi 解压','原生库校验','Koffi 安装','安装后复核'])
     assert.equal(await desktopSandbox(dir,arch),acl)
-    assert.equal(await prepareDesktopSandbox(dir,{arch,download:reuse}),undefined)
+    stages.length=0
+    assert.equal(await prepareDesktopSandbox(dir,{arch,download:reuse,report:name=>stages.push(name)}),undefined)
+    assert.deepEqual(stages,['安装目录','沙箱脚本校验','本地 Koffi 校验'])
     await writeFile(file,'conflict')
     assert.match(await prepareDesktopSandbox(dir,{arch,download:reuse}),/保留/)
     assert.equal(await readFile(file,'utf8'),'conflict')
     assert.equal(await desktopSandbox(dir,arch),undefined)
     assert.equal((await readdir(dir)).length,2)
   }
+})
+
+test('sandbox diagnostics separate download, integrity and local conflicts without exposing private details',async()=>{
+  const dir=await home()
+  const file=join(dir,'koffi-3.1.1-x64.node')
+  await copyFile(new URL('../vendor/windows-acl.mjs',import.meta.url),join(dir,'windows-acl-ed8a775ed6f36afb.mjs'))
+  for(const [download,stage,why] of [
+    [async()=>new Response('private',{status:503}),'Koffi 下载',/HTTP 503/],
+    [async()=>{throw new DOMException('private','TimeoutError')},'Koffi 下载',/超时/],
+    [async()=>{throw Object.assign(Error('private'),{cause:{code:'ENOTFOUND'}})},'Koffi 下载',/ENOTFOUND/],
+    [async()=>new Response(Buffer.alloc(1000001)),'Koffi 下载',/大小限制/],
+    [async()=>new Response('private'),'压缩包校验',/SHA-256 校验失败/]
+  ]){
+    const stages=[]
+    const reason=await prepareDesktopSandbox(dir,{arch:'x64',download,report:m=>stages.push(m)})
+    assert.equal(stages.at(-1),stage)
+    assert.match(reason,why)
+    assert.doesNotMatch(reason,/private/)
+    await assert.rejects(readFile(file),{code:'ENOENT'})
+  }
+  await writeFile(file,'private')
+  const problem=await prepareDesktopSandbox(dir,{arch:'x64',download:async()=>assert.fail('unexpected download')})
+  assert.match(problem,/koffi-3\.1\.1-x64\.node.*已保留/)
+  assert.equal(await readFile(file,'utf8'),'private')
+  await assert.rejects(prepareDesktopSandbox(dir,{signal:AbortSignal.abort()}),{name:'AbortError'})
 })
 
 test('desktop sandbox preparation fails closed without a trusted local ACL module',async()=>{

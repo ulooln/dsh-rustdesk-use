@@ -7,7 +7,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { mkdtemp, readFile, cp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { animationWorker, pairedWindowWorker, nativeSession, desktopBlock, desktopState, serveDesktop, desktopComputer, prepareNativeCua, selectWindow, nativeApplication } from '../desktop-helper.mjs'
+import { animationWorker, pairedWindowWorker, nativeSession, desktopBlock, desktopState, sandboxChecks, serveDesktop, desktopComputer, prepareNativeCua, selectWindow, nativeApplication } from '../desktop-helper.mjs'
 import { execFile, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
@@ -23,6 +23,105 @@ import { registry } from './registry.mjs'
 const home=()=>mkdtemp(join(resolve(process.env.VM_TEST_DIR||tmpdir()),'lab-desktop-'))
 const signal=new AbortController().signal
 const active={interactive:true,active:true,sessionId:1,user:'LAB\\desktop',elevated:false}
+
+test('desktop probe retries one cold PowerShell timeout and records only safe details',async()=>{
+  const attempts=[], logs=[], waits=[]
+  const run=async options=>{
+    attempts.push(options)
+    if(attempts.length===1)throw Object.assign(new Error('private script'),{killed:true})
+    return {stdout:JSON.stringify(active)}
+  }
+  assert.deepEqual(await desktopState({signal,run,log:s=>logs.push(s),pause:async ms=>waits.push(ms)}),active)
+  assert.deepEqual(attempts.map(x=>x.timeout),[30000,30000])
+  assert.ok(attempts.every(x=>x.signal===signal && x.windowsHide))
+  assert.deepEqual(waits,[1000])
+  assert.match(logs.join(''),/第 1\/2 次.*超时.*自动重试/)
+  assert.doesNotMatch(logs.join(''),/private script/)
+})
+
+test('desktop probe bounds timeouts, rejects invalid output and never retries access failures',async()=>{
+  for(const [code,count,reason] of [['ETIMEDOUT',2,/第 2\/2 次.*超时/],['EBUSY',2,/繁忙/],
+      ['EACCES',1,/无权/],['ENOENT',1,/未找到/],[1,1,/退出码 1/],[null,1,/不完整/]]) {
+    let attempts=0
+    const run=async()=>{
+      attempts++
+      if(code===null)return {stdout:'{"user":"private"}'}
+      throw Object.assign(new Error('private'),{code})
+    }
+    await assert.rejects(desktopState({run,pause:async()=>{}}),err=>{
+      assert.equal(err.code,'DESKTOP_PROBE')
+      assert.match(err.message,reason)
+      assert.doesNotMatch(err.message,/private/)
+      return true
+    })
+    assert.equal(attempts,count)
+  }
+  const abort=new AbortController()
+  let attempts=0
+  await assert.rejects(desktopState({signal:abort.signal,pause:async()=>abort.abort(),
+    run:async()=>{attempts++;throw Object.assign(new Error(),{killed:true})}}),{name:'AbortError'})
+  assert.equal(attempts,1)
+})
+
+test('sandbox retry shares the latest check with pairing, refuses overlap and clears stale issues',async()=>{
+  let idle=true,attempts=0,release
+  const logs=[]
+  const checks=sandboxChecks({installed:true,signal,log:m=>logs.push(m),idle:()=>idle,
+    inspect:async()=>active,prepare:async({report})=>{
+      report('Koffi 下载')
+      if(++attempts===1)return '下载失败（HTTP 503）'
+      if(attempts===2)return new Promise(resolve=>{release=resolve})
+      throw new Error('private')
+    }})
+  checks.start()
+  await checks.ready
+  assert.match(checks.issue,/Koffi 下载.*503/)
+  assert.match(logs.join(''),/按 R/)
+  idle=false
+  const prior=checks.ready
+  checks.start()
+  assert.equal(checks.ready,prior)
+  assert.match(logs.at(-1),/按 D/)
+  idle=true
+  checks.start()
+  const pending=checks.ready
+  assert.notEqual(pending,prior)
+  checks.start()
+  assert.equal(checks.ready,pending)
+  assert.equal(checks.preparing,true)
+  await Promise.resolve()
+  release()
+  await pending
+  assert.equal(attempts,2)
+  assert.equal(checks.issue,undefined)
+  assert.equal(checks.preparing,false)
+  assert.match(logs.at(-1),/校验通过/)
+  checks.start()
+  await checks.ready
+  assert.match(checks.issue,/Koffi 下载.*异常/)
+  assert.doesNotMatch(logs.join(''),/private/)
+})
+
+test('sandbox retry never provisions for uninstalled, elevated, noninteractive or cancelled probes',async()=>{
+  for(const change of [{installed:false},{elevated:true},{integrity:'high'},{interactive:false},{sessionId:0},{cancel:true},{timeout:true}]){
+    let prepared=0,probes=0
+    const stop=new AbortController(), logs=[]
+    const checks=sandboxChecks({installed:change.installed??true,signal:stop.signal,log:m=>logs.push(m),
+      idle:()=>true,inspect:async()=>{
+        probes++
+        if(change.cancel)stop.abort()
+        if(change.timeout)return desktopState({run:async()=>{throw Object.assign(Error('secret'),{killed:true})},pause:async()=>{}})
+        return {...active,...change}
+      },prepare:async()=>{prepared++}})
+    checks.start()
+    await checks.ready
+    assert.equal(prepared,0)
+    assert.equal(checks.preparing,false)
+    assert.equal(probes,change.installed===false ? 0 : 1)
+    if(change.timeout) assert.match(checks.issue,/桌面状态.*超时/)
+    assert.doesNotMatch(logs.join(''),/校验通过|secret/)
+  }
+})
 
 test('noninteractive, locked, elevated and unverifiable desktops fail closed',()=>{
   assert.equal(desktopBlock(active),undefined)
@@ -200,6 +299,18 @@ test('desktop sandbox is checked on open and on every confined launch',async t=>
   local=undefined
   assert.equal((await request('workspaceExec',{interactive:false})).meta.reason,'sandbox_unavailable')
   assert.deepEqual(calls,[['open',undefined],['workspaceExec','trusted-local-file']])
+})
+
+test('desktop sandbox failure advertises a local retry without enabling execution',async t=>{
+  const issue='[桌面状态] PowerShell 超时'
+  const {enter}=await listen(t,{inspect:async()=>active,sandbox:async()=>undefined,sandboxIssue:issue,
+    run:async({meta})=>{assert.equal(meta.op,'open');return encode({state:'ready'})}})
+  const request=await enter()
+  const {meta}=await request('open')
+  assert.equal(meta.workspaceExec,false)
+  assert.equal(meta.sandboxIssue,issue)
+  assert.equal(meta.sandboxRetry,true)
+  assert.equal((await request('workspaceExec',{interactive:false})).meta.reason,'sandbox_unavailable')
 })
 
 test('a locked desktop at pairing time returns a block without opening the project',async t=>{

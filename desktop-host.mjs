@@ -38,6 +38,7 @@ export async function pairDesktop(target, project, code, signal, launch = spawn)
       helperVersion:typeof meta.helperVersion === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?$/.test(meta.helperVersion)
         ? meta.helperVersion : undefined,
       ...(!meta.workspaceExec && typeof meta.sandboxIssue==='string' && {sandboxIssue:meta.sandboxIssue.slice(0,180)}),
+      ...(!meta.workspaceExec && meta.sandboxRetry===true && {sandboxRetry:true}),
       computerUse:meta.computerUse === true, computerProtocol:[2,3].includes(meta.computerProtocol) ? meta.computerProtocol : 1,
       observationProtocol:meta.computerProtocol===3 && meta.observationProtocol===1 ? 1 : 0,
       waitProtocol:meta.computerProtocol===3 && meta.waitProtocol===1 ? 1 : 0,
