@@ -223,6 +223,8 @@ test('desktop setup keeps pairing available, marks historical versions and retri
   assert.match(failed,/上次配对 0.2.2-beta.1/)
   assert.match(failed,/SSH 账户 test 已安装 0.2.2-beta.2/)
   assert.match(failed,/测试版 dev/)
+  assert.match(failed,/按 C 切换并确认/)
+  assert.match(failed,/不会更改 DSH 插件来源/)
   assert.match(failed,/更新目录与本次运行器目录不同/)
   assert.doesNotMatch(failed,/当前运行/)
   assert.match(failed,/查看助手错误日志/)

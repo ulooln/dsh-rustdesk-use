@@ -27,8 +27,8 @@ Get-Content -LiteralPath .\dist\SHA256SUMS | ForEach-Object {
 
 | 文件 | 用途 |
 | --- | --- |
-| `dsh-rustdesk-use-0.2.4-beta.1.tgz` | 安装在 DSH 服务端。内容由 `package.json` 的 `files` 字段决定，归档前缀是 `package/` |
-| `dsh-rustdesk-use-windows-0.2.4-beta.1.zip` | 需要交互桌面时可在目标机手动安装。内含助手、运行器脚本、安装和移除入口、清单与离线说明 |
+| `dsh-rustdesk-use-0.2.4-beta.2.tgz` | 安装在 DSH 服务端。内容由 `package.json` 的 `files` 字段决定，归档前缀是 `package/` |
+| `dsh-rustdesk-use-windows-0.2.4-beta.2.zip` | 需要交互桌面时可在目标机手动安装。内含助手、运行器脚本、安装和移除入口、清单与离线说明 |
 | `SHA256SUMS` | 校验同批构建的两个文件。请从可信来源取得校验清单 |
 
 可以把输出目录作为第一个参数，例如 `python3 -B scripts/package.py ./dist-local`。脚本回读安装包并核对文件和版本。ZIP 与面板使用同一份 Windows 组件清单。安装脚本可以在解压后的目录运行 `.\desktop-setup.ps1 -VerifyOnly` 做只读检查。
@@ -46,6 +46,7 @@ Get-Content -LiteralPath .\dist\SHA256SUMS | ForEach-Object {
 - 日常开发和测试版推送至 `dev`，使用 `x.y.z-beta.N`，定向运行受影响的测试。Beta 不创建正式发布。
 - 发布稳定版时，从已验证的开发提交准备 `x.y.z`、正式版文档和对应清单，完成完整回归后再更新 `main`。避免把 Beta 版本或仅修改版本号但缺少配套清单的分支头推到 `main`。
 - 切换到下一轮开发前，重新核对 `dev` 的版本和更新清单。不要把一个通道的清单复制到另一个通道。
+- 复查手动切换。用 **C** 验证测试版到 `main` 当前稳定版的回退、取消与清单校验失败。确认 **U** 和定时检查仍拒绝跨通道更新及降级。
 
 ## 分发检查
 

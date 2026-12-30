@@ -1918,9 +1918,11 @@ export { newerHelper }
 
 // Also embedded in the runner's pinned HTTPS fallback. Keep these functions
 // self-contained. The installed version selects the feed, never the network.
-export function helperBranch(version) {
+export function helperBranch(version, switchChannel=false) {
   if (typeof version !== 'string' || !/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-beta\.\d{1,6})?$/.test(version)) return
-  return version.includes('-beta.') ? 'dev' : 'main'
+  const beta=version.includes('-beta.')
+  if (switchChannel===true) return beta ? 'main' : 'dev'
+  return beta ? 'dev' : 'main'
 }
 
 export function helperFolder(version, manifestHash) {
@@ -1960,8 +1962,8 @@ export async function helperFiles(version,read,hash) {
   return entries
 }
 
-export async function githubSource(pin,dir,signal,progress,download=fetch,current=pkg.version) {
-  const branch=helperBranch(current)
+export async function githubSource(pin,dir,signal,progress,download=fetch,current=pkg.version,switchChannel=false) {
+  const branch=helperBranch(current,switchChannel)
   if (!branch) throw Error('INDEX')
   const {createHash}=await import('node:crypto')
   const {join,relative}=await import('node:path')
@@ -2044,12 +2046,15 @@ export async function availableUpdate(dir, current = pkg.version) {
   return best
 }
 
-async function reviewUpdate(folder,online) {
+async function reviewUpdate(folder,online,change) {
   // Invoke the already installed, local review dialog. It verifies the complete
   // package before prompting. No program in the new package is launched here.
   const script = fileURLToPath(new URL('./desktop-setup.ps1',import.meta.url))
   const shell = join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe')
-  const {stdout} = await promisify(execFile)(shell,['-NoProfile','-File',script,'-PackageDirectory',folder,...(online?['-Online']:[])],
+  const args=['-NoProfile','-File',script,'-PackageDirectory',folder]
+  if(online) args.push('-Online')
+  if(change) args.push('-SwitchTo',change.branch,'-ExpectedManifestHash',change.manifestHash)
+  const {stdout} = await promisify(execFile)(shell,args,
     {maxBuffer:65536})
   return /^DSH_UPDATED\r?$/m.test(stdout)
 }
@@ -2057,14 +2062,18 @@ async function reviewUpdate(folder,online) {
 // The Windows user can retry a declined or failed review without restarting
 // the helper. An automatic scan must never interrupt pairing or a live session.
 export function updateChecks({source,idle,log,finish,find=availableUpdate,inspect=desktopState,review=reviewUpdate,
-  current=pkg.version, remote=(pin,dir,deadline,progress)=>githubSource(pin,dir,deadline,progress,fetch,current),
+  current=pkg.version, remote=(pin,dir,deadline,progress,switching)=>githubSource(pin,dir,deadline,progress,fetch,current,switching),
   directory=helperDir, signal=new AbortController().signal}) {
   const branch=helperBranch(current)
   if (!branch) throw Error('INDEX')
   const eligible=version=>helperBranch(version)===branch && newerHelper(version,current)
   let checking = false, reviewing = false, declined, failed
-  async function check(manual = false) {
-    const local=/^[a-z]:\\/i.test(source)
+  async function run(manual, switching) {
+    // Only the explicit C action can change tracks. Never use a cached
+    // candidate as a downgrade target: get the other branch's current pin.
+    const target=helperBranch(current,switching)
+    const local=!switching && /^[a-z]:\\/i.test(source)
+    const key=switching?'C':'U'
     if(!manual && !local)return
     if (checking || !idle()) {
       if (manual) log(checking ? '正在检查更新，请稍候。' : '请等助手准备完成，并按 D 结束配对或连接后重试。')
@@ -2072,7 +2081,7 @@ export function updateChecks({source,idle,log,finish,find=availableUpdate,inspec
     }
     checking = true
     try {
-      let candidate, online=false
+      let candidate, online=false, change
       if (local) {
         try {
           candidate=await find(source,current)
@@ -2085,30 +2094,34 @@ export function updateChecks({source,idle,log,finish,find=availableUpdate,inspec
         const blocked=desktopBlock(await inspect())
         if (!idle())return
         if (blocked){ log(blocked); return }
-        log('正在从 GitHub 检查新版助手（'+branch+'）…')
+        log('正在从 GitHub 检查'+(switching?'目标通道':'新版助手')+'（'+target+'）…')
         const deadline=AbortSignal.any([signal,AbortSignal.timeout(60000)])
         try {
-          const pin=await remote(null,null,deadline)
+          const pin=await remote(null,null,deadline,undefined,switching)
           if(!idle())return
-          if(helperBranch(pin.version)!==branch)throw Error('CHANNEL')
-          if(!eligible(pin.version)){
-            log('当前版本 '+current+'，本通道没有可用的新版助手。')
+          if(helperBranch(pin.version)!==target)throw Error('CHANNEL')
+          if(!newerHelper(pin.version,current) && !(switching && target==='main')){
+            log('当前版本 '+current+'，目标通道没有可用的新版助手。')
             return
+          }
+          if(switching) {
+            if(!/^[a-f0-9]{64}$/.test(pin.manifestHash))throw Error('INDEX')
+            change={branch:target,manifestHash:pin.manifestHash}
           }
           log('正在下载 '+pin.version+'，来源为 ulooln/dsh-rustdesk-use · '+pin.commit.slice(0,12))
           const root=join(directory,'updates')
           await mkdir(root,{recursive:true})
           candidate=await remote(pin,root,deadline,(files,bytes)=>{
             if(idle())log('已下载 '+files+' 个文件，共 '+bytes+' 字节。')
-          })
+          },switching)
           if(candidate.version!==pin.version)throw Error('VERSION')
           online=true
         } catch(e) {
           if(idle())log(e.message==='CHANNEL'
-            ? '更新清单与当前通道（'+branch+'）不符，已保留当前版本。如需切换通道，请使用对应插件的安装入口。'
+            ? '更新清单与目标通道（'+target+'）不符，已保留当前版本。'
             : /^(INDEX|MANIFEST|VERSION|SIZE|CONFLICT|PATH)$/.test(e.message)
             ? '更新来源、文件或目录校验失败，保留当前版本。'
-            : '下载未完成，保留当前版本。请核对 raw.githubusercontent.com 的网络和本机写入权限后按 U 重试。')
+            : '下载未完成，保留当前版本。请核对 raw.githubusercontent.com 的网络和本机写入权限后按 '+key+' 重试。')
           return
         }
       }
@@ -2119,26 +2132,26 @@ export function updateChecks({source,idle,log,finish,find=availableUpdate,inspec
       if (!idle()) return
       if (blocked) { if (manual) log(blocked); return }
       reviewing = true
-      log('可更新至 ' + version + '。请在桌面核对来源并确认，取消将保留当前版本。')
+      log((switching ? '切换助手通道 '+branch+' '+current+' → '+target+' ' : '可更新至 ') + version + '。请在桌面核对来源并确认，取消将保留当前版本。')
       try {
-        if (await review(folder,online)) {
+        if (await review(folder,online,change)) {
           log('新助手已启动，当前窗口即将退出。')
           finish()
         } else {
-          declined = version
-          log('本次未更新，继续使用 ' + current + '。按 U 并回车可重新确认。')
+          if (!switching) declined = version
+          log('本次未更新，继续使用 ' + current + '。按 '+key+' 并回车可重新确认。')
         }
       } catch {
         // A failure may occur after confirmation. Do not re-open a dialog
         // automatically or treat a failed installation as a user refusal.
-        failed = folder
-        log('未完成更新，请在 dsh 重新检查助手，核对文件和权限后按 U 重试。')
+        if (!switching) failed = folder
+        log('未完成更新，请在 dsh 重新检查助手，核对文件和权限后按 '+key+' 重试。')
       }
     } catch {
       if (manual) log('无法检查更新，请核对已确认的更新目录、读取权限和桌面状态。')
     } finally { reviewing = checking = false }
   }
-  return {check, get reviewing() { return reviewing }}
+  return {check:(manual=false)=>run(manual,false),switchChannel:()=>run(true,true),get reviewing() { return reviewing }}
 }
 
 async function main() {
@@ -2155,7 +2168,9 @@ async function main() {
     current = null
   }
   function menu() {
-    console.log('\n  P  生成配对码     D  断开     U  检查更新（本机及 GitHub）     Q  退出\n  N  安装可选原生 CUA 0.3.0-rc.5（Windows x64，从 registry.npmjs.org 下载并校验）\n')
+    console.log('\n  P  生成配对码     D  断开     U  同通道更新     Q  退出')
+    console.log('  C  切换到' + (helperBranch(pkg.version)==='dev' ? '稳定版（main，可回退）' : '测试版（dev）') + '，需在桌面确认')
+    console.log('  N  安装可选原生 CUA 0.3.0-rc.5（Windows x64，从 registry.npmjs.org 下载并校验）\n')
   }
   console.log('\n  DSH · Windows 桌面测试助手 ' + pkg.version + '\n')
   console.log('  更新通道 · ' + (helperBranch(pkg.version)==='dev' ? '测试版（dev）' : '稳定版（main）'))
@@ -2218,6 +2233,11 @@ async function main() {
         continue
       }
       if (cmd === 'u') { void updates.check(true); continue }
+      if (cmd === 'c') {
+        if (!installed) log('请在当前账户已安装的助手中切换通道。')
+        else void updates.switchChannel()
+        continue
+      }
       if (cmd === 'q') break
       if (cmd === 'd') { stop(); log('已断开。'); menu(); continue }
       if (cmd !== 'p') { menu(); continue }

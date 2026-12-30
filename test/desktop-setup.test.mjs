@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import { sendSftp } from '../sftp.mjs'
 import { PassThrough } from 'node:stream'
 import { EventEmitter } from 'node:events'
-import { availableUpdate, newerHelper, updateChecks, githubSource, helperBranch, helperFolder } from '../desktop-helper.mjs'
+import { availableUpdate, newerHelper, updateChecks, githubSource, helperBranch, helperFolder, helperFiles } from '../desktop-helper.mjs'
 import { desktopKit } from '../desktop-kit.mjs'
 import { sha256 } from '../wire.mjs'
 import { copyFile, mkdtemp, readFile, mkdir, writeFile, unlink, rename } from 'node:fs/promises'
@@ -467,6 +467,112 @@ test('U and background checks never propose changes of channel, stale versions o
     assert.deepEqual(calls,['index','index','index','download','index','download'])
   }
 })
+
+test('C fetches only the opposite feed, requires desktop review and never changes the U policy on cancel',async()=>{
+  for (const [current,version,branch] of [
+    ['0.2.4-beta.2','0.2.3','main'],['0.2.3','0.2.4-beta.2','dev']
+  ]) {
+    const directory=await home(), logs=[], calls=[], reviews=[]
+    const pin={version,manifestHash:'a'.repeat(64),commit:'b'.repeat(40)}
+    let accept=false, idle=false, finished=0, scanned=0, locked=false
+    const updater=updateChecks({directory,current,source:'C:\\Local',idle:()=>idle,
+      log:text=>logs.push(text),finish:()=>finished++,
+      inspect:async()=>({sessionId:1,user:'tester',interactive:true,elevated:false,active:!locked}),
+      find:async()=>{scanned++;return {version,folder:'stale'}},
+      remote:async(candidate,dir,deadline,progress,switching)=>{
+        if (candidate) {
+          calls.push('kit')
+          assert.equal(dir,join(directory,'updates'))
+          assert.equal(switching,true)
+          return {version,folder:'verified'}
+        }
+        return githubSource(null,null,deadline,null,async url=>{
+          calls.push(url.split('/').at(-2))
+          return new Response(JSON.stringify(pin))
+        },current,switching)
+      },
+      review:async(...args)=>{reviews.push(args);return accept}})
+    await updater.switchChannel()
+    idle=true
+    locked=true
+    await updater.switchChannel()
+    assert.deepEqual(calls,[])
+    locked=false
+    await updater.switchChannel()
+    assert.deepEqual(calls,[branch,'kit'])
+    assert.equal(scanned,0)
+    assert.deepEqual(reviews,[['verified',true,{branch,manifestHash:pin.manifestHash}]])
+    assert.equal(finished,0)
+    assert.match(logs.at(-1),/按 C/)
+    await updater.check(true)
+    assert.equal(scanned,1)
+    assert.equal(calls.at(-1),helperBranch(current))
+    assert.equal(reviews.length,1)
+    accept=true
+    await updater.switchChannel()
+    assert.equal(reviews.length,2)
+    assert.equal(finished,1)
+  }
+})
+
+test('C rejects wrong tracks, stale beta targets and invalid hashes, and stops if pairing starts',async()=>{
+  for (const [current,version,mode] of [
+    ['0.2.4-beta.2','0.2.4-beta.3','wrong'],
+    ['0.2.4','0.2.4-beta.1','older'],
+    ['0.2.4-beta.2','0.2.3','badHash'],
+    ['0.2.4-beta.2','0.2.3','pairing']
+  ]) {
+    let idle=true,downloads=0,reviews=0
+    const updater=updateChecks({current,directory:await home(),source:'',idle:()=>idle,
+      log(){},finish:assert.fail,review:async()=>{reviews++},
+      inspect:async()=>({sessionId:1,user:'tester',interactive:true,elevated:false,active:true}),
+      remote:async pin=>{
+        if (!pin) return {version,commit:'a'.repeat(40),manifestHash:mode==='badHash'?'abc':'b'.repeat(64)}
+        downloads++
+        if (mode==='pairing') idle=false
+        return {version,folder:'candidate'}
+      }})
+    await updater.switchChannel()
+    assert.equal(downloads,mode==='pairing'?1:0)
+    assert.equal(reviews,0)
+  }
+})
+
+test('Windows accepts only a pinned, explicit online beta-to-stable rollback and checks reverse upgrades',
+  {skip:process.platform!=='win32',timeout:65000},async()=>{
+    const dir=await home(), root=new URL('../',import.meta.url)
+    const installer=join(dir,'desktop-setup.ps1')
+    await copyFile(new URL('desktop-setup.ps1',root),installer)
+    const pkg=version=>Buffer.from(JSON.stringify({version,name:'dsh-rustdesk-use',type:'module'}))
+    const installed=version=>writeFile(join(dir,'package.json'),pkg(version))
+    const kit=async version=>{
+      const entries=await helperFiles(version,name=>name==='package.json'?pkg(version):readFile(new URL(name,root)),sha256)
+      const hash=sha256(entries.get('desktop-manifest.json'))
+      const folder=join(dir,'updates',helperFolder(version,hash))
+      await mkdir(folder,{recursive:true})
+      for (const [name,data] of entries) await writeFile(join(folder,name),data)
+      return {folder,hash}
+    }
+    const stable=await kit('0.2.3'), beta=await kit('0.2.4-beta.2')
+    const verify=(target,branch,hash=target.hash,online=true)=>promisify(execFile)('powershell.exe',
+      ['-NoProfile','-NonInteractive','-File',installer,'-VerifyOnly','-PackageDirectory',target.folder,
+        ...(online?['-Online']:[]),...(branch?['-SwitchTo',branch,'-ExpectedManifestHash',hash]:[])],
+      {windowsHide:true,timeout:12000})
+    await installed('0.2.4-beta.3')
+    await assert.rejects(verify(stable),{code:1})
+    await assert.rejects(verify(stable,'dev'),{code:1})
+    await assert.rejects(verify(stable,'main',stable.hash.slice(0,24)+'0'.repeat(40)),{code:1})
+    await assert.rejects(verify(stable,'main',stable.hash,false),{code:1})
+    await assert.rejects(verify(beta,'dev'),{code:1})
+    await assert.rejects(verify(beta),{code:1})
+    await verify(stable,'main')
+    await installed('0.2.3')
+    await verify(beta,'dev')
+    await installed('0.2.4')
+    await assert.rejects(verify(beta,'dev'),{code:1})
+    await assert.rejects(verify(stable,'main'),{code:1})
+    assert.deepEqual(await readFile(join(dir,'package.json')),pkg('0.2.4'))
+  })
 
 test('HTTPS sources reconstruct the exact manifest, reject altered input and never execute the package',async()=>{
   const pin=await pinFile(), kit=await desktopKit()

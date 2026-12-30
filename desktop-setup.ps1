@@ -1,6 +1,21 @@
-﻿param([switch]$Remove, [switch]$VerifyOnly, [string]$PackageDirectory, [switch]$Online)
+﻿param([switch]$Remove, [switch]$VerifyOnly, [string]$PackageDirectory, [switch]$Online,
+      [ValidateSet('main','dev')][string]$SwitchTo, [string]$ExpectedManifestHash)
 $ErrorActionPreference = 'Stop'
 $fromUpdate = !!$PackageDirectory
+$switching = !!$SwitchTo
+$allowRollback = $false
+if (($switching -or $ExpectedManifestHash) -and
+    (!$switching -or !$Online -or !$fromUpdate -or $ExpectedManifestHash -cnotmatch '^[a-f0-9]{64}$')) {
+  throw '切换通道需要在线核验目标版本和完整清单。'
+}
+function Test-HelperDowngrade([string]$CurrentVersion,[string]$TargetVersion) {
+  $a = $CurrentVersion -split '-beta\.'
+  $b = $TargetVersion -split '-beta\.'
+  $cmp = ([version]$a[0]).CompareTo([version]$b[0])
+  if ($cmp -ne 0) { return $cmp -gt 0 }
+  if ($b.Count -eq 1) { return $false }
+  return ($a.Count -eq 1 -or [int]$a[1] -gt [int]$b[1])
+}
 $source = $PSScriptRoot
 $sourceFile = Join-Path $PSScriptRoot 'update-source.txt'
 if ($Online -and !$fromUpdate) { throw '缺少更新目录。' }
@@ -32,6 +47,7 @@ if (!$Remove) {
       $part = [IO.Path]::GetDirectoryName($part)
     }
     $hash = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash
+    if ($switching -and $hash -ne $ExpectedManifestHash) { throw '切换通道的清单与下载记录不一致。' }
     if (!$folder.EndsWith($hash.Substring(0,24),[StringComparison]::OrdinalIgnoreCase)) { throw '助手清单与来源不一致。' }
   }
   $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -52,8 +68,15 @@ if (!$Remove) {
   if ($fromUpdate) {
     $running = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($running.name -ne 'dsh-rustdesk-use' -or
-        $running.version -cnotmatch '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(-beta\.[0-9]{1,6})?$' -or
-        ($running.version -cmatch '-beta\.') -ne $beta) { throw '更新通道不一致。切换通道请使用对应插件的安装入口。' }
+        $running.version -cnotmatch '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(-beta\.[0-9]{1,6})?$') { throw '无法核对当前助手版本。' }
+    $changingBranch = ($running.version -cmatch '-beta\.') -ne $beta
+    if ($switching -ne $changingBranch -or ($switching -and (($SwitchTo -eq 'dev') -ne $beta))) {
+      throw '更新通道不一致。请在助手中按 C 手动切换。'
+    }
+    $allowRollback = $switching -and $SwitchTo -eq 'main' -and !$beta
+    if (!$allowRollback -and (Test-HelperDowngrade $running.version $package.version)) {
+      throw '本机助手版本更新，已停止降级。'
+    }
   }
   Write-Host '已核对桌面助手文件' $package.version
 }
@@ -64,6 +87,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
 }
 if (![Environment]::UserInteractive) { throw '请在桌面测试账户下运行。' }
 $dest = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'DshDesktop'
+if ($switching -and $PSScriptRoot -ne $dest) { throw '请在当前用户已安装的助手中切换通道。' }
 $entry = Join-Path $dest 'desktop-helper.mjs'
 $link = Join-Path ([Environment]::GetFolderPath('Startup')) 'DSH Desktop Tests.lnk'
 $wsh = New-Object -ComObject WScript.Shell
@@ -95,14 +119,14 @@ if (Test-Path -LiteralPath $entry) {
       if ($fromUpdate) { return }
       $action = '重新安装'
     } elseif ($current -match '^\d+\.\d+\.\d+(-beta\.\d+)?$') {
-      $a = $current -split '-beta\.'
-      $b = $package.version -split '-beta\.'
-      $cmp = ([version]$a[0]).CompareTo([version]$b[0])
-      if ($cmp -gt 0 -or ($cmp -eq 0 -and ($a.Count -eq 1 -or
-        ($b.Count -eq 2 -and [int]$a[1] -gt [int]$b[1])))) { throw '本机助手版本更新，已停止降级。' }
+      if (!$allowRollback -and (Test-HelperDowngrade $current $package.version)) { throw '本机助手版本更新，已停止降级。' }
     }
   }
   if (!$fromUpdate) { Write-Host '当前版本' $current '。请先在旧助手中输入 Q 并回车，正在运行的测试可能被中断。' }
+}
+if ($switching) {
+  if (!$current -or $current -ne $running.version) { throw '当前安装版本已变化，请重新启动助手后再切换。' }
+  $action = if (Test-HelperDowngrade $current $package.version) { '回退到稳定版' } else { '切换更新通道' }
 }
 Write-Host $action $package.version '到' $dest
 $message = "将$action DSH 桌面测试助手 $($package.version) 到 $dest。`n更新通道 $channel。"
@@ -111,7 +135,17 @@ if ($Online) { $message += "`n本次更新来自 GitHub · ulooln/dsh-rustdesk-u
 elseif ($managed) { $message += "`n仅信任自己的测试主机。以后从下列目录检查更新，每次仍需你确认。`n$parent" }
 $message += "`n助手首次启动时会检查写入沙箱。缺少 Koffi 3.1.1 时会从 registry.npmjs.org 下载并校验。"
 $message += "`n`n助手随当前用户登录可见启动。配对后允许该工作区执行命令、操作桌面和传输文件。`n`n是否确认$action？"
+if ($switching) {
+  $fromChannel = if ($beta) { '稳定版（main）' } else { '测试版（dev）' }
+  $message = "当前助手 $fromChannel $current`n目标助手 $channel $($package.version)`n安装位置 $dest`n`n仅切换当前账户的 Windows 助手。DSH 插件来源不会改变。两端版本不同可能导致部分功能不可用。`n将保留工作目录和原更新目录。`n`n确认安装从 GitHub 下载的版本并重启助手吗？"
+}
 if ($wsh.Popup($message,0,"DSH 桌面助手 · $action",305) -ne 1) { return }
+if ($switching) {
+  if ((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash -ne $ExpectedManifestHash -or
+      (Get-Content -LiteralPath $previous -Raw -Encoding UTF8 | ConvertFrom-Json).version -ne $current) {
+    throw '安装清单或本机版本已变化，请重新检查。'
+  }
+}
 
 [void][IO.Directory]::CreateDirectory($dest)
 if ((Get-Item -LiteralPath $dest -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '安装目录不能是链接。' }

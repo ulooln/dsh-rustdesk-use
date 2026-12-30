@@ -4,7 +4,7 @@
 
 [English](README.en.md) · [部署与排错](docs/setup.md) · [Windows 助手](docs/windows.md) · [Computer Use](docs/computer-use.md) · [文件传输](docs/files.md) · [更新记录](CHANGELOG.md)
 
-**0.2.4-beta.1 测试版 · dev**　[稳定版 main](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [最新正式版下载](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4-beta.2 测试版 · dev**　[稳定版 main](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [最新正式版下载](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
 
 在 Linux 的 DeepSeek Harness 工作区里，用真实的 Windows 主机或虚拟机构建软件、运行测试、操作窗口并取回结果。RustDesk 提供 TCP 隧道，OpenSSH 核验主机与账户。需要界面测试时，再配对桌面助手。
 
@@ -32,12 +32,12 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ```
 
 - **从源码升级**。进入原安装目录，在 `dev` 分支执行 `git pull --ff-only`，再运行上面的版本检查。保留源码目录。
-- **从本地 TGZ 安装**。在包所在目录运行 `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.1.tgz"`。[构建和核验安装包](docs/releasing.md)
-- **确认已加载**。本版应显示 `0.2.4-beta.1`。重启对应的 DSH Web 服务并强制刷新网页，在左侧栏 **自动化任务** 下打开 **RustDesk 连接**。[找不到入口](docs/setup.md#检查侧栏入口)
+- **从本地 TGZ 安装**。在包所在目录运行 `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.2.tgz"`。[构建和核验安装包](docs/releasing.md)
+- **确认已加载**。本版应显示 `0.2.4-beta.2`。重启对应的 DSH Web 服务并强制刷新网页，在左侧栏 **自动化任务** 下打开 **RustDesk 连接**。[找不到入口](docs/setup.md#检查侧栏入口)
 
 通过 DSH 的 GitHub 安装入口使用测试版时，填写 `github:ulooln/dsh-rustdesk-use#dev`。默认分支 `main` 只发布稳定版。已安装的插件不会因创建分支而自动切换。
 
-**首次从稳定版切到测试版**，在旧助手按 **Q** 退出，使用开发版面板中的「复制安装入口」安装配套助手。之后按 **U** 只查同通道更新。[更新通道与切换限制](docs/windows.md#更新通道)
+**Windows 助手切换通道**。在已安装的助手按 **D** 断开、按 **C** 切换，核对弹窗后可从测试版退回当前稳定版。**U** 仍只检查同通道更新。若当前是 `0.2.4-beta.1`，先按 **U** 升级。旧版 `0.2.3` 没有 **C**，切到测试版请按 **Q** 退出后打开 `dev` 插件的安装入口。切换助手不会改变 DSH 插件来源。[操作步骤](docs/windows.md#更新通道)
 
 ## 第一次连接
 
