@@ -4,7 +4,7 @@
 
 [中文](README.md) · [Setup and troubleshooting](docs/setup.md) · [Windows helper](docs/windows.md) · [Computer Use](docs/computer-use.md) · [File transfers](docs/files.md) · [Changes](CHANGELOG.md)
 
-**0.2.4-beta.2 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4-beta.3 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
 
 Use a DeepSeek Harness workspace on Linux to build and test software on a Windows PC or VM. RustDesk supplies the TCP tunnel. OpenSSH authenticates the host and login account. Pair an optional helper for tests that require an interactive desktop.
 
@@ -32,8 +32,8 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ```
 
 - For a linked checkout, run `git pull --ff-only` on `dev` in the original installation directory. Keep that directory in place.
-- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.2.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
-- Confirm the version prints `0.2.4-beta.2`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
+- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.3.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
+- Confirm the version prints `0.2.4-beta.3`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
 - In the DSH GitHub installer, use `github:ulooln/dsh-rustdesk-use#dev` to opt into development builds. The default branch `main` tracks stable releases.
 - In an installed helper, use **D** to disconnect, then **C** to switch channels. Confirm the target version on Windows. A beta can roll back to the current stable build on `main`. **U** only checks the current channel. On `0.2.4-beta.1`, use **U** first. After returning to `0.2.3`, which has no **C** command, use **Q** and open the installer prepared by the dev plugin to try beta again. Switching the helper leaves the DSH plugin source unchanged.
 
@@ -65,12 +65,12 @@ With the DSH Node PTC runtime, `vm_cua_run_code` keeps objects across calls in t
 
 ```js
 const win = await app.waitForWindow({title: "Settings"})
-const save = await win.waitForElement({role: "Button", name: "Save", enabled: true})
+const save = win.locator({role: "Button", name: "Save"})
 const result = await save.invoke({verify: {text: "Saved", timeoutMs: 8000}})
 inspect(result.verification)
 ```
 
-The last step sends one request. The helper dispatches the action once and checks the same window locally. If verification fails, inspect the actual result before attempting another action. `dispatched` reports delivery and `verification.verified` reports whether the condition was observed.
+When `smartWait.locator` includes `invoke`, the helper finds the unique enabled control, invokes it once and checks the same window in a single request. A saved locator resolves again on each call. If verification fails, inspect the actual result before attempting another action. `dispatched` reports delivery and `verification.verified` reports whether the condition was observed.
 
 Background window messages are the default on supported applications. System input requires `useSystemInput: true` and separate consent. `scroll`, `typeText` and `paste` require system input. Paste replaces the Windows clipboard. App consent and system input consent are separate from command access.
 

@@ -8,7 +8,7 @@
 | --- | --- |
 | 确认能力、恢复最小化窗口 | [连接和授权](#连接和授权) · [应用与窗口](#查找启动和还原应用) |
 | 编排一组操作，检查异步结果 | [持久代码环境](#在对话中连续操作窗口) · [智能等待](#智能等待和结果验证) |
-| 编辑和验证表单 | [读取控件树](#按控件操作-windows-窗口) · [元素动作](#按控件悬停点击和查询动作) |
+| 编辑和验证表单 | [按条件定位并操作](#按条件定位并操作) · [读取控件树](#按控件操作-windows-窗口) · [元素动作](#按控件悬停点击和查询动作) |
 | 在画布或控件不可读的界面上操作 | [输入方式](#后台消息和系统键鼠) · [坐标与长按](#相对坐标长按和粘贴) · [滚动](#按截图坐标滚动) |
 | 避免干扰用户，调查卡顿 | [用户活动](#用户输入和窗口活动) · [光标](#查看-agent-光标) · [多窗口观察](#多窗口观察) · [耗时](#computer-use-耗时统计) |
 
@@ -105,6 +105,32 @@ inspect({ file: [shot.width, shot.height], model: [shot.pixelWidth, shot.pixelHe
 - 单次最多 16,000 字符、64 步，`timeoutMs` 范围 1,000–120,000，默认 90,000，包含应用和键鼠授权等待。
 - 用 `inspect(...)` 选择文本和截图。每个环境保留最近 8 张截图的引用，每次最多输出 4 张。末尾表达式可返回 JSON 值。结果中 `actions` 按顺序记录步骤和授权，`resumed` 和 `retained` 分别表示是否沿用之前的环境、是否留给下次使用。
 - 传 `{"reset":true}` 清空本对话环境，同时给出代码可重新开始。断开、换配对、撤销权限、对话销毁或执行失败也会清空。失败时已派发的操作仍可能生效，先观察现场，切勿自动重放整个程序。
+
+## 按条件定位并操作
+
+在 `0.2.4-beta.3` 或更新的插件与助手中，先查看 `getCapabilities` 的 `smartWait.locator`。其中列出可用方法，通常包括 `invoke`、`click`、`setValue`、`selectText` 和 `performAction`。需要 Windows x64 原生辅助功能。旧助手可以继续使用[先等待再操作](#智能等待和结果验证)。
+
+如果已经知道目标控件的属性，可以省去单独读树、等待和回传元素 ID 的步骤。例如在已经选好的窗口 `win` 上修改并验证输入框。
+
+```js
+const field = win.locator({role:"Edit", automationId:"path", timeoutMs:8000})
+const result = await field.setValue("demo", {
+  verify:{role:"Edit", automationId:"path", value:"demo"}
+})
+inspect({location:result.location, dispatched:result.dispatched, verification:result.verification})
+```
+
+创建 `locator` 不发送请求。调用一次 `setValue` 只发送一条桌面请求，定位和验证都在 Windows 助手内轮询。可以保存 `field` 供下次操作使用，每次调用都会在原窗口重新定位。已经关闭并重新创建的窗口必须重新选择。
+
+单步工具 `vm_computer_use` 也能传同一组条件。下面要求输入框当前值为空，执行后再核对新值。
+
+```json
+{"method":"setValue","appId":"<应用 ID>","windowId":"<窗口 ID>","locator":{"role":"Edit","automationId":"path","value":""},"value":"demo","verify":{"role":"Edit","automationId":"path","value":"demo"}}
+```
+
+- `locator` 至少指定 `role`、`name`、`automationId` 之一。文字精确匹配，可加当前字符串 `value`。只匹配启用的控件。可指定 `timeoutMs`、`intervalMs`、`stableMs`，与下方智能等待相同。定位和验证分别计时，仍受程序总时限限制。
+- 不能同时传 `snapshotId`、`elementId` 或坐标。按应用授权、系统键鼠单独授权、输入间隙检查和近期活动保护照常生效。缺少原生组件时不会改用屏幕坐标。
+- `location` 表示定位结果，`dispatched` 表示是否派发，`verification` 表示可选的结果验证。定位超时、多个匹配、树不完整或桌面锁定时不会执行动作。验证失败时请先检查实际窗口，避免重复提交。界面残留的成功提示可能让验证过早通过，优先检查具体的新值。
 
 ## 智能等待和结果验证
 

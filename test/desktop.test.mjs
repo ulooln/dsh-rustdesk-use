@@ -411,6 +411,7 @@ test('one paired request polls Windows locally, stops on lock and cannot dispatc
   const request=await enter()
   const {meta}=await request('open')
   assert.equal(meta.waitProtocol,1)
+    assert.equal(meta.locatorProtocol,1)
   const call=async args=>{
     roundTrips++
     return (await request('computer_use',{action:{...computerAction({appId,...args}),observationProtocol:1,
@@ -785,6 +786,7 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     assert.equal(update.dispatched,true,update.message)
     assert.ok(caps.smartWait.methods.includes('waitForElement'))
     assert.ok(caps.smartWait.verify.includes('setValue'))
+    assert.ok(caps.smartWait.locator.includes('setValue'))
     const ready=await call('waitForWindow',{appId:scoped,title:'DSH CUA restore test'})
     assert.equal(ready.windowId,ids[0],ready.message)
     const otherTarget={appId,windowId:ids[1]}
@@ -796,14 +798,36 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
       value:'原生控件测试 beta19',verify:{role:'Edit',name:'Memo',value:'原生控件测试 beta19'}})
     assert.equal(verified.dispatched,true,verified.message)
     assert.equal(verified.verification.verified,true,verified.message)
+    const field={role:'Edit',name:'Memo'}
+    const originalSend=scope.send
+    let trips=0
+    scope.send=action=>{trips++;return originalSend(action)}
+    const located=await call('setValue',{...otherTarget,locator:{...field,value:'原生控件测试 beta19',stableMs:150},
+      value:'原生控件测试 locator',verify:{...field,value:'原生控件测试 locator'}})
+    assert.equal(located.state,'ok',located.message)
+    assert.ok(located.location.verified && located.location.polls>=2)
+    assert.equal(located.verification.verified,true)
+    assert.equal(located.dispatched,true)
+    assert.equal(located.snapshotId,undefined)
+    assert.equal(located.tree,undefined)
+    assert.equal(trips,1)
+    const beforePoints=points.length
+    const missing=await call('setValue',{...otherTarget,locator:{...field,name:'missing',timeoutMs:600},value:'never'})
+    assert.equal(missing.executed,false,missing.message)
+    assert.equal(missing.location.reason,'wait_timeout',missing.message)
+    assert.equal(points.length,beforePoints)
+    assert.equal(trips,2)
+    scope.send=originalSend
     const quiet=await call('waitForIdle',{...otherTarget,stableMs:200})
     assert.equal(quiet.verified,true,quiet.message)
     assert.ok(quiet.polls>=2)
     const button=await call('waitForElement',{...otherTarget,role:'Button',name:'Count'})
     assert.equal(button.verified,true,button.message)
-    const failed=await call('invoke',{...otherTarget,snapshotId:button.snapshotId,elementId:button.elementId,
+    const failed=await call('invoke',{...otherTarget,locator:{role:'Button',name:'Count'},
       verify:{text:'Not on this form',timeoutMs:700}})
+    assert.equal(failed.location.verified,true,failed.message)
     assert.equal(failed.dispatched,true,failed.message)
+    await assert.rejects(call('invoke',{...otherTarget,snapshotId:button.snapshotId,elementId:button.elementId}),/快照/)
     assert.equal(failed.verification.reason,'wait_timeout',failed.message)
     assert.equal(points.filter(p=>p.method==='invoke').length,2)
     assert.equal((await call('waitForText',{...otherTarget,text:'Invoked'})).verified,true)
@@ -955,6 +979,15 @@ test('paired native AX keeps element IDs through screenshots, advertises actions
     const again=await call('mouseMove',{snapshotId:second.snapshotId,x:30,y:45})
     assert.equal(again.dispatched,true,again.message)
     assert.equal(again.systemPointerMoved,false)
+    // A failed postcondition must not trigger a second native button press.
+    await messages('arm')
+    const once=await call('click',{locator:{role:'Button',name:'Count'},verify:{text:'will not appear',timeoutMs:650}})
+    assert.equal(once.location?.verified,true,once.message)
+    assert.equal(once.reason,'verification_failed',once.message)
+    assert.equal(once.dispatched,true)
+    assert.equal(once.verification.reason,'wait_timeout')
+    assert.match(await messages('messages'),/^\d+,1,1,Invoked,(True|False)$/)
+    assert.deepEqual(asked,['rustdesk-cua-app-access'])
     if (process.env.VM_TEST_SCROLL==='1') {
       assert.equal(await messages('wheel'),'active')
       wheel=true

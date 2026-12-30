@@ -335,7 +335,8 @@ test('real DSH Node REPL keeps variables, objects, AX and screenshot handles acr
       if (action.method==='waitForWindow') return {state:'ok',window:{windowId,title:'Save'},observations:[],...verified}
       if (action.method==='waitForElement') return {state:'ok',snapshotId,elementId:'1/2',...verified,
         observations:[{appId,windowId,treeId:snapshotId,treeMs:30000}]}
-      return {state:'ok',...verified,observations:[],...(action.verify && {dispatched:true,verification:verified})}
+      return {state:'ok',...verified,observations:[],...(action.locator && {location:verified}),
+        ...(action.verify && {dispatched:true,verification:verified})}
     }
     const ready=await run(`
       const dialog=await app.waitForWindow({title:"Save"})
@@ -357,6 +358,29 @@ test('real DSH Node REPL keeps variables, objects, AX and screenshot handles acr
     assert.equal(waited[2].snapshotId,snapshotId)
     assert.equal(waited[2].elementId,'1/2')
     assert.equal(waited[2].verify.text,'Saved')
+    const located=await run(`
+      const filter={role:'Edit',name:'Memo'}
+      const memo=dialog.locator(filter)
+      filter.name='unrelated'
+      const receipt=await memo.setValue('one',{verify:{role:'Edit',name:'Memo',value:'one'}})
+      ;[receipt.location.verified,receipt.verification.verified]
+    `)
+    assert.deepEqual(located.value,[true,true],located.message)
+    assert.equal(located.actions.length,1)
+    assert.deepEqual(located.actions[0].location,verified)
+    assert.equal(waited[7].locator.name,'Memo')
+    assert.equal(waited[7].snapshotId,undefined)
+    const again=await run(`
+      await memo.selectText('one')
+      await memo.performAction('Value.SetValue','two')
+      const saveButton=dialog.locator({role:'Button',name:'OK'})
+      await saveButton.click({modifiers:['ctrl']})
+      await saveButton.invoke()
+    `)
+    assert.equal(again.state,'ok',again.message)
+    assert.deepEqual(waited.slice(8).map(a=>a.method),['selectText','performAction','click','invoke'])
+    assert.ok(waited.slice(8).every(a=>a.windowId===windowId && a.locator && !a.snapshotId))
+    assert.deepEqual(waited[10].modifiers,['ctrl'])
     base.dispatch=async action=>action.method==='getCapabilities'?{state:'ok',methods:['getApps']}:
       action.method==='getApps'?{state:'ok',apps:[{name:'Legacy',appId}]}:reply(action)
     const fallback=await run('const oldState=await cua.getState(); oldState.apps[0].displayName')

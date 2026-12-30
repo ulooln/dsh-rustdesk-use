@@ -100,6 +100,10 @@ test('smart waits distinguish JSON quoted values, transient matches, metadata an
   assert.equal((await localWait('waitForText',{text:'quoted'},[row])).verified,true)
   assert.equal((await localWait('waitForText',{text:'private'},[row])).reason,'wait_timeout')
   assert.equal((await localWait('waitForElement',{role:'Edit'},[row+'\n'+row])).reason,'wait_ambiguous')
+  const {locator}=computerAction({method:'invoke',...target,locator:{role:'Button',name:'Save'}})
+  const button='- [1] Button "Save"'
+  assert.equal((await localWait('waitForElement',locator,['- [1] Button disabled "Save"',button])).polls,2)
+  assert.equal((await localWait('waitForElement',locator,[button+'\n- [2] Button "Save"'])).reason,'wait_ambiguous')
   const gone={role:'Edit'}
   for (const missing of [{truncated:true},{hasUnreadableElements:true}]) {
     const partial={treeData:Buffer.from(busy),...missing}
@@ -143,6 +147,71 @@ test('a failed or interrupted verification preserves dispatch and never retries 
   assert.equal(failed.executed,undefined)
   assert.doesNotMatch(JSON.stringify(failed),/private/)
   assert.equal(reads,1)
+})
+
+test('locators are bounded, revalidated on the helper and cannot overwrite a target or mix input paths',()=>{
+  const locator={role:'Edit',automationId:'field',value:'old'}
+  const params={...target,method:'setValue',locator,value:'new',verify:{role:'Edit',automationId:'field',value:'new'}}
+  for (const invalid of [null,[],{},'field',{enabled:true},{name:'ok',enabled:false},{role:'Edit',gone:false},
+    {...locator,elementId:'4'},{...locator,appId},{...locator,timeoutMs:30001},{...locator,intervalMs:10},
+    {...locator,verify:{text:'wrong'}},{...locator,method:'click'}])
+    assert.throws(()=>computerAction({...params,locator:invalid}))
+  for (const invalid of [{snapshotId:randomUUID()},{elementId:'4'},{x:1,y:2},{text:'wrong'},
+    {method:'getApps'},{method:'waitForElement'},{method:'click',x:10,y:15,value:undefined},
+    {method:'click',elementId:'4',value:undefined},{method:'click',normalized:false,value:undefined},
+    {method:'invoke',value:undefined,useSystemInput:true}])
+    assert.throws(()=>computerAction({...params,...invalid}))
+  const matched=computerAction(params)
+  assert.equal(matched.locator.enabled,true)
+  assert.equal(matched.locator.timeoutMs,5000)
+  assert.equal(matched.locator.value,'old')
+  assert.equal(matched.value,'new')
+  assert.equal(matched.verify.value,'new')
+  for(const action of [matched,{method:'click',count:2,modifiers:['ctrl']},{method:'invoke'},
+    {method:'selectText',text:'a',prefix:'1'},{method:'performAction',action:'Toggle.Toggle'}]){
+    const sent=computerAction({...target,locator,...action})
+    assert.deepEqual(computerAction(sent),sent)
+    assert.equal(sent.elementId,undefined)
+    assert.equal(sent.snapshotId,undefined)
+  }
+})
+
+test('locator dispatch gates old helpers, uses one request, preserves system input checks and validates receipts',async()=>{
+  const {call,scope,discover,calls,prompts}=harness()
+  scope.desktop.machine={computerProtocol:3,observationProtocol:1,performanceProtocol:1,inputProtocol:1,
+    elementProtocol:1,waitProtocol:1,windowMessageProtocol:1}
+  const locator={role:'Button',name:'Save'}
+  assert.equal((await call('invoke',{locator})).reason,'helper_update_required')
+  assert.equal(calls.length,0)
+  assert.equal(prompts.length,0)
+  scope.desktop.machine.locatorProtocol=1
+  await assert.rejects(call('invoke',{locator}),/getApps/)
+  await discover()
+  const location={verified:true,polls:2,elapsedMs:252},verification={verified:true,polls:1,elapsedMs:15}
+  const actions=[]
+  scope.send=async a=>{
+    actions.push(a)
+    return {meta:{state:'ok',method:a.method,appId,windowId,location,verification,
+      inputDelivery:a.useSystemInput?'system':'window-message',dispatched:true}}
+  }
+  const result=await call('click',{locator,verify:{text:'Saved'}})
+  assert.deepEqual(result.location,location)
+  assert.deepEqual(result.verification,verification)
+  assert.equal(result.dispatched,true)
+  assert.equal(actions.length,1)
+  assert.equal(actions[0].locator.name,'Save')
+  assert.ok(actions[0].treeOwner && actions[0].treeOwner===actions[0].clientOwner)
+  assert.equal(actions[0].elementId,undefined)
+  assert.equal(prompts.length,1)
+  await call('click',{locator,useSystemInput:true})
+  assert.deepEqual(prompts.map(p=>p.id),[appQuestion,inputQuestion])
+  scope.send=async()=>({meta:{state:'ok',method:'invoke',appId,windowId,dispatched:true}})
+  await assert.rejects(call('invoke',{locator}),/回执/)
+  scope.send=async()=>({meta:{state:'error',reason:'wait_ambiguous',executed:false,
+    location:{verified:false,polls:1,elapsedMs:12,reason:'wait_ambiguous'}}})
+  const ambiguous=await call('invoke',{locator})
+  assert.equal(ambiguous.executed,false)
+  assert.equal(ambiguous.location.reason,'wait_ambiguous')
 })
 
 test('smart wait protocol gates dispatch and binds exact window, caller, snapshot, and verification receipts',async()=>{

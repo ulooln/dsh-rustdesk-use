@@ -157,6 +157,7 @@ export const inputGap = Object.freeze({
 })
 export const maxClickHoldMs = 5000
 export const waitMethods = ['waitForWindow','waitForElement','waitForElementGone','waitForText','waitForIdle','waitForChange']
+export const locatorMethods = ['click','invoke','setValue','selectText','performAction']
 export const verifiableMethods = ['click','invoke','setValue','selectText','performAction','pressKey','typeText','paste','drag','scroll']
 export const computerMethods = [...basicComputerMethods,...accessibilityMethods,...appMethods,...nativeInputMethods,...waitMethods]
 export const maxTreeBytes = 256*1024
@@ -168,7 +169,7 @@ export const nativeGesture = action => action.modifiers!==undefined ||
   (action.method==='drag' && action.button!==undefined) || action.deltaLinesX!==undefined
 const pointerFields = {
   mouseMove:['elementId'],
-  click:['elementId','button','mouseButton','count','clickCount','modifiers','holdMs'],
+  click:['elementId','locator','button','mouseButton','count','clickCount','modifiers','holdMs'],
   drag:['toX','toY','button','mouseButton','modifiers'],
   scroll:['lines','deltaLinesX','deltaLinesY']
 }
@@ -249,7 +250,8 @@ function nativeValue(value,depth=0) {
 
 const actionPattern=/^[A-Za-z][A-Za-z0-9_]{0,63}\.[A-Za-z][A-Za-z0-9_]{0,63}$/
 export const actionQuery = method=>method==='listActions' || method==='getActionSchema'
-export const elementPointer = a=>a.elementId!==undefined && (a.method==='mouseMove' || a.method==='click')
+export const elementPointer = a=>(a.method==='click' && a.locator!==undefined) ||
+  (a.elementId!==undefined && (a.method==='mouseMove' || a.method==='click'))
 export const treeRequest = a=>accessibilityMethods.includes(a.method) || elementPointer(a)
 export function validHover(result,system) {
   return ['window-message','accessibility','system-pointer'].includes(result.hoverRoute) &&
@@ -427,6 +429,16 @@ export function computerAction(args) {
   function need(ok, name) { if (!ok) throw new Error('Computer Use 参数无效或缺少 ' + name) }
   need(computerMethods.includes(method),'method')
   const action = {method}
+  if (args.locator!==undefined) {
+    const locator=args.locator
+    need(locatorMethods.includes(method) && locator && typeof locator==='object' && !Array.isArray(locator),'locator')
+    need(locator.gone===undefined && (locator.enabled===undefined || locator.enabled===true),'locator.enabled / gone')
+    const extra={click:[...pointerFields.click,'useSystemInput'],invoke:[],setValue:['value'],
+      selectText:['text','prefix','suffix','selectionType'],performAction:['action','argument']}[method]
+    const allowed=['method','appId','windowId','locator','verify',...extra]
+    for (const k of Object.keys(args)) need(args[k]===undefined || (k!=='elementId' && allowed.includes(k)),'locator / '+k)
+    action.locator={...waitOptions(locator,'waitForElement',need,true),enabled:true}
+  }
   if (args.verify!==undefined) {
     const v=args.verify
     need(verifiableMethods.includes(method) && v && typeof v==='object' && !Array.isArray(v),'verify')
@@ -527,8 +539,10 @@ export function computerAction(args) {
     return action
   }
   if (elementMethods.includes(method) || elementPointer(args)) {
-    token('snapshotId',/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/)
-    token('elementId',/^[^\s\x00-\x1f\x7f\[\]]{1,1024}$/u)
+    if (!action.locator) {
+      token('snapshotId',/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/)
+      token('elementId',/^[^\s\x00-\x1f\x7f\[\]]{1,1024}$/u)
+    }
     if (method==='performAction') token('action',actionPattern)
     if (method==='setValue' || (method==='performAction' && args.argument!==undefined)) {
       const key=method==='setValue'?'value':'argument'

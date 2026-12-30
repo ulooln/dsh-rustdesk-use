@@ -4,7 +4,7 @@
 
 [English](README.en.md) · [部署与排错](docs/setup.md) · [Windows 助手](docs/windows.md) · [Computer Use](docs/computer-use.md) · [文件传输](docs/files.md) · [更新记录](CHANGELOG.md)
 
-**0.2.4-beta.2 测试版 · dev**　[稳定版 main](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [最新正式版下载](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4-beta.3 测试版 · dev**　[稳定版 main](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [最新正式版下载](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
 
 在 Linux 的 DeepSeek Harness 工作区里，用真实的 Windows 主机或虚拟机构建软件、运行测试、操作窗口并取回结果。RustDesk 提供 TCP 隧道，OpenSSH 核验主机与账户。需要界面测试时，再配对桌面助手。
 
@@ -32,8 +32,8 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ```
 
 - **从源码升级**。进入原安装目录，在 `dev` 分支执行 `git pull --ff-only`，再运行上面的版本检查。保留源码目录。
-- **从本地 TGZ 安装**。在包所在目录运行 `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.2.tgz"`。[构建和核验安装包](docs/releasing.md)
-- **确认已加载**。本版应显示 `0.2.4-beta.2`。重启对应的 DSH Web 服务并强制刷新网页，在左侧栏 **自动化任务** 下打开 **RustDesk 连接**。[找不到入口](docs/setup.md#检查侧栏入口)
+- **从本地 TGZ 安装**。在包所在目录运行 `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.3.tgz"`。[构建和核验安装包](docs/releasing.md)
+- **确认已加载**。本版应显示 `0.2.4-beta.3`。重启对应的 DSH Web 服务并强制刷新网页，在左侧栏 **自动化任务** 下打开 **RustDesk 连接**。[找不到入口](docs/setup.md#检查侧栏入口)
 
 通过 DSH 的 GitHub 安装入口使用测试版时，填写 `github:ulooln/dsh-rustdesk-use#dev`。默认分支 `main` 只发布稳定版。已安装的插件不会因创建分支而自动切换。
 
@@ -70,12 +70,12 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 ```js
 const win = await app.waitForWindow({title: "设置"})
-const save = await win.waitForElement({role: "Button", name: "保存", enabled: true})
+const save = win.locator({role: "Button", name: "保存"})
 const result = await save.invoke({verify: {text: "保存成功", timeoutMs: 8000}})
 inspect(result.verification)
 ```
 
-最后一步只发送一次操作请求。Windows 助手在目标窗口检查结果，验证超时也不会自动再次点击。`dispatched: true` 表示已经派发，`verification.verified` 表示是否观察到预期条件。应用和系统键鼠分别授权。窗口消息默认不请求焦点，系统输入需要显式指定 `useSystemInput: true`。
+`smartWait.locator` 包含 `invoke` 时，Windows 助手在一次请求中定位唯一可用控件、执行并检查结果。[按条件定位并操作](docs/computer-use.md#按条件定位并操作)支持重复使用定位条件，验证超时也不会自动再次点击。`dispatched: true` 表示已经派发，`verification.verified` 表示是否观察到预期条件。应用和系统键鼠分别授权。窗口消息默认不请求焦点，系统输入需要显式指定 `useSystemInput: true`。
 
 [完整操作示例](docs/computer-use.md) · [智能等待和结果验证](docs/computer-use.md#智能等待和结果验证)
 

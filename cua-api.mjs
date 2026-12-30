@@ -64,6 +64,24 @@ export function installCua() {
     const lastTree=()=>!observations?legacyTree:Date.now()<view()?.treeUntil?view().tree:undefined
     const lastScreenshot=()=>Date.now()<view()?.shotUntil?view().shot:undefined
     const element = (method,elementId,params) => call(method,{...params,elementId,snapshotId:lastTree()?.snapshotId})
+    function elementActions(target,use) {
+      return Object.defineProperties(target,{
+        click:{value:options=>use('click',options)},
+        invoke:{value:options=>use('invoke',options)},
+        setValue:{value:(value,options)=>use('setValue',{...options,value})},
+        selectText:{value:(text,options)=>use('selectText',{...options,text})},
+        performAction:{value:(action,argument,options)=>use('performAction',{...options,action,argument})}
+      })
+    }
+    function locator(selector) {
+      if (!selector || typeof selector!=='object' || Array.isArray(selector))
+        throw new Error('locator 需要控件条件对象。')
+      const condition=Object.freeze({...selector})
+      return Object.freeze(elementActions({},(method,options)=>{
+        if (options?.locator!==undefined) throw new Error('请勿覆盖 locator 条件。')
+        return call(method,{...options,locator:condition})
+      }))
+    }
     async function waitForElement(selector) {
       const result=await call('waitForElement',selector)
       const {elementId,snapshotId}=result
@@ -74,13 +92,7 @@ export function installCua() {
           throw new Error('控件快照已变化，请重新等待或读取控件树。')
         return call(method,{...params,elementId,snapshotId})
       }
-      return Object.defineProperties(result,{
-        click:{value:options=>use('click',options)},
-        invoke:{value:options=>use('invoke',options)},
-        setValue:{value:(value,options)=>use('setValue',{...options,value})},
-        selectText:{value:(text,options)=>use('selectText',{...options,text})},
-        performAction:{value:(action,argument,options)=>use('performAction',{...options,action,argument})}
-      })
+      return elementActions(result,use)
     }
     function pointer(method,p,options,params) {
       if (options!==undefined && (!options || typeof options!=='object' || Array.isArray(options)))
@@ -103,7 +115,7 @@ export function installCua() {
       get onCurrentSpace(){return info()?.onCurrentSpace??null},
       show:async()=>shown(await call('show')),
       activate:()=>call('activate'),
-      waitForElement,
+      waitForElement,locator,
       waitForElementGone:selector=>call('waitForElementGone',selector),
       waitForText:(text,options)=>call('waitForText',{...options,text}),
       waitForChange:options=>call('waitForChange',options),

@@ -173,6 +173,8 @@ Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目�
 
 ## 验证智能等待和结果验证
 
+检查 `smartWait.locator` 是否包含目标操作。用 `win.locator({role:"Edit",name:"Memo"})` 在 WinForms 测试窗口赋值并验证，确保多次采样共用一条桌面请求。确认控件不存在或匹配不唯一时没有输入。在按钮测试中故意使用无法满足的后置条件，核对仅收到一次按下和一次抬起。旧助手应在发送前返回 `helper_update_required`。
+
 1. 运行 `node --test test/computer-use.test.mjs test/cua-program.test.mjs`，核对条件校验、重名、内容转义、不完整控件树、超时、取消、旧助手拦截和过期快照。
 2. 设置 `VM_TEST_NATIVE_CUA` 指向校验通过的 Windows CUA 0.3.0-rc.5，运行 `node --test --test-name-pattern="one paired request|paired Windows CUA restores" test/desktop.test.mjs`。前者模拟多轮窗口查询和锁屏，后者在专用 WinForms 窗口验证真实控件赋值和按钮派发。
 3. 在远程测试机按[操作示例](computer-use.md#智能等待和结果验证)测试延迟出现的控件。核对多次轮询只有一条桌面请求。改用不会出现的验证文字，核对 `dispatched:true`、`verification.verified:false` 和目标控件的触发次数。

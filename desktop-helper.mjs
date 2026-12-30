@@ -1688,10 +1688,10 @@ function windowSession(computer,signal,animation,locations,inputs,activity,check
   signal.addEventListener('abort',clear,{once:true})
   async function run(args,owner,treeOwner,inputOwner,multi) {
     const action = computerAction(args)
-    const {verify}=action
+    const {verify,locator}=action
     delete action.verify
     const waiting=waitMethods.includes(action.method)
-    if ((waiting || verify) && !multi) throw Error('等待和验证需要新版多窗口协议，请升级插件和桌面助手。')
+    if ((waiting || verify || locator) && !multi) throw Error('定位、等待和验证需要新版多窗口协议，请升级插件和桌面助手。')
     const {method,appId,windowId} = action
     const client=runtimes.get(signal)?.owner
     const accessibility=treeRequest(action)
@@ -1741,6 +1741,28 @@ function windowSession(computer,signal,animation,locations,inputs,activity,check
       if (caps.native?.accessibility!==true || !caps.methods?.includes(verifyMethod(verify)))
         result={state:'blocked',reason:'verification_unavailable',executed:false,message:'原生辅助功能不可用，未派发需验证的动作。'}
     }
+    // Keep retries confined to observation. Resolve a fresh snapshot in this
+    // caller's AX session and dispatch through the ordinary input gates once.
+    let location
+    if (!result && locator) {
+      const condition={method:'waitForElement',...locator}
+      result=await inputs.dispatch({...condition,appId,windowId},inputOwner,owner)
+      if (!result) {
+        const found=await wait(condition)
+        const {polls,elapsedMs,verified,reason}=found
+        location={polls,elapsedMs,verified,...(reason && {reason})}
+        if (found.state!=='ok') result={...found,executed:false}
+        else {
+          result=await checkDesktop()
+          signal.throwIfAborted()
+          if (!result) {
+            delete action.locator
+            action.elementId=found.elementId
+            action.snapshotId=found.snapshotId
+          }
+        }
+      }
+    }
     if (!result && waiting) {
       result=await inputs.dispatch(action,inputOwner,owner) ?? await wait(action)
       if (method!=='waitForElement') await trees.clear()
@@ -1749,9 +1771,10 @@ function windowSession(computer,signal,animation,locations,inputs,activity,check
         (accessibility ? await trees.run(action,treeOwner) : await computer(action,signal,locations,catalog)))
       if (verify) {
         result=await verifyDesktopResult(result,verify,wait,signal)
-        await trees.clear()
       }
+      if (verify || locator) await trees.clear()
     }
+    if (location) result={...result,location}
     signal.throwIfAborted()
     const notices={...(result.recentActivity && {recentActivity:result.recentActivity}),
       ...(result.activityUnavailable && {activityUnavailable:true})}
@@ -1878,7 +1901,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
             cueProtocol:1,computerProtocol:3,performanceProtocol:1,observationProtocol:1,objectProtocol:1,pointerProtocol:1,elementProtocol:1,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
-            computerUse:true,waitProtocol:1,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
+            computerUse:true,waitProtocol:1,locatorProtocol:1,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
         }
