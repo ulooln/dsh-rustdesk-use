@@ -156,8 +156,65 @@ export function zipTrailer(count, start, size) {
   )
 }
 
+// Use the same canonical order for the snapshot taken while packing and
+// for rechecking a tree on a later connection. Never follow a link.
+async function children(p) {
+  const names = (await fs.readdir(p, { encoding: 'buffer' })).map((b) => component(utf8.decode(b))).sort()
+  requireZip(new Set(names.map((n) => n.toLowerCase())).size === names.length, 'NAME')
+  return names
+}
+function member(hash, relative, dir, size) {
+  if (relative || dir) hash.update(JSON.stringify([relative, dir, size]) + '\n')
+}
+
+// Hash on the machine holding the file. Do not send the already copied
+// prefix back through the tunnel. A staged file must have a single link.
+async function proof(job, step) {
+  const sum = createHash('sha256')
+  let bytes = 0,
+    entries = 0,
+    prefix
+  async function visit(p, relative, depth) {
+    requireZip(depth <= 512, 'LIMIT')
+    const before = await regular(p)
+    const dir = before.isDirectory()
+    if (job.staged && !dir) requireZip(before.nlink === 1, 'LINK')
+    member(sum, relative, dir, dir ? 0 : before.size)
+    await step(entries, bytes, bytes, 'resuming')
+    if (dir) {
+      for (const name of await children(p)) await visit(path.join(p, name), relative + '/' + name, depth + 1)
+    } else {
+      const input = await fs.open(p, readonly)
+      try {
+        changed(before, await input.stat())
+        for (let at = 0; at < before.size; ) {
+          const data = await read(input, at, Math.min(block, before.size - at))
+          if (!relative && job.prefix != null && job.prefix >= at && job.prefix <= at + data.length)
+            prefix = sum
+              .copy()
+              .update(data.subarray(0, job.prefix - at))
+              .digest('hex')
+          sum.update(data)
+          at += data.length
+          bytes += data.length
+          await step(entries, bytes, bytes, 'resuming')
+        }
+        changed(before, await input.stat())
+      } finally {
+        await input.close()
+      }
+    }
+    entries++
+    changed(before, await regular(p))
+  }
+  await visit(job.source, '', 0)
+  if (job.prefix === 0) prefix = createHash('sha256').digest('hex')
+  return { entries, bytes, hash: sum.digest('hex'), prefix }
+}
+
 async function pack(job, step) {
   const { source, output } = job
+  const sourceHash = createHash('sha256')
   const zip = await fs.open(output, 'wx', 0o600)
   let offset = 0,
     entries = 0,
@@ -168,11 +225,12 @@ async function pack(job, step) {
     await write(zip, b, offset)
     offset += b.length
   }
-  async function visit(p, key, depth) {
+  async function visit(p, key, depth, relative = '') {
     requireZip(depth <= 512 && entries < maxEntries, 'LIMIT')
     await step(entries, bytes, offset)
     const before = await regular(p),
       dir = before.isDirectory()
+    member(sourceHash, relative, dir, dir ? 0 : before.size)
     const dt = before.mtime
     const f = {
       dir,
@@ -194,6 +252,7 @@ async function pack(job, step) {
         changed(before, await file.stat())
         if (f.size <= block) {
           const data = await read(file, 0, f.size)
+          sourceHash.update(data)
           f.crc = crc32(data)
           const z = f.size > 32 && !precompressed.test(key) ? deflateRawSync(data, { level: 1 }) : data
           f.method = z.length < f.size ? 8 : 0
@@ -207,6 +266,7 @@ async function pack(job, step) {
           async function* input() {
             for (let at = 0; at < f.size; at += block) {
               const data = await read(file, at, Math.min(block, f.size - at))
+              sourceHash.update(data)
               f.crc = crc32(data, f.crc)
               bytes += data.length
               await step(entries, bytes, offset)
@@ -234,13 +294,8 @@ async function pack(job, step) {
     records.push(record)
     entries++
     if (dir) {
-      const names = new Set()
-      for await (const entry of await fs.opendir(p, { encoding: 'buffer', bufferSize: 128 })) {
-        const name = component(utf8.decode(entry.name))
-        requireZip(!names.has(name.toLowerCase()), 'NAME')
-        names.add(name.toLowerCase())
-        await visit(path.join(p, name), key + '/' + name, depth + 1)
-      }
+      for (const name of await children(p))
+        await visit(path.join(p, name), key + '/' + name, depth + 1, relative + '/' + name)
     }
     changed(before, await regular(p))
   }
@@ -253,7 +308,8 @@ async function pack(job, step) {
     }
     await put(zipTrailer(entries, start, centralSize))
     await zip.close()
-    return { entries, bytes, size: offset, start }
+    const { hash: zipHash } = await proof({ source: output, staged: true }, () => step(entries, bytes, offset))
+    return { entries, bytes, size: offset, start, sourceHash: sourceHash.digest('hex'), zipHash }
   } catch (e) {
     await zip.close().catch(() => {})
     await fs.unlink(output).catch(() => {})
@@ -384,6 +440,7 @@ async function unpack(job, step) {
 
 export async function zipWorker(job, step = async () => {}) {
   await safeParent(job.source)
+  if (job.op === 'proof') return proof(job, step)
   await safeParent(job.output)
   requireZip(/^\.dsh-[0-9a-f-]{36}\.part$/.test(path.basename(job.output)), 'PATH')
   requireZip(job.source !== job.output && !job.output.startsWith(job.source + path.sep), 'PATH')

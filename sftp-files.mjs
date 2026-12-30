@@ -23,6 +23,7 @@ const INIT = 1,
   NAME = 104,
   ATTRS = 105
 const error = (message, code = 'SFTP') => Object.assign(new Error('SFTP · ' + message), { code })
+const interrupted = (message) => Object.assign(error(message), { retryable: true })
 const invalid = () => error('响应格式无效。')
 const u32 = (v) => {
   const b = Buffer.alloc(4)
@@ -115,8 +116,9 @@ function transport(child, signal, timeout, onClose) {
     onClose()
   }
   function lost() {
+    const refused = /subsystem request failed|verification failed|Permission denied|HAS CHANGED/i.test(diagnostic)
     stop(
-      error(
+      (refused ? error : interrupted)(
         /subsystem request failed/i.test(diagnostic)
           ? 'Windows 未启用 SFTP 子系统。'
           : /verification failed|Permission denied|HAS CHANGED/i.test(diagnostic)
@@ -165,7 +167,7 @@ function transport(child, signal, timeout, onClose) {
     const id = op === INIT ? 0 : ++seq
     const data = Buffer.concat([Buffer.from([op]), u32(op === INIT ? 3 : id), ...args])
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => stop(error('等待服务器回执超时，操作结果请刷新核对。')), timeout)
+      const timer = setTimeout(() => stop(interrupted('等待服务器回执超时，操作结果请刷新核对。')), timeout)
       pending.set(id, { resolve, reject, expected, timer })
       child.stdin.write(Buffer.concat([u32(data.length), data]))
     })
@@ -240,7 +242,8 @@ export function sftpFiles(target, signal, { launch, timeout = 45000, encodePath 
       // Handles are bound to one connection. A failed write is never replayed
       // on a new ssh process, even if the next directory refresh reconnects.
       const req = await socket()
-      const h = token(await req(OPEN, HANDLE, key(p), u32(write ? 2 | 8 | 32 : 1), u32(0)))
+      // Resumed writes use explicit 64-bit offsets, never APPEND, TRUNC or CREATE.
+      const h = token(await req(OPEN, HANDLE, key(p), u32(write === 'resume' ? 2 : write ? 2 | 8 | 32 : 1), u32(0)))
       return {
         async read(offset, n) {
           const chunks = []

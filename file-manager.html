@@ -2114,6 +2114,9 @@
         const captions = {
           queued: '排队中',
           preparing: '准备中',
+          waiting: '待续传',
+          retrying: '连接中断，正在重试',
+          resuming: '校验断点',
           packing: '压缩中',
           checking: '校验中',
           extracting: '解压中',
@@ -2139,7 +2142,9 @@
               : busy.length
                 ? busy.length + ' 项待完成'
                 : live.length
-                  ? '已暂停'
+                  ? live.some((j) => j.state === 'waiting')
+                    ? '有任务待续传'
+                    : '已暂停'
                   : jobs.some((j) => j.state === 'failed')
                     ? '有传输失败'
                     : jobs.length
@@ -2174,10 +2179,20 @@
                   total = extracting ? j.rawBytes : j.total;
                 const pct = Math.min(100, Math.floor((100 * (done || 0)) / (total || 1)));
                 const known = checking || extracting || j.state === 'running';
-                const phase = streaming ? '边传边统计' : captions[j.state] || '';
-                const unknown = packing || streaming || (extracting && !total);
-                const progress =
-                  j.error || j.partial
+                const resuming = j.state === 'resuming',
+                  waiting = j.state === 'waiting';
+                const phase = streaming
+                  ? '边传边统计'
+                  : j.state === 'retrying'
+                    ? '重试 ' + j.retry + '/2'
+                    : captions[j.state] || '';
+                const unknown = packing || streaming || resuming || (extracting && !total);
+                const progress = waiting
+                  ? '<button class="plainBlue" data-act="reason">' +
+                    ico('info', 15) +
+                    (j.discard ? '待清理' : j.notice ? '续传详情' : '待续传') +
+                    '</button>'
+                  : j.error || j.partial
                     ? '<button data-act="reason" class="warning" style="color:var(--red);justify-self:start">' +
                       ico('info', 16) +
                       (j.state === 'done' ? '完成 · 有残留' : captions[j.state]) +
@@ -2199,26 +2214,31 @@
                               pct +
                               '%</span></span>'
                             : '<span class="sub">' + phase + '</span>';
-                const detail =
-                  j.state === 'done' && j.archive
-                    ? sizes(j.rawBytes) + ' → ' + sizes(j.packedBytes) + ' ZIP'
-                    : packing || streaming || extracting
-                      ? (j.processed || 0).toLocaleString() + ' 项 · ' + sizes((packing ? j.rawBytes : done) || 0)
-                      : j.done
-                        ? sizes(j.bytes)
-                        : known
-                          ? '<span>' +
-                            sizes(done || 0) +
-                            '<span class="tot"> / ' +
-                            sizes(total || 0) +
-                            '</span></span>' +
-                            (j.speed && !checking && !extracting ? '<b>' + sizes(j.speed) + '/s</b>' : '')
-                          : '';
+                const detail = resuming
+                  ? '已核对 ' + sizes(j.checkedBytes || 0)
+                  : waiting
+                    ? '已传 ' + sizes(j.bytes) + (j.total ? ' / ' + sizes(j.total) : '')
+                    : j.state === 'done' && j.reused
+                      ? '续传完成 · 复用 ' + sizes(j.reused)
+                      : j.state === 'done' && j.archive
+                        ? sizes(j.rawBytes) + ' → ' + sizes(j.packedBytes) + ' ZIP'
+                        : packing || streaming || extracting
+                          ? (j.processed || 0).toLocaleString() + ' 项 · ' + sizes((packing ? j.rawBytes : done) || 0)
+                          : j.done
+                            ? sizes(j.bytes)
+                            : known
+                              ? '<span>' +
+                                sizes(done || 0) +
+                                '<span class="tot"> / ' +
+                                sizes(total || 0) +
+                                '</span></span>' +
+                                (j.speed && !checking && !extracting ? '<b>' + sizes(j.speed) + '/s</b>' : '')
+                              : '';
                 return (
                   '<div class="job" id="j' +
                   j.id +
                   '" title="' +
-                  esc(title) +
+                  esc(title + (j.reusedZip ? ' · 已复用 ZIP' : '') + (j.reused ? ' · 已复用 ' + sizes(j.reused) : '')) +
                   '"><span class="fn">' +
                   fileIcon(j) +
                   '<span class="trunc">' +
@@ -2242,8 +2262,12 @@
                   '<span class="flex jtools">' +
                   (j.done
                     ? btn('locate', 'locate', '打开目标文件夹')
-                    : btn('pause', j.paused ? 'play' : 'pause', j.paused ? '继续' : '暂停', j.state === 'recycling') +
-                      btn('cancel', 'close', '取消传输', j.state === 'recycling')) +
+                    : btn(
+                        'pause',
+                        j.paused ? 'play' : 'pause',
+                        waiting ? '继续传输' : j.paused ? '继续' : '暂停',
+                        j.discard || j.state === 'recycling',
+                      ) + btn('cancel', 'close', j.discard ? '重试清理' : '取消并删除暂存文件', j.state === 'recycling')) +
                   '</span></div>'
                 );
               })
@@ -2296,7 +2320,32 @@
             return renderQueue();
           }
           if (id === 'reason' && job)
-            return question('传输详情', esc(job.name) + '<br>' + esc(job.error), '知道了', null, { cancel: '' });
+            return question(
+              '传输详情',
+              esc(job.name) +
+                '<br>' +
+                esc(job.error || job.notice || '点击右侧继续按钮，校验已有内容后续传。') +
+                (job.state === 'waiting'
+                  ? '<br>' +
+                    esc(names[job.from] + ' · ' + job.parent + ' → ' + names[job.to] + ' · ' + job.dst) +
+                    '<br>已传 ' +
+                    sizes(job.bytes) +
+                    (job.move ? '。这是移动任务，校验通过后原件将移入回收站。' : '')
+                  : ''),
+              '知道了',
+              null,
+              { cancel: '' },
+            );
+          if (id === 'cancel' && job)
+            return question(
+              '取消传输并清理暂存文件？',
+              esc(job.name) + '<br>将删除此任务的续传数据和临时压缩包，保留原件。',
+              '取消并清理',
+              () => {
+                call({ op: 'control', command: 'cancel', job: job.id }).then(showQueue).catch(showError);
+              },
+              { danger: true, cancel: '返回' },
+            );
           if (id === 'locate' && job) {
             const i = job.to;
             focusPane(i);

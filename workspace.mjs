@@ -710,7 +710,7 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
       }
       guard()
       if(action==='fileOpen')await checkTarget(link.target)
-      return panelRequest({...filePanelOptions,link,workspace,session,body,signal,guard})
+      return panelRequest({...filePanelOptions,home,link,workspace,session,body,signal,guard})
     }
     const result = {}
     if (action === 'save' || action === 'remove') {

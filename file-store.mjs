@@ -60,10 +60,22 @@ export const localFiles = {
   async open(p, write) {
     const h = await fs.open(
       p,
-      (write ? constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL : constants.O_RDONLY) |
-        (constants.O_NOFOLLOW || 0),
+      (write === 'resume'
+        ? constants.O_WRONLY
+        : write
+          ? constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL
+          : constants.O_RDONLY) | (constants.O_NOFOLLOW || 0),
       0o600,
     )
+    if (write === 'resume') {
+      try {
+        const stat = await h.stat()
+        if (!stat.isFile() || stat.nlink !== 1) fail('续传暂存文件类型异常。')
+      } catch (e) {
+        await h.close()
+        throw e
+      }
+    }
     return {
       async read(offset, n) {
         const b = Buffer.alloc(n)

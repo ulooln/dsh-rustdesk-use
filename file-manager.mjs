@@ -4,6 +4,7 @@ import path from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { archiveStep, temporary, windowsZip } from './file-archive.mjs'
+import { openJournal, newParts, partPaths, transferScope } from './file-resume.mjs'
 import { sftpFiles } from './sftp-files.mjs'
 import { fileStore, localFiles } from './file-store.mjs'
 
@@ -35,28 +36,88 @@ async function batch(items, fn) {
   if (error) throw error.reason
   return replies.map((x) => x.value)
 }
-async function stream(src, p, n, j, checkpoint, dst, tmp) {
-  const input = await src.io.open(p, false)
+const emptyDigest = () => createHash('sha256').digest('hex')
+const inconsistent = () => reject('续传校验不一致。请取消此任务，核对源文件后重新传输。')
+const retryable = (e) =>
+  e?.retryable ||
+  ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'ENETDOWN', 'ENETUNREACH', 'EHOSTUNREACH'].includes(e?.code)
+
+// Both endpoints hash locally. The transport carries only digests and the
+// remaining bytes, including when the Windows machine is the source.
+async function proof(store, source, j, checkpoint, staged = false, prefix) {
+  return archiveStep(
+    store,
+    { op: 'proof', source, staged, prefix, output: temporary(store, store.archiveDir || store.paths.dirname(source)) },
+    j,
+    checkpoint,
+  )
+}
+
+async function resumeOffset(src, p, n, dst, tmp, existing, key, j, checkpoint, fromSaved = false) {
+  const c = j.cursor?.key === key ? j.cursor : null
+  if (existing.dir || existing.size > n || (c && c.offset > existing.size)) inconsistent()
+  // Parallel writes can leave a hole in the final, unacknowledged window.
+  // Replay that window only after validating all preceding bytes.
+  let offset = existing.size
+  if (c && (fromSaved || offset - c.offset <= WINDOW * CHUNK)) offset = c.offset
+  const a = await proof(src, p, j, checkpoint, !!j.archive, offset)
+  const b = await proof(dst, tmp, j, checkpoint, true, offset)
+  // A process crash can leave several windows beyond the last durable
+  // checkpoint. If the speculative tail is torn, verify the checkpoint itself.
+  if (c && offset > c.offset && a.prefix !== b.prefix)
+    return resumeOffset(src, p, n, dst, tmp, existing, key, j, checkpoint, true)
+  if (
+    a.bytes !== n ||
+    b.bytes !== existing.size ||
+    a.prefix !== b.prefix ||
+    (c?.full && a.hash !== c.full) ||
+    (c?.prefix && c.offset === offset && a.prefix !== c.prefix) ||
+    (j.archive && j.kit.zipHash !== a.hash)
+  )
+    inconsistent()
+  return { offset, full: a.hash }
+}
+
+const fileKey = (j) =>
+  createHash('sha256')
+    .update(j.current || j.name)
+    .digest('hex')
+async function stream(src, p, n, j, checkpoint, dst, tmp, existing, stamp) {
   const hash = createHash('sha256')
+  const key = fileKey(j)
+  if (existing && j.cursor?.key === key && j.cursor.stamp !== stamp) inconsistent()
+  const resumed = existing ? await resumeOffset(src, p, n, dst, tmp, existing, key, j, checkpoint) : null
+  const start = resumed?.offset || 0
+  await checkpoint()
+  const input = await src.io.open(p, false)
   let output
   try {
     if (dst) {
-      output = await dst.io.open(tmp, true)
-      j.owned.push({ p: tmp, dir: false })
+      output = await dst.io.open(tmp, existing ? 'resume' : true)
+      const first = !j.hasData
+      j.hasData = true
+      j.cursor = { key, stamp, offset: start, ...(resumed ? { full: resumed.full } : { prefix: emptyDigest() }) }
+      j.bytes += start
+      j.reused += start
+      j.state = 'running'
+      if (first) await j.save()
     }
-    for (let at = 0; at < n; at += WINDOW * CHUNK) {
+    for (let at = start; at < n; at += WINDOW * CHUNK) {
       await checkpoint()
       const offsets = []
       for (let k = 0; k < WINDOW && at + CHUNK * k < n; k++) offsets.push(at + CHUNK * k)
       const data = await batch(offsets, (offset) => input.read(offset, Math.min(n - offset, CHUNK)))
-      if (j.move || j.archive) for (const bytes of data) hash.update(bytes)
-      if (output)
-        await batch(data, async (bytes, k) => {
-          await output.write(offsets[k], bytes)
-          j.bytes += bytes.length
-        })
+      if (!resumed) for (const bytes of data) hash.update(bytes)
+      if (output) {
+        await batch(data, (bytes, k) => output.write(offsets[k], bytes))
+        const end = Math.min(n, at + WINDOW * CHUNK)
+        j.bytes += end - at
+        j.cursor.offset = end
+        if (!resumed) j.cursor.prefix = hash.copy().digest('hex')
+        await j.save(false)
+      }
     }
-    return hash.digest('hex')
+    return resumed?.full || hash.digest('hex')
   } finally {
     try {
       await input.close()
@@ -66,74 +127,142 @@ async function stream(src, p, n, j, checkpoint, dst, tmp) {
   }
 }
 
-// The source walks its own disk once. The cross-host path always sees a
-// single regular file, even for a directory containing hundreds of thousands
-// of files. The user may also keep the standard ZIP on either endpoint.
-async function compressed(j, src, dst, source, final, checkpoint) {
-  const here = j.from === j.to
-  const base = here ? j.dst : src.archiveDir || j.parent
-  const packed = temporary(src, base)
-  const received = temporary(dst, j.dst)
-  const stage = temporary(dst, j.dst)
-  const restore = j.archive === 'unpack'
-  let owned = false,
-    unpacked = false
-  try {
-    const result = await archiveStep(src, { op: 'pack', source: source.p, output: packed }, j, checkpoint)
-    owned = true
-    j.entries = result.entries
-    j.rawBytes = result.bytes
-    j.packedBytes = j.total = result.size
-    await checkpoint()
-    const file = await src.stat(packed)
-    if (file.dir || file.size !== result.size) reject('源 ZIP 的长度已变化。')
-    await src.selected(j.parent, j.item)
-    if (here) {
-      await checkpoint()
-      await dst.move(packed, final, false)
-      owned = false
-      j.bytes = j.total
-    } else {
-      j.state = 'running'
-      const digest = await stream(src, packed, result.size, j, checkpoint, dst, received)
-      await checkpoint()
-      if ((await dst.stat(received)).size !== result.size) reject('目标 ZIP 的长度不匹配。')
-      await dst.free(final)
-      await archiveStep(
-        dst,
-        {
-          op: 'unpack',
-          source: received,
-          output: stage,
-          expected: result,
-          digest,
-          root: j.item.name,
-          directory: source.dir,
-          verifyOnly: !restore,
-        },
-        j,
-        checkpoint,
-      )
-      unpacked = restore
-      await checkpoint()
-      await dst.directory(j.dst)
-      await dst.move(restore ? stage : received, final, restore && source.dir)
-      if (!restore) j.owned.length = 0
-      unpacked = false
+// All paths here are derived from private UUIDs created by the queue, never
+// from a path in a control request. Reject links before descending. Only
+// remove children corresponding to source names when cleaning a restored tree.
+async function removePart(store, p, tree, src, original, depth = 0) {
+  if (depth > 512) reject('暂存路径过深。')
+  const f = await store.lookup(p)
+  if (!f) return
+  if (f.dir !== tree) reject('暂存文件类型已变化。')
+  if (tree) {
+    const pages = store.io.batches?.(p) ?? [store.io.list(p)]
+    const children = []
+    for await (const batch of pages)
+      for (const c of batch) {
+        const name = store.name(c.name)
+        if (c.blocked) reject('暂存目录中有特殊文件。')
+        children.push({ ...c, name })
+      }
+    for (const child of children) {
+      const source = src.paths.join(original, src.name(child.name))
+      const match = await src.stat(source)
+      if (child.dir !== match.dir) reject('暂存目录中有未知项目。')
+      await removePart(store, store.paths.join(p, child.name), child.dir, src, source, depth + 1)
     }
-    j.published = true
-  } finally {
-    if (owned)
-      await src.io.remove(packed, false).catch(() => {
-        j.partial = packed
-      })
-    if (unpacked) j.partial = stage
-    if (j.owned.length)
-      await dst.io.remove(received, false).catch(() => {
-        j.partial = received
-      })
-    j.owned.length = 0
   }
+  await store.io.remove(p, tree)
+}
+
+async function cleanup(j, stores) {
+  const src = stores[j.from],
+    dst = stores[j.to]
+  const { receive, packed, extract } = partPaths(j, stores)
+  const original = src.paths.join(j.parent, j.item.name)
+  const clear = async (flag, store, p, dir) => {
+    if (!j[flag]) return
+    try {
+      await store.directory(store.paths.dirname(p))
+      if (dir) await src.directory(j.parent)
+      await removePart(store, p, dir, src, original)
+      j[flag] = false
+    } catch {
+      j.partial = p
+    }
+  }
+  await clear('hasExtract', dst, extract, j.item.dir)
+  await clear('hasData', dst, receive, !j.archive && j.item.dir)
+  await clear('hasPack', src, packed, false)
+  if (!j.hasPack) delete j.kit
+}
+
+// Preserve the fully generated ZIP until publication. A reconnect after
+// packing checks the original tree and the exact archive, not just its size.
+async function compressed(j, stores, source, final, checkpoint) {
+  const src = stores[j.from],
+    dst = stores[j.to],
+    here = j.from === j.to
+  let { packed, receive, extract } = partPaths(j, stores)
+  const restore = j.archive === 'unpack'
+  let result = j.kit
+  j.current = j.item.name
+  if (result) {
+    const snapshot = await proof(src, source.p, j, checkpoint)
+    if (snapshot.hash !== result.sourceHash || snapshot.bytes !== result.bytes)
+      reject('压缩后源文件或目录内容已变化，请取消并重新传输。')
+    if (here || !j.hasData) {
+      const file = await proof(src, packed, j, checkpoint, true)
+      if (file.hash !== result.zipHash) inconsistent()
+    }
+    j.reusedZip = true
+  } else {
+    // A lost pack receipt is not proof of ownership or completeness. Leave
+    // any unconfirmed worker output alone and use a new exclusive path.
+    if (j.restored && (await src.lookup(packed))) {
+      j.partial = packed
+      j.parts.packed = randomUUID()
+      packed = partPaths(j, stores).packed
+      await j.save()
+    }
+    result = await archiveStep(src, { op: 'pack', source: source.p, output: packed }, j, checkpoint)
+    j.kit = result
+    j.hasPack = true
+  }
+  j.entries = result.entries
+  j.rawBytes = result.bytes
+  j.packedBytes = j.total = result.size
+  await j.save()
+  await checkpoint()
+  const file = await src.stat(packed)
+  if (file.dir || file.size !== result.size) inconsistent()
+  await src.selected(j.parent, j.item)
+  if (here) {
+    await checkpoint()
+    await dst.move(packed, final, false)
+    j.hasPack = false
+    j.bytes = j.total
+  } else {
+    const existing = j.hasData ? await dst.stat(receive) : null
+    const digest = await stream(src, packed, result.size, j, checkpoint, dst, receive, existing)
+    if (digest !== result.zipHash) inconsistent()
+    await checkpoint()
+    if ((await dst.stat(receive)).size !== result.size) inconsistent()
+    await dst.free(final)
+    // An earlier interrupted extraction is never merged into a new result.
+    if (j.hasExtract) {
+      await removePart(dst, extract, source.dir, src, source.p)
+      j.hasExtract = false
+    }
+    if (restore && j.restored && (await dst.lookup(extract))) {
+      j.partial = extract
+      j.parts.extract = randomUUID()
+      extract = partPaths(j, stores).extract
+    }
+    await j.save()
+    await archiveStep(
+      dst,
+      {
+        op: 'unpack',
+        source: receive,
+        output: extract,
+        expected: result,
+        digest,
+        root: j.item.name,
+        directory: source.dir,
+        verifyOnly: !restore,
+      },
+      j,
+      checkpoint,
+    )
+    j.hasExtract = restore
+    await checkpoint()
+    await dst.directory(j.dst)
+    await dst.move(restore ? extract : receive, final, restore && source.dir)
+    if (!restore) j.hasData = false
+    j.hasExtract = false
+  }
+  j.published = true
+  await cleanup(j, stores)
 }
 
 async function run(j, stores, signal) {
@@ -196,75 +325,105 @@ async function run(j, stores, signal) {
   if (src === dst && src.inside(source.p, final)) reject('不能将文件夹放入自身。')
   await dst.free(final)
   await checkpoint()
-  if (j.archive) return compressed(j, src, dst, source, final, checkpoint)
+  if (j.restored && !j.hasData && j.from !== j.to) {
+    const previous = partPaths(j, stores).receive
+    if (await dst.lookup(previous)) {
+      j.partial = previous
+      j.parts.receive = randomUUID()
+      await j.save()
+    }
+  }
+  if (j.archive) return compressed(j, stores, source, final, checkpoint)
   if (src === dst && j.move) {
     await checkpoint()
     await src.move(source.p, final, source.dir)
+    j.published = true
     return
   }
   j.discovering = source.dir
-  const staging = dst.paths.join(j.dst, '.dsh-' + randomUUID() + '.part')
+  const staging = partPaths(j, stores).receive
+  const resuming = !!j.hasData
+  if (resuming && !(await dst.lookup(staging))) reject('未找到续传文件，原件已保留。请取消并重新传输。')
   j.state = 'running'
-  try {
-    for await (const f of walk(source, '', 0)) {
-      j.current = f.relative || j.name
-      await check(f)
-      const tmp = f.relative ? dst.paths.join(staging, f.relative) : staging
-      if (f.dir) {
+  for await (const f of walk(source, '', 0)) {
+    j.current = f.relative || j.name
+    await check(f)
+    const tmp = f.relative ? dst.paths.join(staging, f.relative) : staging
+    const previous = resuming ? await dst.lookup(tmp) : null
+    if (previous && previous.dir !== f.dir) inconsistent()
+    if (f.dir) {
+      if (!previous) {
         await dst.io.mkdir(tmp)
-        j.owned.push({ p: tmp, dir: true })
+        if (!j.hasData) {
+          j.hasData = true
+          await j.save()
+        }
+      }
+    } else {
+      const unfinished = previous && j.cursor?.key === fileKey(j) && j.cursor.offset < f.size
+      if (source.dir && previous?.size === f.size && !unfinished) {
+        // Validate all completed children in one endpoint pass before
+        // publishing. Never start a new SSH process for each small file.
+        j.bytes += f.size
+        j.reused += f.size
       } else {
-        f.digest = await stream(src, f.p, f.size, j, checkpoint, dst, tmp)
-        if ((await dst.stat(tmp)).size !== f.size) reject('写入长度不匹配。')
-        await check(f)
+        f.digest = await stream(src, f.p, f.size, j, checkpoint, dst, tmp, previous, src.stamp(f))
       }
-      j.processed++
+      if ((await dst.stat(tmp)).size !== f.size) reject('写入长度不匹配。')
+      await check(f)
     }
-    j.discovering = false
-    if (j.move) {
-      j.state = 'verifying'
-      for (const f of plan) {
-        await checkpoint()
-        if (f.dir) continue
-        const tmp = f.relative ? dst.paths.join(staging, f.relative) : staging
-        if ((await stream(dst, tmp, f.size, j, checkpoint)) !== f.digest) reject('目标文件 SHA-256 校验失败。')
-      }
-    }
-    await dst.directory(j.dst)
-    await checkpoint()
-    await dst.move(staging, final, source.dir)
-    j.owned.length = 0
-    j.published = true
-    if (j.move) {
-      // Recheck the tree *after* publish. Never remove a source that changed,
-      // acquired an extra child, or lost its destination while in flight.
-      for (const f of plan) {
-        await checkpoint()
-        await check(f)
-        const p = f.relative ? dst.paths.join(final, f.relative) : final
-        const written = await dst.stat(p)
-        if (written.dir !== f.dir || (!f.dir && written.size !== f.size) || (f.dir && (await count(f.p)) !== f.count))
-          reject('项目在校验期间已变化。')
-      }
+    j.processed++
+    await j.save(false)
+  }
+  j.discovering = false
+  if (resuming) {
+    const a =
+      !source.dir && j.cursor?.full && !j.move
+        ? { hash: j.cursor.full, bytes: source.size, entries: 1 }
+        : await proof(src, source.p, j, checkpoint)
+    const b = await proof(dst, staging, j, checkpoint, true)
+    if (
+      a.hash !== b.hash ||
+      a.bytes !== j.total ||
+      a.entries !== j.entries ||
+      (j.cursor?.full && !source.dir && a.hash !== j.cursor.full)
+    )
+      inconsistent()
+    await check(source)
+  } else if (j.move) {
+    j.state = 'verifying'
+    for (const f of plan) {
       await checkpoint()
-      j.state = 'recycling'
-      await src.recycle(j.parent, j.item)
+      if (f.dir) continue
+      const tmp = f.relative ? dst.paths.join(staging, f.relative) : staging
+      if ((await stream(dst, tmp, f.size, j, checkpoint)) !== f.digest) reject('目标文件 SHA-256 校验失败。')
     }
-  } finally {
-    // Only our own random paths. Never recursively remove an unknown tree.
-    for (const f of j.owned.reverse()) {
-      try {
-        await dst.io.remove(f.p, f.dir)
-      } catch {
-        j.partial = staging
-      }
+  }
+  await dst.directory(j.dst)
+  await checkpoint()
+  await dst.move(staging, final, source.dir)
+  j.hasData = false
+  j.published = true
+  if (j.move) {
+    // Recheck the tree *after* publish. A lost rename receipt must never
+    // cause an automatic replay of a source-side recycle.
+    await j.save()
+    for (const f of plan) {
+      await checkpoint()
+      await check(f)
+      const p = f.relative ? dst.paths.join(final, f.relative) : final
+      const written = await dst.stat(p)
+      if (written.dir !== f.dir || (!f.dir && written.size !== f.size) || (f.dir && (await count(f.p)) !== f.count))
+        reject('项目在校验期间已变化。')
     }
-    j.owned.length = 0
+    await checkpoint()
+    j.state = 'recycling'
+    await src.recycle(j.parent, j.item)
   }
 }
 
-export function fileQueue(stores, signal, guard = () => {}) {
-  const jobs = []
+export function fileQueue(stores, signal, guard = () => {}, { journal, retryDelays = [900, 2500] } = {}) {
+  const jobs = journal?.jobs || []
   let working = false,
     revision = 0
   const view = () => ({
@@ -278,6 +437,11 @@ export function fileQueue(stores, signal, guard = () => {}) {
       dst: j.dst,
       move: j.move,
       bytes: j.bytes,
+      reused: j.reused,
+      reusedZip: j.reusedZip,
+      retry: j.retry,
+      notice: j.notice,
+      discard: j.discard,
       entries: j.entries,
       processed: j.processed,
       current: j.current,
@@ -297,31 +461,110 @@ export function fileQueue(stores, signal, guard = () => {}) {
       published: j.published,
     })),
   })
-  async function pump() {
+  const persist = async () => {
+    if (journal)
+      try {
+        await journal.save(jobs)
+      } catch {
+        throw new Error('无法保存续传进度，请检查 DSH 数据目录的权限和剩余空间。')
+      }
+  }
+  let idle = Promise.resolve()
+  async function execute(j) {
+    let last = 0,
+      bytes = 0
+    j.save = async (force = true) => {
+      if (!journal) return
+      if (!force && Date.now() - last < 3000 && j.bytes - bytes < 32 * 1024 * 1024) return
+      await persist()
+      last = Date.now()
+      bytes = j.bytes
+    }
+    for (let attempt = 0; ; attempt++) {
+      const recovering = j.restored || j.hasData || j.hasPack
+      const prior = { bytes: j.bytes, total: j.total, processed: j.processed }
+      try {
+        guard()
+        if (j.cancel || j.discard) cancelled()
+        Object.assign(j, {
+          bytes: 0,
+          reused: 0,
+          processed: 0,
+          entries: 0,
+          total: 0,
+          checkedBytes: 0,
+          extractedBytes: 0,
+          current: null,
+          discovering: false,
+          error: undefined,
+          reusedZip: false,
+        })
+        await run(j, stores, signal)
+        j.state = 'done'
+        if (j.partial) j.error = '目标已完成，未能清理暂存路径 ' + j.partial
+      } catch (e) {
+        const transient = retryable(e)
+        const pending =
+          !j.published &&
+          !j.cancel &&
+          !j.discard &&
+          (signal.aborted || transient || e?.interrupted || (recovering && !!(j.hasData || j.hasPack)))
+        if (pending) {
+          if (prior.bytes > j.bytes) Object.assign(j, prior)
+          j.restored = true
+          if (!signal.aborted && transient && attempt < retryDelays.length) {
+            j.state = 'retrying'
+            j.retry = attempt + 1
+            await j.save()
+            await sleep(retryDelays[attempt], undefined, { signal }).catch(() => {})
+            if (!signal.aborted) continue
+          }
+          j.state = 'waiting'
+          j.paused = true
+          j.notice = signal.aborted ? '连接已断开，重新连接后可继续。' : safeError(e)
+        } else {
+          if (!j.published) await cleanup(j, stores)
+          if (j.partial && (j.cancel || j.discard)) {
+            j.state = 'waiting'
+            j.paused = true
+            j.discard = true
+            j.notice = '暂存文件清理未完成，请重试清理。' + j.partial
+          } else {
+            j.state = j.cancel || j.discard ? 'cancelled' : 'failed'
+            j.error =
+              (j.published ? '目标已写入，请核对源文件。' : '') +
+              (j.state === 'cancelled' ? '操作已取消，原件已保留。' : safeError(e)) +
+              (j.partial ? ' 残留暂存路径 ' + j.partial : '')
+          }
+        }
+      }
+      await j.save()
+      return
+    }
+  }
+  function pump() {
     if (working) return
     working = true
-    try {
-      while (!signal.aborted) {
-        const j = jobs.find((x) => x.state === 'queued' && !x.paused)
-        if (!j) break
-        try {
-          guard()
-          await run(j, stores, signal)
-          j.state = 'done'
-          if (j.partial) j.error = '目标已完成，未能清理暂存路径 ' + j.partial
-        } catch (e) {
-          j.state = j.cancel ? 'cancelled' : 'failed'
-          j.error =
-            (j.published ? '目标已写入，请核对源文件。' : '') +
-            safeError(e) +
-            (j.partial ? ' 残留暂存路径 ' + j.partial : '')
+    idle = (async () => {
+      try {
+        while (!signal.aborted) {
+          const j = jobs.find((x) => x.state === 'queued' && !x.paused)
+          if (!j) break
+          try {
+            await execute(j)
+          } catch (err) {
+            j.state = j.published ? 'failed' : 'waiting'
+            j.paused = !j.published
+            if (j.published) j.error = safeError(err)
+            else j.notice = safeError(err)
+          }
+          if (terminal(j)) j.paused = false
+          revision++
         }
-        j.paused = false
-        revision++
+      } finally {
+        working = false
       }
-    } finally {
-      working = false
-    }
+    })()
   }
   // Mutations are serialized separately from streaming and status queries.
   let chain = Promise.resolve()
@@ -351,12 +594,23 @@ export function fileQueue(stores, signal, guard = () => {}) {
           if ((job !== j.id && job !== 'all') || terminal(j) || j.state === 'recycling') continue
           j.paused = cmd === 'pause'
           if (cmd === 'cancel') {
-            j.cancel = true
-            if (j.state === 'queued') j.state = 'cancelled'
+            j.cancel = j.discard = true
+            j.partial = undefined
+            if (j.state === 'waiting') j.state = 'queued'
+          } else if (cmd === 'resume' && j.state === 'waiting') {
+            if (j.discard) {
+              j.paused = true
+              continue
+            }
+            j.notice = undefined
+            j.retry = 0
+            j.state = 'queued'
           }
         }
-        void pump()
+        await persist()
+        pump()
       }
+      revision++
       return view()
     }
     if (![0, 1].includes(side)) reject('请选择本机或目标机。')
@@ -395,10 +649,20 @@ export function fileQueue(stores, signal, guard = () => {}) {
           if (archive === 'zip' && !/\.zip$/i.test(name)) reject('压缩包名称必须以 .zip 结尾。')
           const target = dst.paths.join(to, name)
           if (dst.inside(dst.bin, target) || reserved.has(dst.key(name))) reject('保留路径或重名任务。')
+          if (
+            jobs.some(
+              (j) => !terminal(j) && j.to === body.to && dst.key(dst.paths.join(j.dst, j.name)) === dst.key(target),
+            )
+          )
+            reject('队列中已有相同目标，请继续原任务或先取消。')
           reserved.add(dst.key(name))
           store.name(item.name)
+          if (store.inside(store.paths.join(base, item.name), store.bin)) reject('不能传输回收站或它的上级目录。')
+          if (typeof item.version !== 'string' || !/^[a-f0-9]{64}$/.test(item.version) || typeof item.dir !== 'boolean')
+            reject('请刷新目录后重新选择项目。')
           return {
             id: randomUUID(),
+            parts: newParts(),
             name,
             from: side,
             to: body.to,
@@ -412,11 +676,16 @@ export function fileQueue(stores, signal, guard = () => {}) {
             bytes: 0,
             entries: 0,
             processed: 0,
-            owned: [],
           }
         })
         jobs.push(...next)
-        void pump()
+        try {
+          await persist()
+        } catch (e) {
+          jobs.splice(jobs.length - next.length)
+          throw e
+        }
+        pump()
         return view()
       }
       await store.directory(base)
@@ -441,12 +710,23 @@ export function fileQueue(stores, signal, guard = () => {}) {
       return {}
     })
   }
+  if (journal)
+    signal.addEventListener(
+      'abort',
+      async () => {
+        await chain
+        await idle
+        await journal.close()
+      },
+      { once: true },
+    )
   return { request, busy: () => jobs.some((j) => !terminal(j) && !j.paused) }
 }
 
 // UI-only capability. It is never added to workspace status, tools or PTC.
 // Reopening the panel in the same chat reattaches to its live queue.
 export async function panelRequest({
+  home,
   link,
   workspace,
   session,
@@ -515,7 +795,14 @@ export async function panelRequest({
           stores[0].archiveDir = localHome
           stores[1].archiveDir = remoteHome
           stores[1].archive = windowsZip(link.target, link.runner, remote, live, archiveRun)
-          desk.queue = fileQueue(stores, live, guard)
+          const journal = home
+            ? await openJournal(home, transferScope(workspace, link, homes), stores, live)
+            : undefined
+          if (live.aborted) {
+            await journal?.close()
+            live.throwIfAborted()
+          }
+          desk.queue = fileQueue(stores, live, guard, { journal })
         })()
       }
       try {

@@ -79,7 +79,7 @@ export function windowsZip(target, runner, io, signal, run = runSSH, idleMs = 90
       const lines = pending.split('\n')
       pending = lines.pop()
       for (const line of lines) {
-        const m = /^ZIP_PROGRESS (\d+) (\d+) (\d+) (packing|checking|extracting)\r?$/.exec(line)
+        const m = /^ZIP_PROGRESS (\d+) (\d+) (\d+) (packing|checking|extracting|resuming)\r?$/.exec(line)
         if (!m) continue
         watchdog.refresh()
         report(+m[1], +m[2], +m[3], m[4])
@@ -103,16 +103,34 @@ export function windowsZip(target, runner, io, signal, run = runSSH, idleMs = 90
       const line = stdout.toString().trim().split(/\r?\n/).at(-1)
       if (line === 'DSH_TOKEN_CHANGED') throw new Error('SSH 登录身份已变化，请断开后重新连接。')
       if (line.startsWith('ZIP_FAILED ')) throw new Error(line.slice(11))
-      if (!line.startsWith('ZIP_DONE ')) throw new Error('未收到 Windows 压缩任务的完成回执。')
+      if (!line.startsWith('ZIP_DONE '))
+        throw Object.assign(new Error('未收到 Windows 压缩任务的完成回执。'), { interrupted: true })
       const result = JSON.parse(line.slice(9))
+      const valid = (hash) => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)
+      if (task.op === 'proof') {
+        if (
+          !valid(result.hash) ||
+          !Number.isSafeInteger(result.bytes) ||
+          result.bytes < 0 ||
+          (task.prefix != null && !valid(result.prefix))
+        )
+          throw new Error('INVALID')
+        return result
+      }
+      if (task.op === 'pack' && (!valid(result.zipHash) || !valid(result.sourceHash))) throw new Error('INVALID')
       for (const k of ['entries', 'bytes', 'size', 'start'])
         if (!Number.isSafeInteger(result[k]) || result[k] < 0) throw new Error('INVALID')
       if (result.entries < 1 || result.entries > 1000000 || result.start >= result.size) throw new Error('INVALID')
       return result
     } catch (error) {
       if (silent)
-        throw new Error(
-          'Windows 连续 ' + Math.ceil(idleMs / 1000) + ' 秒未返回进度。请检查 SSH 连接和磁盘状态，核实暂存文件后重试。',
+        throw Object.assign(
+          new Error(
+            'Windows 连续 ' +
+              Math.ceil(idleMs / 1000) +
+              ' 秒未返回进度。请检查 SSH 连接和磁盘状态，核实暂存文件后重试。',
+          ),
+          { interrupted: true },
         )
       throw error
     } finally {
@@ -127,6 +145,10 @@ export async function archiveStep(store, task, j, checkpoint) {
   await checkpoint()
   const report = (count, bytes, size, stage = 'packing') => {
     j.state = stage
+    if (stage === 'resuming') {
+      j.checkedBytes = bytes
+      return
+    }
     j.processed = count
     if (stage === 'packing') {
       j.rawBytes = bytes
@@ -135,8 +157,9 @@ export async function archiveStep(store, task, j, checkpoint) {
     if (stage === 'checking') j.checkedBytes = size
     if (stage === 'extracting') j.extractedBytes = bytes
   }
-  j.state = task.op === 'pack' ? 'packing' : 'checking'
-  j.processed = 0
+  j.state = task.op === 'proof' ? 'resuming' : task.op === 'pack' ? 'packing' : 'checking'
+  if (task.op !== 'proof') j.processed = 0
+  j.checkedBytes = 0
   try {
     if (store.archive) return await store.archive(task, report, j)
     const step = async (...args) => {
@@ -146,8 +169,17 @@ export async function archiveStep(store, task, j, checkpoint) {
     return await zipWorker(task, step)
   } catch (e) {
     const reason = reasons[e.code] || reasons[e.message] || (!e.code && e.message) || '请核对运行器和目录权限。'
-    throw new Error(
-      ({ packing: '压缩', checking: '回读校验', extracting: '解压' }[j.state] || 'ZIP') + '失败，' + reason,
+    throw Object.assign(
+      new Error(
+        ({ packing: '压缩', checking: '回读校验', extracting: '解压', resuming: '续传校验' }[j.state] || 'ZIP') +
+          '失败，' +
+          reason,
+      ),
+      {
+        interrupted: e.interrupted || e.sshInterrupted,
+        retryable:
+          e.retryable || (e.sshInterrupted && e.sshSession) || ['ECONNRESET', 'ETIMEDOUT', 'EPIPE'].includes(e.code),
+      },
     )
   }
 }
