@@ -62,7 +62,7 @@ function harness() {
 
 function localWait(method,params,samples) {
   let clock=0, index=0
-  const action=computerAction({method,appId,...(method!=='waitForWindow' && {windowId}),timeoutMs:600,intervalMs:100,...params})
+  const action=computerAction({method,appId,...(!['waitForWindow','waitForNewWindow'].includes(method) && {windowId}),timeoutMs:600,intervalMs:100,...params})
   return waitForDesktop(action,{signal:new AbortController().signal,now:()=>clock,sleep:async ms=>{clock+=ms},
     read:async()=>{
       const sample=samples[Math.min(index++,samples.length-1)]
@@ -131,6 +131,49 @@ test('window waits ignore minimized windows, reject ambiguity and abort during t
   setImmediate(()=>controller.abort())
   await assert.rejects(task,/abort/i)
   assert.equal(reads,1)
+})
+
+test('window transitions distinguish hidden, minimized, old, same-title and unrelated windows',async()=>{
+  const source={windowId,title:'Original'}
+  const old={windowId:'10:20:30',title:'Save'}
+  const hidden={windowId:'10:20:31',title:'Save'}
+  const fresh={windowId:'10:20:32',title:'Save',owned:true}
+  const initial={windows:[source,{...old,minimized:true}],existing:['789','30','31']}
+  const visible={windows:[source,old,hidden]}
+  const next={windows:[...visible.windows,fresh]}
+  const opened=await localWait('waitForNewWindow',{title:'Save',stableMs:100},[initial,visible,next,next])
+  assert.equal(opened.polls,4)
+  assert.equal(opened.window.windowId,fresh.windowId)
+  assert.equal(opened.existing,undefined)
+  assert.equal((await localWait('waitForDialog',{title:'Save'},[visible,next])).window.windowId,fresh.windowId)
+  assert.equal((await localWait('waitForDialog',{},[{windows:[fresh]}])).reason,'wait_incomplete')
+  assert.equal((await localWait('waitForNewWindow',{},[initial,{windows:[fresh,{...fresh,windowId:'10:20:33'}]}])).reason,'wait_ambiguous')
+  assert.equal((await localWait('waitForNewWindow',{},[{windows:Array(100).fill(old),existing:[]}])).reason,'baseline_unavailable')
+  const closed=await localWait('waitForWindowClosed',{},[{windows:[],closed:false},{windows:[{...source,minimized:true}]},{windows:[],closed:true}])
+  assert.equal(closed.polls,3)
+  assert.equal(closed.closed,true)
+  const title=await localWait('waitForTitleChange',{titleIncludes:'New',stableMs:100},
+    [initial,{windows:[{...source,title:'New...'}]},{windows:[{...source,title:'New title'}]}])
+  assert.equal(title.polls,4)
+  assert.equal(title.window.title,'New title')
+  assert.equal((await localWait('waitForTitleChange',{title:source.title},[initial])).reason,'wait_timeout')
+})
+
+test('transition filters are data-only and cannot smuggle target IDs or other actions',()=>{
+  const action={...target,method:'pressKey',key:'enter'}
+  for (const verify of [{windowOpened:true},{windowOpened:{dialog:true,title:'Save'}},{windowClosed:true},
+    {titleChanged:{titleIncludes:'ok'}},{changed:true},{changed:true,text:'ok'},{changed:true,name:'Busy',gone:true}]) {
+    const validated=computerAction({...action,verify})
+    assert.deepEqual(computerAction(validated),validated)
+  }
+  for (const verify of [{windowOpened:{appId}},{windowOpened:{dialog:1}},{windowOpened:{title:'A',titleIncludes:'B'}},
+    {titleChanged:{dialog:true}},{windowOpened:'yes'},{windowClosed:1},{windowClosed:true,text:'ok'},
+    {windowClosed:true,windowOpened:true},{titleChanged:false},{windowOpened:true,changed:true},
+    {changed:false},{changed:true,gone:true},{changed:true,method:'click'},{changed:true,windowId}])
+    assert.throws(()=>computerAction({...action,verify}))
+  assert.throws(()=>computerAction({method:'waitForDialog',appId}))
+  assert.throws(()=>computerAction({method:'waitForNewWindow',...target}))
+  assert.throws(()=>computerAction({method:'waitForWindowClosed',...target,title:'X'}))
 })
 
 test('a failed or interrupted verification preserves dispatch and never retries input',async()=>{
@@ -212,6 +255,37 @@ test('locator dispatch gates old helpers, uses one request, preserves system inp
   const ambiguous=await call('invoke',{locator})
   assert.equal(ambiguous.executed,false)
   assert.equal(ambiguous.location.reason,'wait_ambiguous')
+})
+
+test('transitions gate old helpers and only register a validated window for the authorized app',async()=>{
+  const {call,scope,discover,calls,prompts}=harness()
+  scope.desktop.machine={computerProtocol:3,observationProtocol:1,performanceProtocol:1,inputProtocol:1,
+    elementProtocol:1,waitProtocol:1,windowMessageProtocol:1,locatorProtocol:1}
+  const params={key:'enter',verify:{windowOpened:{title:'Review',dialog:true}}}
+  assert.equal((await call('pressKey',params)).reason,'helper_update_required')
+  assert.equal((await call('pressKey',{key:'enter',verify:{changed:true}})).reason,'helper_update_required')
+  assert.equal((await call('waitForDialog')).reason,'helper_update_required')
+  assert.equal(calls.length,0)
+  assert.equal(prompts.length,0)
+  scope.desktop.machine.transitionProtocol=1
+  await discover()
+  const child='88:11:32'
+  const row={windowId:child,title:'Review',isOnScreen:true,minimized:false,owned:true,path:'private'}
+  const receipt={verified:true,polls:2,elapsedMs:250,method:'waitForDialog',appId,windowId,window:row}
+  const meta={state:'ok',method:'pressKey',appId,windowId,inputDelivery:'window-message',dispatched:true}
+  scope.send=async()=>({meta:{...meta,verification:{...receipt,window:{...row,owned:false}}}})
+  await assert.rejects(call('pressKey',params),/归属/)
+  scope.send=async()=>({meta:{...meta,verification:{...receipt,appId:'b'.repeat(24)}}})
+  await assert.rejects(call('pressKey',params),/回执/)
+  await assert.rejects(call('waitForWindowClosed',{windowId:child}),/getWindows/)
+  scope.send=async()=>({meta:{...meta,verification:receipt}})
+  const opened=await call('pressKey',params)
+  assert.equal(opened.verification.window.windowId,child)
+  assert.equal(opened.verification.window.path,undefined)
+  scope.send=async()=>({meta:{state:'ok',...receipt,method:'waitForWindowClosed',windowId:child,closed:true}})
+  assert.equal((await call('waitForWindowClosed',{windowId:child})).closed,true)
+  await assert.rejects(call('waitForWindowClosed',{windowId:child}),/getWindows/)
+  assert.equal(prompts.length,1)
 })
 
 test('smart wait protocol gates dispatch and binds exact window, caller, snapshot, and verification receipts',async()=>{

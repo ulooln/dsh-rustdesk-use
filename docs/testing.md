@@ -173,6 +173,8 @@ Windows x64 可将 `VM_TEST_NATIVE_CUA` 设为已校验的 0.3.0-rc.5 组件目�
 
 ## 验证智能等待和结果验证
 
+运行 `node --test --test-name-pattern="paired window transitions|paired Windows CUA restores" test/desktop.test.mjs`。设置下文的 `VM_TEST_NATIVE_CUA` 后，第二项会用测试程序自己的按钮打开、重命名和关闭一个弹窗。每个动作及其验证只发一次配对请求。检查同名旧窗口被排除，隐藏和最小化不会判为关闭，重复的成功提示会在派发前终止 `changed:true` 操作。
+
 检查 `smartWait.locator` 是否包含目标操作。用 `win.locator({role:"Edit",name:"Memo"})` 在 WinForms 测试窗口赋值并验证，确保多次采样共用一条桌面请求。确认控件不存在或匹配不唯一时没有输入。在按钮测试中故意使用无法满足的后置条件，核对仅收到一次按下和一次抬起。旧助手应在发送前返回 `helper_update_required`。
 
 1. 运行 `node --test test/computer-use.test.mjs test/cua-program.test.mjs`，核对条件校验、重名、内容转义、不完整控件树、超时、取消、旧助手拦截和过期快照。

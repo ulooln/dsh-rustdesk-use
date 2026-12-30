@@ -134,7 +134,7 @@ inspect({location:result.location, dispatched:result.dispatched, verification:re
 
 ## 智能等待和结果验证
 
-查看 `getCapabilities` 返回的 `smartWait.methods` 和 `smartWait.verify`。等待窗口可以单用 Win32，其余等待和验证需要 Windows x64 原生 CUA 及辅助功能权限。旧助手会在派发带验证条件的操作前停止。
+查看 `getCapabilities` 返回的 `smartWait.methods` 和 `smartWait.verify`。窗口等待和窗口验证可以单用 Win32，文字和控件需要 Windows x64 原生 CUA 及辅助功能权限。动作自身仍需对应的组件和授权。旧助手会在派发不支持的操作前停止。
 
 在 `vm_cua_run_code` 中，先通过 `cua.getApp` 选定已运行的测试应用。假设 `app` 是该应用，标题和控件名请按实测替换。
 
@@ -176,7 +176,45 @@ inspect(receipt.verification)
 | `wait_incomplete` | 当前列表或树不完整，不能确认唯一匹配或控件消失。还原窗口并检查可访问性 |
 | `wait_timeout` | 指定时间内未观察到条件。检查目标是否变成另一个窗口，或条件是否依赖图片内容 |
 | `verification_unavailable` | 派发前无法确认验证能力。检查原生组件、配对和权限 |
+| `condition_already_met` | 操作前已经满足指定条件，未派发。核对界面，必要时换成本次操作独有的条件 |
+| `baseline_unavailable` | 无法确认操作前状态，未派发。核对选定窗口和列表或控件树的完整性 |
 | `verification_failed` | 读取 `dispatched` 和 `verification.reason`。若已派发先核对实际结果，避免重复提交 |
+
+## 跨窗口验证
+
+从 `0.2.4-beta.4` 起，更新插件和 Windows 助手并重新配对。查看 `smartWait.transitions` 列出的等待方法、`smartWait.windowVerify` 列出的可验证操作，以及 `smartWait.changed` 是否可用。以下示例假设已经选定应用 `app` 和窗口 `win`。
+
+```js
+const opened = await win.locator({role:"Button", name:"另存为"}).invoke({
+  verify:{windowOpened:{titleIncludes:"另存为", dialog:true}, timeoutMs:8000}
+})
+const dialog = await app.getWindow(opened.verification.window)
+inspect(dialog.title)
+```
+
+这段代码只发一次桌面请求。助手在定位成功后记录已有窗口，派发一次，再在 Windows 轮询。返回的窗口记录可直接交给 `app.getWindow`。单步工具沿用原 `appId`，下一步使用 `verification.window.windowId`。需要关闭该弹窗时，可对它的取消按钮调用 `invoke({verify:{windowClosed:true}})`。
+
+| 等待方法 | 同一次操作的 `verify` 示例 | 判断方式 |
+|---|---|---|
+| `app.waitForNewWindow({title:"报告"})` | `{windowOpened:{title:"报告"}}` | 等待同一应用新开的唯一可见窗口，排除采样时已经存在的句柄，包括隐藏、最小化和同名窗口 |
+| `win.waitForDialog({titleIncludes:"确认"})` | `{windowOpened:{dialog:true,titleIncludes:"确认"}}` | 单独等待可匹配已打开的弹窗。随动作验证只认新弹窗。两者都要求该窗口由 `win` 直接拥有 |
+| `win.waitForTitleChange({title:"已完成"})` | `{titleChanged:{title:"已完成"}}` | 同一个窗口标题改变，且满足可选标题条件 |
+| `win.waitForWindowClosed()` | `{windowClosed:true}` | 原窗口句柄失效。隐藏、最小化或无法读取都不会判为关闭 |
+
+独立等待从本次请求开始采样，可能错过上一步已经发生的变化。预期操作会立即打开窗口或改变标题时，优先随动作传 `verify`。窗口标题可以用 `title` 精确匹配，或用 `titleIncludes` 匹配片段。不限制标题时可用 `windowOpened:true` 或 `titleChanged:true`。多项匹配时停止。等待参数 `timeoutMs`、`intervalMs` 和 `stableMs` 写在 `verify` 的第一层。
+
+弹窗识别依据 Windows 的直接所有者关系。应用内部绘制的对话框请用控件条件，独立进程若属于另一个应用则需重新选择并授权。轮询可能错过短暂闪现的窗口。新窗口的出现也可能来自其他操作，请结合标题和控件内容核对。
+
+### 验证操作前后的控件状态
+
+```js
+const result = await win.locator({role:"Button", name:"保存"}).invoke({
+  verify:{text:"保存成功", changed:true, stableMs:250}
+})
+inspect(result.verification)
+```
+
+`changed:true` 与文字或控件条件组合时，要求条件从不满足变为满足。已有“保存成功”提示时，助手会在点击前返回 `condition_already_met`。也可用 `{name:"加载中",gone:true,changed:true}` 要求操作前存在、操作后消失。单用 `{changed:true}` 比较同一窗口的控件树，忽略元素编号。时钟、焦点等无关变化也可能触发，验证业务结果时优先写明具体条件。
 
 ## 按控件操作 Windows 窗口
 

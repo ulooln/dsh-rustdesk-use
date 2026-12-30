@@ -42,6 +42,7 @@ export async function pairDesktop(target, project, code, signal, launch = spawn)
       observationProtocol:meta.computerProtocol===3 && meta.observationProtocol===1 ? 1 : 0,
       waitProtocol:meta.computerProtocol===3 && meta.waitProtocol===1 ? 1 : 0,
       locatorProtocol:meta.computerProtocol===3 && meta.locatorProtocol===1 ? 1 : 0,
+      transitionProtocol:meta.computerProtocol===3 && meta.transitionProtocol===1 ? 1 : 0,
       performanceProtocol:meta.computerProtocol===3 && meta.performanceProtocol===1 ? 1 : 0,
       objectProtocol:meta.computerProtocol===3 && meta.objectProtocol===1 ? 1 : 0,
       pointerProtocol:meta.computerProtocol===3 && meta.pointerProtocol===1 ? 1 : 0,

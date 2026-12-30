@@ -411,7 +411,8 @@ test('one paired request polls Windows locally, stops on lock and cannot dispatc
   const request=await enter()
   const {meta}=await request('open')
   assert.equal(meta.waitProtocol,1)
-    assert.equal(meta.locatorProtocol,1)
+  assert.equal(meta.locatorProtocol,1)
+  assert.equal(meta.transitionProtocol,1)
   const call=async args=>{
     roundTrips++
     return (await request('computer_use',{action:{...computerAction({appId,...args}),observationProtocol:1,
@@ -429,6 +430,50 @@ test('one paired request polls Windows locally, stops on lock and cannot dispatc
   assert.equal(stopped.reason,'desktop_unavailable')
   assert.equal(stopped.executed,false)
   assert.equal(polls,4)
+})
+
+test('paired window transitions baseline immediately, filter old windows and never replay on verification failure',async t=>{
+  const appId='a'.repeat(24),owner='1'.repeat(36),windowId='1:2:3'
+  const parent={windowId,title:'Parent'}
+  const old={windowId:'1:2:4',title:'Report',owned:true}
+  const fresh={windowId:'1:2:5',title:'Report',owned:true}
+  let sent=0,reads=0,baseline=true,appear=true
+  const {enter}=await listen(t,{inspect:async()=>active,sandbox:async()=>null,run:async()=>encode({state:'ready'}),
+    nativeLocations:[],computer:async action=>{
+      assert.equal(action.appId,appId)
+      if (action.method==='getWindows') {
+        reads++
+        if (action.trackWindows) return {state:'ok',windows:[parent,old],...(baseline && {existing:['3','4']})}
+        return {state:'ok',windows:appear?[parent,old,fresh]:[parent,old]}
+      }
+      assert.equal(action.method,'pressKey')
+      assert.equal(action.windowId,windowId)
+      sent++
+      return {state:'ok',dispatched:true}
+    }})
+  const request=await enter()
+  await request('open')
+  const call=async args=>(await request('computer_use',{action:{...computerAction({appId,...args}),
+    clientOwner:owner,observationProtocol:1,inputOwner:owner}})).meta
+  const press={method:'pressKey',windowId,key:'enter',verify:{windowOpened:{dialog:true,title:'Report'},timeoutMs:350,intervalMs:100}}
+  const ok=await call(press)
+  assert.equal(ok.verification?.window?.windowId,fresh.windowId,JSON.stringify(ok))
+  assert.equal(reads,2)
+  assert.equal(sent,1)
+  const observed=await call({method:'waitForNewWindow',title:'Report',intervalMs:100})
+  assert.equal(observed.window?.windowId,fresh.windowId,JSON.stringify(observed))
+  assert.equal(observed.polls,2)
+  assert.equal(observed.existing,undefined)
+  appear=false
+  const failed=await call(press)
+  assert.equal(failed.dispatched,true)
+  assert.equal(failed.verification.reason,'wait_timeout')
+  assert.equal(sent,2)
+  baseline=false
+  const blocked=await call(press)
+  assert.equal(blocked.reason,'baseline_unavailable')
+  assert.equal(blocked.executed,false)
+  assert.equal(sent,2)
 })
 
 test('animation lifecycle packets stay one-way and never reach the action dispatcher',async t=>{
@@ -830,6 +875,33 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     assert.equal(points.filter(p=>p.method==='invoke').length,2)
     assert.equal((await call('waitForText',{...otherTarget,text:'Invoked'})).verified,true)
     assert.equal((await call('waitForElementGone',{...otherTarget,role:'Text',name:'Ready'})).verified,true)
+    assert.ok(caps.smartWait.transitions.includes('waitForDialog'))
+    assert.ok(caps.smartWait.changed)
+    const already=await call('invoke',{...otherTarget,locator:{role:'Button',name:'Count'},verify:{text:'Invoked',changed:true}})
+    assert.equal(already.executed,false,already.message)
+    assert.equal(already.reason,'condition_already_met')
+    const changed=await call('setValue',{...otherTarget,locator:field,value:'原生控件测试 modified',verify:{changed:true}})
+    assert.equal(changed.verification?.changed,true,JSON.stringify(changed))
+    const back=await call('setValue',{...otherTarget,locator:field,value:'原生控件测试',verify:{...field,value:'原生控件测试',changed:true}})
+    assert.equal(back.verification?.changed,true,JSON.stringify(back))
+    await fixtureCommand[1]('dialogs')
+    trips=0
+    scope.send=action=>{trips++;return originalSend(action)}
+    const invoke=(target,name,verify)=>call('invoke',{...target,locator:{role:'Button',name},verify})
+    const opened=await invoke(otherTarget,'Open dialog',{windowOpened:{dialog:true,title:'Review'},stableMs:100})
+    assert.equal(trips,1)
+    assert.equal(opened.verification?.window?.title,'Review',JSON.stringify(opened))
+    const popup={appId,windowId:opened.verification.window.windowId}
+    assert.notEqual(popup.windowId,otherTarget.windowId)
+    const foundPopup=await call('waitForDialog',{...otherTarget,titleIncludes:'Rev'})
+    assert.equal(foundPopup.windowId,popup.windowId,foundPopup.message)
+    const renamed=await invoke(popup,'Change',{titleChanged:{title:'Reviewed'}})
+    assert.equal(renamed.verification?.window?.title,'Reviewed',JSON.stringify(renamed))
+    const dismissed=await invoke(popup,'Dismiss',{windowClosed:true})
+    assert.equal(dismissed.verification?.closed,true,JSON.stringify(dismissed))
+    assert.equal(trips,4)
+    await assert.rejects(call('getAccessibilityTree',popup),/getWindows/)
+    scope.send=originalSend
     const updated=await tree({windowId:ids[1]})
     assert.match(updated.tree,/原生控件测试/)
     // PID, executable, start time and HWND stay the same, but the native ID has changed.

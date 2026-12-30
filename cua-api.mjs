@@ -57,8 +57,16 @@ export function installCua() {
     if (!Array.isArray(p) || p.length!==2) throw new Error('请提供 [x,y]，click 和 mouseMove 也接受元素 ID。')
     return {x:p[0],y:p[1]}
   }
-  function windowHandle(appId,windowId,info,shown) {
-    const call = (method,params) => step(method,{...params,appId,windowId})
+  function windowHandle(appId,windowId,info,shown,observeWindow) {
+    const call = async (method,params) => {
+      const reply=await step(method,{...params,appId,windowId})
+      const change=reply.verification??reply
+      if (change.window || change.closed) {
+        const selected=observeWindow(change,windowId)
+        if (method==='waitForDialog') return selected
+      }
+      return reply
+    }
     let legacyTree, legacyFrame, legacyLatest
     const view=()=>observations?.get(keyOf(appId,windowId))
     const lastTree=()=>!observations?legacyTree:Date.now()<view()?.treeUntil?view().tree:undefined
@@ -119,6 +127,9 @@ export function installCua() {
       waitForElementGone:selector=>call('waitForElementGone',selector),
       waitForText:(text,options)=>call('waitForText',{...options,text}),
       waitForChange:options=>call('waitForChange',options),
+      waitForDialog:options=>call('waitForDialog',options),
+      waitForWindowClosed:options=>call('waitForWindowClosed',options),
+      waitForTitleChange:options=>call('waitForTitleChange',options),
       waitForIdle:options=>call('waitForIdle',options),
       async getScreenshot() {
         const result = await call('screenshot')
@@ -180,14 +191,26 @@ export function installCua() {
         minimized:false,isOnScreen:true,bounds:reply.bounds??null,foreground:reply.foreground})
       return reply
     }
-    async function getWindow(selector) {
+    function observeWindow({window,closed},sourceId) {
+      if (closed) {
+        handles.delete(sourceId)
+        records.delete(sourceId)
+      }
+      if (window) records.set(window.windowId,window)
+    }
+    function getWindow(selector) {
       const key = typeof selector==='string' ? selector : selector?.windowId
       if (typeof key!=='string' || !/^\d{1,10}:\d{1,20}:\d{1,20}$/.test(key))
         throw new Error('请提供 getWindows 或 show 返回的 windowId。')
       const selected=id
       if (!handles.has(key)) {
         if (handles.size>=100) handles.delete(handles.keys().next().value)
-        handles.set(key,windowHandle(selected,key,()=>id===selected?records.get(key):undefined,shown))
+        const onWindow=(reply,sourceId)=>{
+          if (id!==selected) throw new Error('应用已经重新启动，请重新选择窗口。')
+          observeWindow(reply,sourceId)
+          if (reply.window) return getWindow(reply.window.windowId)
+        }
+        handles.set(key,windowHandle(selected,key,()=>id===selected?records.get(key):undefined,shown,onWindow))
       }
       return handles.get(key)
     }
@@ -234,7 +257,12 @@ export function installCua() {
         records.set(window.windowId,window)
         return getWindow(window.windowId)
       },
-      getWindow
+      async waitForNewWindow(options) {
+        const {window}=await call('waitForNewWindow',options)
+        records.set(window.windowId,window)
+        return getWindow(window.windowId)
+      },
+      getWindow:async selector=>getWindow(selector)
     }
     if (selectedApps.size>=512) selectedApps.delete(selectedApps.keys().next().value)
     selectedApps.set(id,handle)

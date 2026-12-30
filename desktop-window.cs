@@ -19,7 +19,7 @@ public static class DshWindow {
     public class Action {
         public string method, appId, windowId, snapshotId, key, text, button, owner;
         public int width, height, x, y, toX, toY, lines, deltaLinesX, deltaLinesY, count;
-        public bool useSystemInput,point,held;
+        public bool useSystemInput,point,held,trackWindows;
         public int holdMs,ticket;
         public string expectedAumid, direction;
     }
@@ -30,6 +30,7 @@ public static class DshWindow {
     delegate bool Callback(IntPtr hwnd, IntPtr param);
     [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr param);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd, int command);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
@@ -258,8 +259,14 @@ public static class DshWindow {
         var windows = new List<object>();
         var seen = new HashSet<string>();
         bool listing = a.method=="getApps", binding=a.method=="appBindings";
+        // Helper-only baseline. Remember even hidden/cloaked handles without
+        // reading their titles. Restoring an old window is not opening one.
+        var existing=a.trackWindows ? new List<string>() : null;
+        IntPtr source=a.method=="getWindows" && a.windowId!=null
+            ? new IntPtr(Int64.Parse(a.windowId.Split(':')[2])) : IntPtr.Zero;
         int failures = 0;
         bool enumerated = EnumWindows(delegate(IntPtr h, IntPtr unused) {
+            if (existing!=null) existing.Add(h.ToInt64().ToString());
             bool failed;
             var t = Identify(h,out failed,false,a.appId,binding);
             if (failed) failures++;
@@ -276,6 +283,7 @@ public static class DshWindow {
                 bool measured=!minimized && GetWindowRect(h,out outer);
                 // Identify already excludes invisible and DWM-cloaked windows.
                 windows.Add(new { t.windowId, appName=t.name, title=title.ToString(),
+                    owned=source!=IntPtr.Zero && GetWindow(h,4)==source, // GW_OWNER
                     outerSize=measured ? new {width=outer.right-outer.left,height=outer.bottom-outer.top} : null,
                     bounds=ScreenRect(VisibleFrame(h)), isOnScreen=!minimized, onCurrentSpace=(bool?)null,
                     foreground=h==GetForegroundWindow(), minimized });
@@ -287,7 +295,8 @@ public static class DshWindow {
         if (listing && apps.Count==0 && failures>0)
             throw new InvalidOperationException("没有可用的普通权限窗口。有 " + failures + " 个窗口无法核对所属账户或权限，请在同一账户打开普通应用后重试。");
         if (listing || binding) return new { state="ok", apps };
-        return new { state="ok", windows };
+        // Absence from EnumWindows alone is never evidence of closure.
+        return new { state="ok", windows, existing, closed=source!=IntPtr.Zero && !IsWindow(source) };
     }
 
     static Target Verify(Action a, IntPtr hwnd, bool allowMinimized=false) {

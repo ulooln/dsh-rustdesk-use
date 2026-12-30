@@ -204,7 +204,24 @@ public class CuaShowSample : Form {
                         form.Controls.AddRange(new Control[] {box, button, check, label});
                     }));
                     Console.WriteLine("ready");
-                    while ((command=Console.ReadLine())=="messages" || command=="arm" || command=="ctrl") {
+                    while ((command=Console.ReadLine())=="messages" || command=="arm" || command=="ctrl" || command=="dialogs") {
+                        if (command=="dialogs") {
+                            form.Invoke(new System.Action(delegate {
+                                var open=new Button { Text="Open dialog", Top=38, Left=130, Width=120 };
+                                open.Click += delegate {
+                                    var popup=new CuaShowSample { Text="Review", Width=235, Height=110, ShowInTaskbar=false };
+                                    var change=new Button { Text="Change", Width=90 };
+                                    var close=new Button { Text="Dismiss", Left=100, Width=90 };
+                                    change.Click += delegate { popup.Text="Reviewed"; };
+                                    close.Click += delegate { popup.BeginInvoke(new System.Action(popup.Close)); };
+                                    popup.Controls.AddRange(new Control[] {change,close});
+                                    popup.Show(form);
+                                };
+                                form.Controls.Add(open);
+                            }));
+                            Console.WriteLine("ready");
+                            continue;
+                        }
                         if (command=="ctrl") {
                             form.Invoke(new System.Action(delegate { Console.WriteLine(button.ctrlClicks); }));
                             continue;

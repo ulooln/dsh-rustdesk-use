@@ -381,6 +381,30 @@ test('real DSH Node REPL keeps variables, objects, AX and screenshot handles acr
     assert.deepEqual(waited.slice(8).map(a=>a.method),['selectText','performAction','click','invoke'])
     assert.ok(waited.slice(8).every(a=>a.windowId===windowId && a.locator && !a.snapshotId))
     assert.deepEqual(waited[10].modifiers,['ctrl'])
+    const child={windowId:'12:34:56',title:'Review'}
+    const flow=[]
+    base.dispatch=async action=>{
+      flow.push(action)
+      const reply={state:'ok',...verified,observations:[]}
+      if (action.method==='invoke') return {...reply,verification:{...verified,window:child}}
+      if (action.method==='waitForWindowClosed') return {...reply,closed:true}
+      return {...reply,window:action.method==='waitForTitleChange'?{...child,title:'Done'}:child}
+    }
+    const windows=await run(`
+      const opened=await saveButton.invoke({verify:{windowOpened:{dialog:true}}})
+      const popup=await app.getWindow(opened.verification.window)
+      const titleBefore=popup.title
+      const samePopup=await dialog.waitForDialog({title:'Review'})
+      const created=await app.waitForNewWindow({title:'Review'})
+      await popup.waitForTitleChange({title:'Done'})
+      const titleAfter=popup.title
+      await popup.waitForWindowClosed()
+      ;[titleBefore,titleAfter,popup.title===undefined,popup===samePopup,popup===created]
+    `)
+    assert.deepEqual(windows.value,['Review','Done',true,true,true],windows.message)
+    assert.equal(windows.actions[0].verification.windowId,child.windowId)
+    assert.doesNotMatch(JSON.stringify(windows.actions),/Review/)
+    assert.deepEqual(flow.map(a=>a.windowId),[windowId,windowId,undefined,child.windowId,child.windowId])
     base.dispatch=async action=>action.method==='getCapabilities'?{state:'ok',methods:['getApps']}:
       action.method==='getApps'?{state:'ok',apps:[{name:'Legacy',appId}]}:reply(action)
     const fallback=await run('const oldState=await cua.getState(); oldState.apps[0].displayName')

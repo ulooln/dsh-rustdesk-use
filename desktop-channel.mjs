@@ -156,7 +156,10 @@ export const inputGap = Object.freeze({
   useSystemInput:Object.freeze({quietForMs:500,maxWaitMs:1000,events:'all'})
 })
 export const maxClickHoldMs = 5000
-export const waitMethods = ['waitForWindow','waitForElement','waitForElementGone','waitForText','waitForIdle','waitForChange']
+export const transitionMethods = ['waitForNewWindow','waitForDialog','waitForWindowClosed','waitForTitleChange']
+export const windowWaitMethods = ['waitForWindow',...transitionMethods]
+export const appWaitMethods = ['waitForWindow','waitForNewWindow']
+export const waitMethods = [...windowWaitMethods,'waitForElement','waitForElementGone','waitForText','waitForIdle','waitForChange']
 export const locatorMethods = ['click','invoke','setValue','selectText','performAction']
 export const verifiableMethods = ['click','invoke','setValue','selectText','performAction','pressKey','typeText','paste','drag','scroll']
 export const computerMethods = [...basicComputerMethods,...accessibilityMethods,...appMethods,...nativeInputMethods,...waitMethods]
@@ -390,11 +393,13 @@ function waitOptions(args,method,need,nested=false) {
     out[key]=n
   }
   need(out.stableMs<out.timeoutMs && (method!=='waitForIdle'||out.stableMs>0),'stableMs')
-  if (method==='waitForWindow') {
-    need((args.title!==undefined)!==(args.titleIncludes!==undefined),'title / titleIncludes')
-    const key=args.title===undefined?'titleIncludes':'title'
-    allowed.push(key)
-    literal(key,1024)
+  if (windowWaitMethods.includes(method) && method!=='waitForWindowClosed') {
+    if (method==='waitForWindow' || args.title!==undefined || args.titleIncludes!==undefined) {
+      need((args.title!==undefined)!==(args.titleIncludes!==undefined),'title / titleIncludes')
+      const key=args.title===undefined?'titleIncludes':'title'
+      allowed.push(key)
+      literal(key,1024)
+    }
   } else if (method==='waitForText') {
     allowed.push('text')
     literal('text',4096)
@@ -415,19 +420,53 @@ function waitOptions(args,method,need,nested=false) {
       out.gone=args.gone
     }
   }
-  if (!nested) allowed.push('method','appId',...(method==='waitForWindow'?[]:['windowId']))
+  if (!nested) allowed.push('method','appId',...(appWaitMethods.includes(method)?[]:['windowId']))
   for (const k of Object.keys(args)) need(args[k]===undefined || allowed.includes(k),k)
   return out
 }
 
 export function verifyMethod(v) {
+  if (v.windowOpened!==undefined) return v.windowOpened?.dialog===true?'waitForDialog':'waitForNewWindow'
+  if (v.windowClosed!==undefined) return 'waitForWindowClosed'
+  if (v.titleChanged!==undefined) return 'waitForTitleChange'
+  if (v.changed && ['role','name','automationId','text'].every(k=>v[k]===undefined)) return 'waitForChange'
   return v.text!==undefined?'waitForText':v.gone?'waitForElementGone':'waitForElement'
+}
+
+export function verificationCondition(v) {
+  const {windowOpened,windowClosed,titleChanged,changed,...rest}=v
+  const {title,titleIncludes}=windowOpened ?? titleChanged ?? {}
+  return {...rest,...(title!==undefined && {title}),...(titleIncludes!==undefined && {titleIncludes}),method:verifyMethod(v)}
+}
+
+// Keep verification declarative and idempotent across host, wire and helper validation.
+function verificationOptions(v,need) {
+  const method=verifyMethod(v)
+  if (windowWaitMethods.includes(method)) {
+    const key=v.windowOpened!==undefined?'windowOpened':v.windowClosed!==undefined?'windowClosed':'titleChanged'
+    const {[key]:condition,...times}=v
+    const result=waitOptions(times,'waitForWindowClosed',need,true)
+    if (key==='windowClosed') need(condition===true,key)
+    else if (condition!==true) {
+      need(condition && typeof condition==='object' && !Array.isArray(condition),key)
+      for (const field of Object.keys(condition))
+        need(field==='title' || field==='titleIncludes' || (key==='windowOpened' && field==='dialog' && typeof condition.dialog==='boolean'),field)
+      const {dialog,...filter}=condition
+      waitOptions(filter,method,need,true)
+    }
+    return {...result,[key]:condition}
+  }
+  const {changed,...rest}=v
+  need(changed===undefined || changed===true,'changed')
+  return {...waitOptions(rest,method,need,true),...(changed && {changed:true})}
 }
 
 export function computerAction(args) {
   const method = args?.method
   function need(ok, name) { if (!ok) throw new Error('Computer Use 参数无效或缺少 ' + name) }
   need(computerMethods.includes(method),'method')
+  for (const key of ['windowOpened','windowClosed','titleChanged','changed','dialog'])
+    need(args[key]===undefined,'verify / '+key)
   const action = {method}
   if (args.locator!==undefined) {
     const locator=args.locator
@@ -442,7 +481,7 @@ export function computerAction(args) {
   if (args.verify!==undefined) {
     const v=args.verify
     need(verifiableMethods.includes(method) && v && typeof v==='object' && !Array.isArray(v),'verify')
-    action.verify=waitOptions(v,verifyMethod(v),need,true)
+    action.verify=verificationOptions(v,need)
   }
   if (!waitMethods.includes(method)) {
     for (const k of ['timeoutMs','intervalMs','stableMs','title','titleIncludes','role','name','automationId','enabled'])
@@ -516,7 +555,7 @@ export function computerAction(args) {
   }
   token('appId',/^[a-f0-9]{24}$/)
   if (waitMethods.includes(method)) {
-    if (method!=='waitForWindow') token('windowId',/^\d{1,10}:\d{1,20}:\d{1,20}$/)
+    if (!appWaitMethods.includes(method)) token('windowId',/^\d{1,10}:\d{1,20}:\d{1,20}$/)
     return {...action,...waitOptions(args,method,need)}
   }
   if (method === 'getWindows' || appMethods.includes(method)) return action

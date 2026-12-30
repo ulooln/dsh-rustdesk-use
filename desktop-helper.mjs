@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import { join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
-import { waitMethods, verifyMethod, nativeGesture, actionQuery, coordinateFrames, observationStore, elementPointer, treeRequest, validActions, validActionSchema, validHover,
+import { waitMethods, windowWaitMethods, verificationCondition, nativeGesture, actionQuery, coordinateFrames, observationStore, elementPointer, treeRequest, validActions, validActionSchema, validHover,
   computerAction, computerMethods, basicComputerMethods, appMethods, discoveryMethods, pointerMethods,
   inputGap, recentActivityWindowMs, maxTreeBytes, treeLifetime, nativeInputMethods, eventMethods, holdTimeoutMs, maxClickHoldMs, inputMethods, inputBlock, listenForPair, packets, pairingCode, writePacket, newerHelper } from './desktop-channel.mjs'
 import { encode, identifier, partsOf, receive, sha256 } from './wire.mjs'
@@ -1115,7 +1115,7 @@ export async function desktopComputer(action,signal,locations=cuaLocations,catal
         if (caps.sessionLocked!==false) { locked=true; throw Error('CUA_LOCKED') }
         if (typeof caps.permissions?.accessibility!=='boolean' ||
             typeof caps.permissions?.screenRecording!=='boolean') throw Error('CUA_STATE')
-        if (method==='getCapabilities') return {state:'ok',methods:caps.permissions.accessibility?computerMethods:[...basicComputerMethods,...appMethods,'waitForWindow'],native:{
+        if (method==='getCapabilities') return {state:'ok',methods:caps.permissions.accessibility?computerMethods:[...basicComputerMethods,...appMethods,...windowWaitMethods],native:{
           available:true,version:cuaVersion,accessibility:caps.permissions.accessibility,screenRecording:caps.permissions.screenRecording}}
         checking=true
         if (method==='activate') {
@@ -1157,7 +1157,7 @@ export async function desktopComputer(action,signal,locations=cuaLocations,catal
       provider.reason='unavailable'
     }
   }
-  if (method==='getCapabilities') return {state:'ok',methods:[...basicComputerMethods,'app.show','waitForWindow'],native:{available:false,reason:provider.reason}}
+  if (method==='getCapabilities') return {state:'ok',methods:[...basicComputerMethods,'app.show',...windowWaitMethods],native:{available:false,reason:provider.reason}}
   return nativeWindow(action,signal)
 }
 
@@ -1478,7 +1478,7 @@ export function activitySession(signal,locations,{connect=connectInput,inspect=n
   const lost=()=>({state:'blocked',executed:false,reason:'activity_unavailable',
     message:'无法核对近期窗口活动，已停止本次操作。请重新截图或读取控件树。'})
 
-  async function run(action,owner,dispatch) {
+  async function run(action,owner,dispatch,expectClose=false) {
     const {method,windowId,appId}=action
     if (!windowId || !owner || actionQuery(method)) return dispatch()
     const reading=observed(method), release=eventMethods.includes(method) && action.direction==='up'
@@ -1543,7 +1543,9 @@ export function activitySession(signal,locations,{connect=connectInput,inspect=n
               peer.pending??='agent'
           // Watches are single-hit. Renew after our own action without
           // overwriting the input/AX pipe's current element snapshot.
-          if (!watch.pending) await arm(watch)
+          // Re-reading a window just destroyed by its own Close button fails.
+          // Keep the prior watch until Win32 confirms closure or the next read.
+          if (!watch.pending && !expectClose) await arm(watch)
         }
       } catch {
         signal.throwIfAborted()
@@ -1587,14 +1589,34 @@ function axRow(line) {
   return row
 }
 
-function evaluateWait(action,reply) {
-  const {method}=action
-  if (method==='waitForWindow') {
+function windowBaseline({method,windowId},reply) {
+  const source=reply.windows.find(w=>w.windowId===windowId)
+  if (reply.windows.length>=100 || (windowId && !source)) return
+  if (method==='waitForTitleChange') return {title:source.title}
+  if (method==='waitForWindowClosed') return reply.closed===false ? {} : undefined
+  // The worker keeps hidden titles private. Only handles are needed for
+  // exclusion, and they never enter a tool result or the paired transport.
+  if (!Array.isArray(reply.existing)) return
+  return {handles:new Set([...reply.existing,...reply.windows.map(w=>w.windowId.split(':')[2])])}
+}
+
+function evaluateWait(action,reply,before) {
+  const {method,windowId}=action
+  if (windowWaitMethods.includes(method)) {
+    const source=reply.windows.find(w=>w.windowId===windowId)
+    if (method==='waitForWindowClosed')
+      return reply.closed===true && !source ? {key:'closed',closed:true} : {}
+    if (method==='waitForDialog' && !source) return {incomplete:true}
     const rows=reply.windows.filter(w=>!w.minimized && w.isOnScreen!==false &&
-      (action.title!==undefined?w.title===action.title:w.title?.includes(action.titleIncludes)))
+      (method!=='waitForTitleChange' || (w===source && w.title!==before.title)) &&
+      (method!=='waitForDialog' || (w.owned===true && w!==source)) &&
+      !before?.handles?.has(w.windowId.split(':')[2]) &&
+      (action.title!==undefined?w.title===action.title:!action.titleIncludes || w.title?.includes(action.titleIncludes)))
     if (rows.length>1) return {ambiguous:true}
     if (reply.windows.length>=100) return {incomplete:true}
-    return rows.length ? {key:rows[0].windowId,window:rows[0]} : {}
+    if (!rows.length) return {}
+    const window=rows[0]
+    return {key:method==='waitForTitleChange'?window.title+'\0':window.windowId,window}
   }
   const tree=reply.treeData.toString('utf8')
   let incomplete=reply.truncated || reply.hasUnreadableElements
@@ -1624,21 +1646,26 @@ function evaluateWait(action,reply) {
 
 // One channel request, many local reads. The polling loop never receives
 // the command that triggered verification, so cannot replay an input.
-export async function waitForDesktop(action,{read,signal,now=()=>performance.now(),sleep=delay}) {
+export async function waitForDesktop(action,{read,signal,now=()=>performance.now(),sleep=delay,before}) {
   const {method,appId,windowId,timeoutMs,intervalMs,stableMs}=action
   const start=now(), end=start+timeoutMs
-  let key,since,baseline,polls=0,incomplete=false
+  let key,since,baseline=before?.key,polls=0,incomplete=false
   const stats=()=>({polls,elapsedMs:Math.round(now()-start)})
   const fail=(reason,message)=>({state:'error',reason,message,executed:false,verified:false,...stats()})
   while (now()<end) {
     signal.throwIfAborted()
     polls++
-    const reply=await read()
+    const initial=!before && (method==='waitForNewWindow' || method==='waitForTitleChange')
+    const reply=await read(initial)
     signal.throwIfAborted()
     if (reply.state!=='ok') return {...reply,verified:false,...stats()}
     if (reply.recentActivity || reply.activityUnavailable)
       return fail('window_activity','窗口活动发生变化或无法确认，请重新观察后再操作。')
-    const match=evaluateWait(action,reply)
+    if (initial) {
+      before=windowBaseline(action,reply)
+      if (!before) return fail('baseline_unavailable','无法取得完整的初始窗口状态，请重新检查窗口。')
+    }
+    const match=evaluateWait(action,reply,before)
     if (now()>end) break
     if (match.ambiguous) return fail('wait_ambiguous','有多个匹配项，请指定更精确的窗口标题或控件属性。')
     incomplete=!!match.incomplete
@@ -1647,6 +1674,7 @@ export async function waitForDesktop(action,{read,signal,now=()=>performance.now
     if (key && key!==baseline && now()-since>=stableMs) {
       return {state:'ok',method,appId,windowId,verified:true,...stats(),
         ...(match.window && {window:match.window}),
+        ...(match.closed && {closed:true}),
         ...(match.elementId && {elementId:match.elementId,snapshotId:match.snapshotId})}
     }
     const remaining=end-now()
@@ -1663,14 +1691,21 @@ export async function verifyDesktopResult(result,verify,wait,signal) {
   try {
     if (result.dispatched===false) outcome={reason:'not_dispatched'}
     else if (result.recentActivity || result.activityUnavailable) outcome={reason:'window_activity'}
-    else outcome=await wait({...verify,method:verifyMethod(verify)})
+    else outcome=await wait(verificationCondition(verify))
   } catch {
     signal.throwIfAborted()
     outcome={reason:'observation_failed'}
   }
   const verified=outcome.verified===true
   const verification={verified,polls:outcome.polls??0,elapsedMs:outcome.elapsedMs??0}
-  if (verified) return {...result,verification}
+  if (verified) {
+    if (outcome.window || outcome.closed || verify.changed)
+      Object.assign(verification,{method:outcome.method,appId:outcome.appId,windowId:outcome.windowId})
+    if (outcome.window) verification.window=outcome.window
+    if (outcome.closed) verification.closed=true
+    if (verify.changed) verification.changed=true
+    return {...result,verification}
+  }
   const dispatched=result.dispatched!==false
   return {state:'error',reason:'verification_failed',dispatched,verification:{...verification,reason:outcome.reason??'observation_failed'},
     message:(dispatched?'操作已派发，未能验证结果。请先观察窗口，勿重复操作。':'操作未派发，未验证结果。')+(outcome.message??'')}
@@ -1727,18 +1762,24 @@ function windowSession(computer,signal,animation,locations,inputs,activity,check
     }
     const block=inputBlock(action,true)
     if (block) await inputs.clear()
-    const wait=condition=>waitForDesktop({...condition,appId,windowId},{signal,read:async()=>{
+    const sample=async(condition,initial=false,reader=trees)=>{
       const denied=await checkDesktop()
       if (denied) return denied
-      if (condition.method==='waitForWindow')
-        return computer({method:'getWindows',appId},signal,locations,catalog)
+      if (windowWaitMethods.includes(condition.method)) {
+        const trackWindows=initial && ['waitForNewWindow','waitForDialog'].includes(condition.method)
+        return computer({method:'getWindows',appId,...(windowId && {windowId}),...(trackWindows && {trackWindows})},signal,locations,catalog)
+      }
       const read={method:'getAccessibilityTree',appId,windowId,polling:true}
-      return activity.run(read,client,()=>trees.run(read,client))
-    }})
+      return activity.run(read,client,()=>reader.run(read,client))
+    }
+    const wait=(condition,before)=>waitForDesktop({...condition,appId,windowId},{
+      signal,before,read:initial=>sample(condition,initial)})
     let result=block
-    if (verify && !result) {
+    const condition=verify && verificationCondition(verify)
+    const windowCheck=condition && windowWaitMethods.includes(condition.method)
+    if (verify && !windowCheck && !result) {
       const caps=await computer({method:'getCapabilities'},signal,locations,catalog)
-      if (caps.native?.accessibility!==true || !caps.methods?.includes(verifyMethod(verify)))
+      if (caps.native?.accessibility!==true || !caps.methods?.includes(condition.method))
         result={state:'blocked',reason:'verification_unavailable',executed:false,message:'原生辅助功能不可用，未派发需验证的动作。'}
     }
     // Keep retries confined to observation. Resolve a fresh snapshot in this
@@ -1763,14 +1804,43 @@ function windowSession(computer,signal,animation,locations,inputs,activity,check
         }
       }
     }
+    // Snapshot as late as possible, after resolving the locator. A fresh AX
+    // read on the action's own pipe would invalidate its selected element.
+    let before
+    if (!result && (windowCheck || verify?.changed)) {
+      const reader=windowCheck ? null : accessibilitySession(signal,locations)
+      try {
+        const reply=await sample(condition,true,reader)
+        if (reply.state!=='ok') result={...reply,executed:false}
+        else if (reply.recentActivity || reply.activityUnavailable)
+          result={state:'blocked',reason:'window_activity',executed:false,message:'窗口活动发生变化，请重新观察。'}
+        else if (windowCheck) before=windowBaseline({...condition,windowId},reply)
+        else if (!reply.truncated && !reply.hasUnreadableElements) {
+          const match=evaluateWait(condition,reply)
+          if (!match.incomplete && !match.ambiguous) {
+            if (condition.method==='waitForChange') before={key:match.key}
+            else if (!match.key) before={}
+            else result={state:'blocked',reason:'condition_already_met',executed:false,
+              message:'操作前已满足验证条件，无法确认状态变化，未执行。'}
+          }
+        }
+      } catch {
+        signal.throwIfAborted()
+        result={state:'blocked',reason:'baseline_unavailable',executed:false,message:'读取操作前状态失败，未执行。请检查目标窗口。'}
+      } finally { await reader?.clear() }
+      if (!result && !before) result={state:'blocked',reason:'baseline_unavailable',executed:false,
+        message:'无法取得完整的操作前状态，未执行。请重新观察目标窗口。'}
+      if (!result) result=await checkDesktop()
+      signal.throwIfAborted()
+    }
     if (!result && waiting) {
       result=await inputs.dispatch(action,inputOwner,owner) ?? await wait(action)
       if (method!=='waitForElement') await trees.clear()
     } else if (!result) {
       result=await activity.run(action,inputOwner,async()=>await inputs.dispatch(action,inputOwner,owner) ??
-        (accessibility ? await trees.run(action,treeOwner) : await computer(action,signal,locations,catalog)))
+        (accessibility ? await trees.run(action,treeOwner) : await computer(action,signal,locations,catalog)),verify?.windowClosed)
       if (verify) {
-        result=await verifyDesktopResult(result,verify,wait,signal)
+        result=await verifyDesktopResult(result,verify,c=>wait(c,before),signal)
       }
       if (verify || locator) await trees.clear()
     }
@@ -1785,6 +1855,7 @@ function windowSession(computer,signal,animation,locations,inputs,activity,check
       if (windowId) { try { animation?.control?.(owner,'unpoint') } catch {} }
     }
     if (multi && result.state==='ok') views.reconcile(action,client,result)
+    if (result.closed===true || result.verification?.closed===true) views.drop(s=>s.windowId===windowId)
     if (result.recentActivity || result.activityUnavailable || (hover && result.heldInputs?.length)) {
       frames.clear()
       if (method!=='getAccessibilityTree') await trees.clear()
@@ -1901,7 +1972,7 @@ export async function serveDesktop(socket, { inspect = desktopState, run = handl
           const workspaceExec = !!(await sandbox())
           result = encode({...info,sessionId,user,interactive,elevated:false,integrity:status.integrity,helperVersion:pkg.version,commandsWhenLocked:true,
             cueProtocol:1,computerProtocol:3,performanceProtocol:1,observationProtocol:1,objectProtocol:1,pointerProtocol:1,elementProtocol:1,windowMessageProtocol:1,applicationProtocol:1,inputProtocol:1,activityProtocol:1,desktopIdentity:status.sid ? sha256(Buffer.from(status.sid)) : undefined,
-            computerUse:true,waitProtocol:1,locatorProtocol:1,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
+            computerUse:true,waitProtocol:1,locatorProtocol:1,transitionProtocol:1,workspaceExec,...(!workspaceExec && {sandboxIssue:sandboxIssue ||
               '写入沙箱组件缺失或校验失败，请检查桌面助手并重新配对。'})})
           log('已配对 Windows 工作区 ' + project + ' · ' + user + ' · Session ' + sessionId)
         }
