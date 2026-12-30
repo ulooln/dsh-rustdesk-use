@@ -6,9 +6,13 @@
 
 ## 直接从已提交的源码打包
 
-插件 TGZ 通过 `package.json` 声明 `ssh2` 依赖，由插件安装器解析。单独解包到源码目录时，需要补齐运行依赖。Windows 助手 ZIP 不使用这个主控端依赖。
+插件 TGZ 已包含 `vendor/ssh2.cjs` 和 `vendor/ssh2.NOTICES.txt`。Windows 助手 ZIP 无需这两个主控端文件。
 
 使用仓库已有的 `windows-update.json`，正常构建无需重写更新清单。
+
+仅维护者更新 Windows 登录库时才需重新生成内置组件。在仓库根目录执行 `npm ci --prefix scripts/ssh2-build --ignore-scripts` 和 `node scripts/build-ssh2.mjs`，再运行 `node --test test/platform.test.mjs`。独立锁文件固定构建依赖和校验值。打包时排除两个可选原生扩展，沿用 ssh2 自带的回退实现。构建目录不会随插件安装。
+
+构建并核验两个安装包。
 
 ```sh
 python3 -B scripts/package.py
@@ -29,8 +33,8 @@ Get-Content -LiteralPath .\dist\SHA256SUMS | ForEach-Object {
 
 | 文件 | 用途 |
 | --- | --- |
-| `dsh-rustdesk-use-0.2.4-beta.6.tgz` | 安装在 DSH 服务端。内容由 `package.json` 的 `files` 字段决定，归档前缀是 `package/` |
-| `dsh-rustdesk-use-windows-0.2.4-beta.6.zip` | 需要交互桌面时可在目标机手动安装。内含助手、运行器脚本、安装和移除入口、清单与离线说明 |
+| `dsh-rustdesk-use-0.2.4-beta.7.tgz` | 安装在 DSH 服务端。内容由 `package.json` 的 `files` 字段决定，归档前缀是 `package/` |
+| `dsh-rustdesk-use-windows-0.2.4-beta.7.zip` | 需要交互桌面时可在目标机手动安装。内含助手、运行器脚本、安装和移除入口、清单与离线说明 |
 | `SHA256SUMS` | 校验同批构建的两个文件。请从可信来源取得校验清单 |
 
 可以把输出目录作为第一个参数，例如 `python3 -B scripts/package.py ./dist-local`。脚本回读安装包并核对文件和版本。ZIP 与面板使用同一份 Windows 组件清单。安装脚本可以在解压后的目录运行 `.\desktop-setup.ps1 -VerifyOnly` 做只读检查。

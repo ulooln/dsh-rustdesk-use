@@ -97,11 +97,19 @@ const genericFailure = 'RustDesk 隧道未能连接。请核对 ID、设备密�
 function failure(line) {
   const text = line.trim()
   if (!text || /^listening on 127\.0\.0\.1:/i.test(text)) return
+  // rdcli's listener reports each completed Pipe independently. A client
+  // (e.g. ssh-keyscan on Windows) can reset its socket while the port lives.
+  if (/^tunnel:\s*(?:local|peer|remote) side:/i.test(text)) return
   if (/address already in use|bind 127\.0\.0\.1/i.test(text)) return '本地端口被占用，请关闭重复隧道或换一个端口。'
-  if (/wrong password|invalid password|password is wrong/i.test(text)) return 'RustDesk 设备密码错误，请重新输入。'
-  if (/login required|token|sign in/i.test(text)) return '服务器要求账户登录，请先在主控端登录 RustDesk。'
-  if (/permission|denied/i.test(text)) return '连接被拒绝，请检查被控端 TCP 隧道授权。'
-  if (/offline|not exist|not found/i.test(text)) return '远端未在线或 ID 不存在，请核对主机与服务器。'
+  if (/wrong password|invalid password|password is wrong|empty password/i.test(text)) return 'RustDesk 设备密码错误，请重新输入。'
+  if (/login required|(?:invalid|expired|missing) token|token (?:is )?(?:required|expired|invalid)|sign in/i.test(text))
+    return '服务器要求账户登录，请先在主控端登录 RustDesk。'
+  if (/peer .*2FA|2FA code/i.test(text)) return 'RustDesk 设备要求二次验证，请在桌面客户端中建立手动隧道。'
+  if (/permission denied|no permission|permission (?:is )?(?:required|disabled)|access denied|not allowed|(?:tunnel(?:ing)?|forwarding) (?:is )?(?:disabled|denied)/i.test(text))
+    return '连接被拒绝，请检查被控端 TCP 隧道授权。'
+  if (/peer rejected login|no password access/i.test(text)) return 'RustDesk 被控端拒绝登录，请核对访问方式和设备密码。'
+  if (/key mismatch|key overuse/i.test(text)) return 'RustDesk 服务器拒绝连接，请核对自选服务器及其公钥配置。'
+  if (/offline|(?:peer|id|desktop) (?:does )?not (?:exist|found)/i.test(text)) return '远端未在线或 ID 不存在，请核对主机与服务器。'
   if (/^(?:tunnel|error|fatal)\b|\b(?:failed|failure|refused|timeout|timed out|unable|cannot)\b/i.test(text))
     return genericFailure
 }
@@ -172,13 +180,19 @@ export async function startManaged(home, t, password, signal, deps = {}) {
         append(line)
         if (!ready && !closed && line.trim() === 'listening on 127.0.0.1:' + t.port + ', forwarding to 127.0.0.1:22') {
           ready = true
+          problem = undefined
           clearTimeout(timer)
           signal.removeEventListener('abort', cancel)
           resolve(handle)
         } else if (line.trim()) {
           const issue = failure(line)
-          if (issue) problem = issue
-          if (ready && line.trim().startsWith('tunnel:')) return finish(problem || genericFailure)
+          if (!ready) {
+            if (issue) problem = issue
+          } else if (issue && issue !== genericFailure && /^tunnel:/i.test(line.trim())) {
+            // Only a specific rejection ends the active listener. Retain
+            // other diagnostics and let SSH report the operation's outcome.
+            return finish(issue)
+          }
         }
       }
     })

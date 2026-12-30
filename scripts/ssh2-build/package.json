@@ -1,0 +1,9 @@
+{
+  "name": "dsh-rustdesk-ssh2-build",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "ssh2": "2.0.0",
+    "esbuild": "0.28.2"
+  }
+}

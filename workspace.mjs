@@ -268,8 +268,14 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
 
   function connectionError(link, err, message = err.message) {
     const tunnel = link.managed?.diagnostic?.()
-    const log = [tunnel && '[rdcli]\n' + tunnel.slice(-2100), err.diagnostic].filter(Boolean)
-    return errorWithDiagnostic(message, log.join('\n'))
+    // An abort from rdcli already carries its transcript. Compare the whole
+    // block before clipping it so a long transcript isn't appended twice.
+    const detail = err.diagnostic || ''
+    if (!tunnel) return errorWithDiagnostic(message, detail)
+    if (detail.includes('[rdcli]\n' + tunnel)) return errorWithDiagnostic(message, detail)
+    if (detail.includes(tunnel))
+      return errorWithDiagnostic(message, detail.replace(tunnel, () => '[rdcli]\n' + tunnel))
+    return errorWithDiagnostic(message, '[rdcli]\n' + tunnel.slice(-2100) + (detail ? '\n' + detail : ''))
   }
 
   async function change(key, value, createOnly, workspaceId, keep) {
@@ -438,6 +444,8 @@ export function createWorkspace(home, { send = createTransport(home), tunnel = o
     try { reply = await send(target, { op: 'open', project }, undefined, signal, undefined, link.report) }
     catch (err) {
       const fail = message => connectionError(link, err, message)
+      // rdcli's "permission denied" refers to tunnel access, not SSH login.
+      if (managed?.signal?.aborted && managed.signal.reason === err) throw fail()
       if (err.remoteCommand || err.sshSession) throw fail()
       const detail = err.diagnostic || err.message
       if (firstAttempt && err.unknownKey) {

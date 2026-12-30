@@ -22,7 +22,6 @@
 Node.js 24 下在仓库根目录运行下列命令。Windows 子进程测试只在 Windows 上运行。设置 `DSH_TOOLS_ENTRY` 为本地开发环境的 `@deepseek-ai/dsh-tools/lib/index.js` 绝对路径，才会运行真实 dsh 工具定义测试。测试临时目录可用 `VM_TEST_DIR` 指向一个已创建的专用目录。
 
 ```sh
-npm ci --ignore-scripts --omit=optional
 npm test
 ```
 

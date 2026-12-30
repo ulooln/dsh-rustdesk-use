@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { mkdtemp, writeFile, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import ssh2 from 'ssh2'
+import ssh2 from '../vendor/ssh2.cjs'
 import { managedAsset, binary, startManaged } from '../managed.mjs'
 import { openSSH, rustdeskApp, managedEnv } from '../control-platform.mjs'
 import { createHostKeys, hostAlias } from '../hostkey.mjs'
@@ -22,6 +22,20 @@ const fileId='A'.repeat(64), aclId='B'.repeat(64)
 const acl={file:'C:\\Users\\tester\\.ssh\\authorized_keys',users:['LAB\\other'],inherited:true}
 const report='DSH_KEY_ACCESS '+Buffer.from(JSON.stringify({...acl,fileId,aclId})).toString('base64')
 const fixtureKey=ssh2.utils.generateKeyPairSync('ed25519')
+
+test('Windows enrollment ships with no dependency build or native extension at install time',async()=>{
+  const read=name=>readFile(new URL('../'+name,import.meta.url),'utf8')
+  const pkg=JSON.parse(await read('package.json'))
+  const lock=JSON.parse(await read('package-lock.json'))
+  assert.equal(lock.version,pkg.version)
+  assert.deepEqual(Object.keys(lock.packages),[''])
+  assert.deepEqual({...pkg.dependencies,...pkg.optionalDependencies},{})
+  for(const stage of ['preinstall','install','postinstall','prepare']) assert.equal(pkg.scripts[stage],undefined)
+  for(const file of ['vendor/ssh2.cjs','vendor/ssh2.NOTICES.txt']) assert.ok(pkg.files.includes(file))
+  assert.match(await read('vendor/ssh2.NOTICES.txt'),/ssh2@2\.0\.0/)
+  assert.doesNotMatch(await read('vendor/ssh2.cjs'),/require\(["'](?:cpu-features|[^"']*\.node)["']\)/)
+  assert.equal(typeof ssh2.Client,'function')
+})
 
 test('select a pinned tunnel executable per host, refuse unsupported downloads and malformed assets',async()=>{
   const digests=new Set()

@@ -42,7 +42,7 @@ ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -E sha256
 
 | 主控端 | 首次配置 SSH 密钥 | 交换目录示例 |
 | --- | --- | --- |
-| Windows | 系统 OpenSSH 客户端与插件依赖 `ssh2`，无需 WSL | `C:\Users\dev\vm-exchange` |
+| Windows | 系统 OpenSSH 客户端，插件已内置 `ssh2`，无需 WSL | `C:\Users\dev\vm-exchange` |
 | Linux | OpenSSH 支持 `SSH_ASKPASS_REQUIRE=force`、连接复用及可写的 `/tmp` | `/home/dev/vm-exchange` |
 | macOS | 同 Linux。系统 RustDesk 可从「应用程序」目录打开 | `/Users/dev/vm-exchange` |
 
@@ -66,11 +66,11 @@ mkdir -p "$HOME/vm-exchange"
 在运行 Web 服务的账户、容器及 `DSH_HOME` 下操作。使用自定义 profile 时，请把下文的 `web` 换成启动时的名称。选一种方法安装。
 
 - 从 GitHub 安装时，稳定版使用 `github:ulooln/dsh-rustdesk-use`，测试版使用 `github:ulooln/dsh-rustdesk-use#dev`。在 GitHub 发布页看到的 Latest 指正式版。
-- 源码目录安装时，先确认分支。稳定版用 `main`，测试版用 `dev`。进入包含 `package.json` 的目录。包含 `package-lock.json` 的版本先运行 `npm ci --ignore-scripts --omit=optional`，再运行 `dsh plugin --profile web add "$PWD"`。保留此目录。Windows 首次用密码配置密钥时加载 [ssh2](https://github.com/mscdex/ssh2)，此操作无需本机 C++ 编译工具。使用已有密钥时仍走系统 OpenSSH。
+- 源码目录安装时，先确认分支。稳定版用 `main`，测试版用 `dev`。进入包含 `package.json` 的目录，运行 `dsh plugin --profile web add "$PWD"`。保留此目录。Windows 首次用密码配置密钥时加载插件内置的 [ssh2](https://github.com/mscdex/ssh2)，无需本机编译工具或安装脚本授权。使用已有密钥时仍走系统 OpenSSH。
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.6.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.7.tgz"
 ```
 
 ### 检查侧栏入口
@@ -80,7 +80,7 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，测试版的第二条应输出 `0.2.4-beta.6`。如果缺少包或版本不符，请核对 Web 服务实际使用的账户、容器、`DSH_HOME` 和 profile。
+第一条命令应列出 `dsh-rustdesk-use`，测试版的第二条应输出 `0.2.4-beta.7`。如果缺少包或版本不符，请核对 Web 服务实际使用的账户、容器、`DSH_HOME` 和 profile。
 
 重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
@@ -89,7 +89,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ### 从旧版升级
 
 1. 先结束正在执行的桌面操作，记录远端任务 ID。等传输完成，或在文件面板暂停、确认已出现待续传任务。
-2. 源码链接安装时，在原目录的对应分支运行 `git pull --ff-only`，Windows 主控端从旧版升级时再运行 `npm ci --ignore-scripts --omit=optional` 补齐登录依赖。若使用 TGZ，重新安装 `dsh-rustdesk-use-0.2.4-beta.6.tgz`。核对实际加载的版本，重启对应 Web 服务并刷新网页。
+2. 源码链接安装时，在原目录的对应分支运行 `git pull --ff-only`。若使用 TGZ，重新安装 `dsh-rustdesk-use-0.2.4-beta.7.tgz`。核对实际加载的版本，重启对应 Web 服务并刷新网页。
 3. 重新连接原主机。只用 SSH 时无需安装桌面助手。使用桌面时请按[更新通道说明](windows.md#更新通道)更新实际登录桌面的账户 B，重新配对并检查 `desktop.helperVersion`。仅刷新浏览器不会更新 Windows。
 4. 重新检查各通道的账户、目录和授权。有未完成的文件任务时回到原工作区及原 SSH 账户，在[待续传队列](files.md#断点续传)确认后继续。
 
@@ -207,6 +207,7 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 
 | 日志 | 如何判断 |
 | --- | --- |
+| `tunnel: local side` 和 `wsarecv` | 本地转发的一条连接被重置。单条记录无法判定整个隧道已断开。若连接失败，请继续查看 SSH 阶段、设备拒绝原因或 rdcli 退出信息 |
 | 未收到远端退出状态 | SSH 客户端未获得命令退出码。若提示已通过 SSH 身份验证，优先核对报错阶段和同时段的 Windows OpenSSH 事件 |
 | 远端退出码 255 | Windows 命令明确返回了 255。检查该阶段的 PowerShell 错误输出和运行器权限 |
 | 上传 node.exe | 进度按 Windows 报告的解压后字节数计算。实际续传位置以重新检查的结果为准 |

@@ -8,7 +8,7 @@
 | [RustDesk](https://github.com/rustdesk/rustdesk) | 用户另行安装客户端，负责被控端授权和手动隧道。插件不分发客户端。 |
 | [rdcli v0.2.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.2.0) | 自动模式在 Linux 主控端按需从上游获取独立进程。上游采用 [AGPL-3.0](https://github.com/4nkitd/rustdesk-cli/blob/v0.2.0/LICENSE)，见[对应源码](https://github.com/4nkitd/rustdesk-cli/tree/v0.2.0)。未随此仓库、插件包或 Windows 包分发。 |
 | [rdcli v0.5.0](https://github.com/4nkitd/rustdesk-cli/releases/tag/v0.5.0) | Windows 和 macOS 主控端按需下载上游程序用于回环端口映射。[对应源码](https://github.com/4nkitd/rustdesk-cli/tree/v0.5.0)及[许可证](https://github.com/4nkitd/rustdesk-cli/blob/v0.5.0/LICENSE)由上游提供。安装包不包含该程序。 |
-| [ssh2 2.0.0](https://www.npmjs.com/package/ssh2/v/2.0.0) | Windows 主控端首次用密码配置登录密钥时加载。插件安装器通过 npm 获取依赖，使用 [MIT 许可](https://github.com/mscdex/ssh2/blob/master/LICENSE)。测试机助手不加载此依赖。 |
+| [ssh2 2.0.0](https://www.npmjs.com/package/ssh2/v/2.0.0) | Windows 主控端首次用密码配置登录密钥时加载。采用上游的非原生扩展路径，使用 [MIT 许可](https://github.com/mscdex/ssh2/blob/master/LICENSE)。[插件内置文件](vendor/ssh2.cjs)与[依赖许可](vendor/ssh2.NOTICES.txt)由仓库的 `scripts/build-ssh2.mjs` [独立构建](docs/releasing.md)，不随 Windows 助手分发。 |
 | [OpenSSH](https://www.openssh.com/) 和 [Node.js](https://nodejs.org/) | 主控端需有 OpenSSH 和 Node.js。Windows 测试机缺少 node.exe 时默认由主控端通过 SSH 部署，也可选择让测试机直接下载并校验。仓库及标准脚本包不含二进制文件。 |
 
 ## DeepSeek Harness Node PTC

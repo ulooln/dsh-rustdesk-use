@@ -1,6 +1,6 @@
 {
   "name": "dsh-rustdesk-use",
-  "version": "0.2.4-beta.6",
+  "version": "0.2.4-beta.7",
   "description": "Build and test on Windows from DeepSeek Harness with RustDesk tunnels, SSH, interactive desktop automation and resumable SFTP transfers.",
   "author": "ulooln",
   "license": "MIT",
@@ -61,6 +61,8 @@
     "Remove-Desktop.cmd",
     "sandbox.mjs",
     "vendor/windows-acl.mjs",
+    "vendor/ssh2.cjs",
+    "vendor/ssh2.NOTICES.txt",
     "transport.mjs",
     "hostkey.mjs",
     "login.mjs",
@@ -105,9 +107,6 @@
   "engines": {
     "node": ">=22",
     "dsh": ">=0.2.2-rc.5"
-  },
-  "dependencies": {
-    "ssh2": "2.0.0"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-ptc-runtime-node": "*",

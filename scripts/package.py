@@ -78,7 +78,7 @@ def main():
     plugin = {name: read_source(name) for name in names}
     for entry in ("index.js", "client.js", "cordis.patch.yml", "icon.svg", "README.md",
                   "workspace.mjs", "text-tools.mjs", "transport.mjs", "managed.mjs", "deploy.mjs", "locale/zh.json", "locale/en.json",
-                  "control-platform.mjs", "windows-login.mjs"):
+                  "control-platform.mjs", "windows-login.mjs", "vendor/ssh2.cjs", "vendor/ssh2.NOTICES.txt"):
         if entry not in plugin:
             raise ValueError(f"Missing plugin file: {entry}")
     windows = {name: plugin[name] for name in (

@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.2.4-beta.7
+
+- 修复 Windows 主控端因单条本地连接重置而提前关闭 RustDesk 隧道的问题。监听进程仍在运行时继续等待 SSH 结果，保留明确的设备密码、隧道权限和离线提示。
+- 合并连接日志中重复附加的 rdcli 记录，分别展示隧道和 SSH 错误。
+- 插件内置 Windows 首次登录所需的 ssh2 组件。安装时无需运行 ssh2 或 cpu-features 的编译脚本，也无需更改 DSH 授权设置。
+
 ## v0.2.4-beta.6
 
 - DSH Web 主控端新增 Windows 和 macOS 的 x64、ARM64 自动隧道支持，保留 Linux 原有组件和缓存。被控端仍为 Windows。

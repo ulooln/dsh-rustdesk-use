@@ -4,7 +4,7 @@
 
 [中文](README.md) · [Setup and troubleshooting](docs/setup.md) · [Windows helper](docs/windows.md) · [Computer Use](docs/computer-use.md) · [File transfers](docs/files.md) · [Changes](CHANGELOG.md)
 
-**0.2.4-beta.6 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4-beta.7 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
 
 Use DeepSeek Harness Web on Linux, Windows or macOS to build and test software on a Windows PC or VM. RustDesk supplies the TCP tunnel. OpenSSH authenticates the host and login account. Pair an optional helper for tests that require an interactive desktop.
 
@@ -24,19 +24,18 @@ All three start with an SSH connection. A and B may be the same user or differen
 
 The plugin requires DSH Web, Node.js 22 or later (24 recommended) and the OpenSSH client including `ssh-keygen` and `ssh-keyscan`. Automatic tunneling supports x64 and ARM64 on Linux, Windows and macOS. Use the same service account, container, `DSH_HOME` and profile as your Web service. Replace `web` as needed.
 
-On Windows, use PowerShell and the Windows OpenSSH Client optional feature. Source installs need the `ssh2` dependency for first-time password enrollment. Linux and macOS use OpenSSH for enrollment. See the [host setup guide](docs/setup.md#2-准备主控端).
+On Windows, use PowerShell and the Windows OpenSSH Client optional feature. The plugin bundles `ssh2` for Windows password enrollment. No dependency build approvals are required. Linux and macOS use OpenSSH for enrollment. See the [host setup guide](docs/setup.md#2-准备主控端).
 
 ```sh
 git clone --branch dev https://github.com/ulooln/dsh-rustdesk-use.git
 cd dsh-rustdesk-use
-npm ci --ignore-scripts --omit=optional
 dsh plugin --profile web add "$PWD"
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-- For a linked checkout, run `git pull --ff-only` on `dev` in the original installation directory. On Windows, run `npm ci --ignore-scripts --omit=optional` to install the new first-login dependency. Keep the directory in place.
-- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.6.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
-- Confirm the version prints `0.2.4-beta.6`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
+- For a linked checkout, run `git pull --ff-only` on `dev` in the original installation directory. Keep the directory in place.
+- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.7.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
+- Confirm the version prints `0.2.4-beta.7`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
 - In the DSH GitHub installer, use `github:ulooln/dsh-rustdesk-use#dev` to opt into development builds. The default branch `main` tracks stable releases.
 - In an installed helper, use **D** to disconnect, then **C** to switch channels. Confirm the target version on Windows. A beta can roll back to the current stable build on `main`. **U** only checks the current channel. On `0.2.4-beta.1`, use **U** first. After returning to `0.2.3`, which has no **C** command, use **Q** and open the installer prepared by the dev plugin to try beta again. Switching the helper leaves the DSH plugin source unchanged.
 

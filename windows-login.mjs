@@ -11,8 +11,8 @@ export async function connectWindows(target,password,signal,hostKeys=createHostK
   const pins=await hostKeys.pinnedKeys(target,signal)
   const algorithms=[...new Set([...pins.values()].flatMap(type=>
     type==='ssh-rsa' ? ['rsa-sha2-512','rsa-sha2-256'] : [type]))]
-  const {default:ssh2}=await import('ssh2').catch(()=>{
-    throw new Error('Windows 主控端缺少 ssh2。请补齐插件依赖或使用已有的 SSH 私钥。')
+  const {default:ssh2}=await import('./vendor/ssh2.cjs').catch(()=>{
+    throw new Error('Windows 登录组件加载失败。请重新安装完整的插件包或使用已有的 SSH 私钥。')
   })
   signal.throwIfAborted()
   const client=new ssh2.Client()
