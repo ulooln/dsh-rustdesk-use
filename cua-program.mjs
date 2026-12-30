@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { posix, win32 } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { computerAction } from './desktop-channel.mjs'
+import { computerAction, desktopFailure } from './desktop-channel.mjs'
 import { installCua } from './cua-api.mjs'
 
 export const programSpec = ['cua_run_code',
@@ -184,7 +184,7 @@ export function createCuaPrograms(ctx) {
         current.throwIfAborted()
         record.state = reply.state
         for (const key of ['authorization','recentActivity','activityUnavailable','dispatched','foregroundChanged',
-          'verified','polls','elapsedMs','location','verification','truncated','hasUnreadableElements','heldInputs','releaseWithinMs','reminder','clipboardReplaced','timings']) {
+          'verified','polls','elapsedMs','idle','keyEffect','activation','location','verification','truncated','hasUnreadableElements','heldInputs','releaseWithinMs','reminder','clipboardReplaced','timings']) {
           if (reply[key]!==undefined) record[key]=reply[key]
         }
         // A window title is observation data, not part of the action log.
@@ -195,8 +195,10 @@ export function createCuaPrograms(ctx) {
         if (reply.state!=='ok') {
           // A refusal describes this step only. Earlier steps may have taken effect.
           if (reply.executed===false) record.executed=false
-          failure = {state:reply.state,reason:reply.reason,message:reply.message}
-          throw new Error(reply.message || reply.reason || '桌面操作失败。')
+          failure = desktopFailure(reply)
+          record.state = failure.state
+          record.reason = failure.reason
+          throw new Error(failure.message)
         }
         if (attachment) {
           Object.assign(reply,programImage(ctx,attachment,reply))
@@ -242,8 +244,12 @@ export function createCuaPrograms(ctx) {
     const output = !failure && outputOf(result,state.images)
     if (failure) await drop(state)
     signal.throwIfAborted()
-    return {state:'ok',...(failure ?? {...output,value:result.value}),steps:steps.length,actions:steps,
-      resumed,retained:!failure,...(failure && {notice:'环境已清空。已派发的操作不会回滚，请先核实结果，勿自动重试。'})}
+    // DSH validates the step log independently of the vmBridge result. Keep
+    // its own image references intact; only serialize the plain receipt.
+    const receipt=JSON.parse(JSON.stringify({state:'ok',...(failure ?? {value:result.value}),
+      steps:steps.length,actions:steps,resumed,retained:!failure,
+      ...(failure && {notice:'环境已清空。已派发的操作不会回滚，请先核实结果，勿自动重试。'})}))
+    return failure ? receipt : {...receipt,...output}
   }
   return {run,invalidate,available,prepare:async()=>{try {await provider()} catch { /* single-action fallback */ }}}
 }

@@ -53,6 +53,8 @@
 
 `app.show` 优先选择该应用的前台窗口，其次选择唯一未最小化的窗口或唯一窗口。若返回 `ambiguous_window`，请使用 `getWindows` 选中具体窗口，再通过 `show` 指定 `appId` 和 `windowId`。要恢复某个特定文档时，请直接使用此方式。还原后重新截图或读取控件树。
 
+`win.activate()` 会请求切换前台。助手只发一次请求，随后最多用约 500 毫秒复核。若返回 `foreground_denied`，Windows 拒绝切换。若返回 `activation_unconfirmed`，请求已派发，助手未能确认目标在前台。检查 `activation.stage`、`checks` 和 `elapsedMs` 后，手动切换或使用支持后台操作的动作。
+
 ## 在对话中连续操作窗口
 
 `vm_cua_run_code` 使用 DSH 的 Node PTC 运行时，需要持久进程、当前对话的本地沙箱策略和工作目录。环境不支持 PTC 时，使用 `vm_computer_use` 逐步操作。这里的 JSON 示例用于单步工具，JavaScript 示例用于代码工具。
@@ -158,7 +160,9 @@ inspect(receipt.verification)
 | `win.waitForElementGone({name:"加载中"})` | 完整控件树中已无匹配项。树被截断或存在不可读项时不确认消失 |
 | `win.waitForText("完成")` | 控件名称或值中包含指定文字。不会对图片做 OCR |
 | `win.waitForChange()` | 本次等待期间，完整的控件树相对首次采样发生变化 |
-| `win.waitForIdle({stableMs:500})` | 连续采样的完整控件树保持一致。进度条动画、时钟或焦点变化可能使它持续等待，不能据此判断后台任务已经结束 |
+| `win.waitForIdle({stableMs:500})` | 至少两次完整采样保持一致，覆盖指定时长。忽略元素 ID 和文本选区变化，仍检查文字、焦点和布局。需要检测选区变化时用 `waitForChange` |
+
+空闲检测将读树耗时计入采样间隔。查看 `idle.samples`、`changes`、`incomplete`、`lateSamples`、`maxReadMs` 和 `stableForMs` 判断进度。遇到 `wait_sample_timeout` 或 `wait_insufficient_samples` 可延长时限。`wait_unstable` 表示树仍有变化，`wait_incomplete` 表示树不完整。要判断任务是否完成，优先等待具体的文字或控件。
 
 每次等待默认最多 5000 毫秒，`timeoutMs` 允许 100–30000。两次采样间隔 `intervalMs` 默认 250 毫秒，范围 100–2000。可用 `stableMs` 要求连续满足一段时间，范围 0–10000 且小于时限，等待稳定时必须大于 0。原生组件正在进行的读取可能延长实际返回时间。每次等待或带验证的操作计入程序的一步，程序总时限仍然有效。
 
@@ -288,6 +292,11 @@ if (names.includes('Invoke.Invoke')) inspect(await w.getActionSchema('Invoke.Inv
 ```
 
 后台消息不会申请切换前台，应用自身可能弹窗或改变焦点。部分 UWP、WPF、WinUI 控件会忽略窗口消息，组合键也可能因窗口框架而异。`dispatched=true` 仅表示已派发。失败后不会自动重发或切换到系统输入。已经允许系统键鼠时，省略该字段仍走后台。
+
+在 0.2.4-beta.9 及以上的插件和助手中，后台 `win.pressKey("a",["ctrl"])` 和 `win.pressKey("end",["ctrl"])` 会自动在 Windows 上核对选区，最多读取两次。显式传入 `verify` 时只检查指定条件。
+
+- `verified:true` 表示已观察到全选或光标在文末。该状态也可能在操作前就已存在。
+- `dispatched:true` 且 `verified:false` 时，查看 `keyEffect.status`。`not_observed` 表示没看到预期选区，`ambiguous` 表示编辑框不唯一，`unavailable` 表示无法读取，`interrupted` 表示检查受阻。先核对窗口，再决定后续操作。
 
 ## 相对坐标、长按和粘贴
 

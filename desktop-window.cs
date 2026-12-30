@@ -1355,6 +1355,28 @@ public static class DshWindow {
         }
     }
 
+    // Foreground changes can settle after the provider returns. Only observe
+    // during this interval. Never issue another activation or synthesize input.
+    static object ConfirmActivation(Action a, IntPtr h, bool changed) {
+        var timer=Stopwatch.StartNew();
+        int checks=0;
+        while (true) {
+            checks++;
+            Unlocked();
+            Verify(a,h);
+            if (GetForegroundWindow()==h) {
+                Focus(h,Bounds(h));
+                return new { state="ok",dispatched=true,foregroundChanged=changed,
+                    activation=new {stage="confirmed",checks,elapsedMs=timer.ElapsedMilliseconds} };
+            }
+            if (timer.ElapsedMilliseconds>=500 || checks>=11) break;
+            Thread.Sleep(50);
+        }
+        return new {state="error",reason="activation_unconfirmed",dispatched=true,
+            activation=new {stage="confirm",checks,elapsedMs=timer.ElapsedMilliseconds},
+            message="激活请求已派发，复核时目标窗口仍不在前台。请手动切换后重新观察。"};
+    }
+
     static object Execute(Action a) {
         Unlocked();
         if (a.method=="getApps" || a.method=="getWindows" || a.method=="appBindings") return Discover(a);
@@ -1368,9 +1390,12 @@ public static class DshWindow {
             // PrintWindow uses the outer rectangle. Native CUA can omit the
             // invisible DWM resize border. Return both in physical pixels.
             if (a.useSystemInput) {
+                if (GetForegroundWindow()!=h)
+                    return new {state="error",reason="foreground_required",executed=false,message="目标窗口不在前台，未发送系统输入。请先核对前台窗口。"};
                 Focus(h,Bounds(h));
                 foreach (int key in new [] {1,2,4,16,17,18,91,92})
-                    Check(GetAsyncKeyState(key)>=0,"请先松开键盘修饰键和鼠标按键。");
+                    if (GetAsyncKeyState(key)<0)
+                        return new {state="blocked",reason="input_held",executed=false,message="请先松开键盘修饰键和鼠标按键。"};
             }
             var outer=Bounds(h);
             var visible=VisibleFrame(h);
@@ -1381,25 +1406,24 @@ public static class DshWindow {
                 outer=new { x=outer.Left,y=outer.Top,width=outer.Width,height=outer.Height },
                 visible=new { x=visible.Left,y=visible.Top,width=visible.Width,height=visible.Height } };
         }
-        if (a.method=="confirmActivation") {
-            Focus(h,Bounds(h));
-            return new { state="ok" };
-        }
+        if (a.method=="confirmActivation") return ConfirmActivation(a,h,false);
         Check(a.method=="activate" || a.useSystemInput,"未明确请求系统键鼠，已停止输入。");
         var blocked=WaitForInputGap(a.method=="activate");
         if (blocked!=null) return blocked;
         Unlocked();
         Verify(a,h);
         IntPtr previousFocus=GetForegroundWindow();
-        if (a.method=="activate" && previousFocus!=h) {
-            SetForegroundWindow(h);
-            Thread.Sleep(120);
+        if (a.method=="activate") {
+            if (previousFocus!=h && !SetForegroundWindow(h))
+                return new {state="error",reason="foreground_denied",dispatched=false,
+                    activation=new {stage="request",checks=0,elapsedMs=0},
+                    message="Windows 拒绝切换前台。请手动切到目标窗口后重新观察。"};
+            return ConfirmActivation(a,h,previousFocus!=h);
         }
         var bounds = Bounds(h);
         Focus(h,bounds);
         Verify(a,h);
-        if (a.method!="activate") Operate(a,h,bounds);
-        if (a.method=="activate") return new { state="ok", dispatched=true, foregroundChanged=previousFocus!=h };
+        Operate(a,h,bounds);
         return new { state="ok" };
     }
 
@@ -1411,9 +1435,9 @@ public static class DshWindow {
             try { return codec.Serialize(Execute(codec.Deserialize<Action>(json))); }
             finally { SetThreadDpiAwarenessContext(old); }
         } catch (InvalidOperationException e) {
-            return codec.Serialize(new { state="error",message=e.Message });
+            return codec.Serialize(new { state="error",reason="window_check",message=e.Message });
         } catch {
-            return codec.Serialize(new { state="error",message="Windows 窗口操作未完成，请检查目标窗口。" });
+            return codec.Serialize(new { state="error",reason="window_operation",message="Windows 窗口操作未完成，请检查目标窗口。" });
         }
     }
 }

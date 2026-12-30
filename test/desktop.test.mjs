@@ -7,7 +7,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { mkdtemp, readFile, cp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { animationWorker, pairedWindowWorker, nativeSession, desktopBlock, desktopState, sandboxChecks, serveDesktop, desktopComputer, prepareNativeCua, selectWindow, nativeApplication } from '../desktop-helper.mjs'
+import { animationWorker, pairedWindowWorker, nativeSession, desktopBlock, desktopState, sandboxChecks, serveDesktop, desktopComputer, prepareNativeCua, selectWindow, nativeApplication, nativeWindow } from '../desktop-helper.mjs'
 import { execFile, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
@@ -975,6 +975,7 @@ test('paired Windows CUA restores windows and operates on native UIA elements on
     const quiet=await call('waitForIdle',{...otherTarget,stableMs:200})
     assert.equal(quiet.verified,true,quiet.message)
     assert.ok(quiet.polls>=2)
+    assert.ok(quiet.idle.samples>=2 && quiet.idle.stableForMs>=200)
     const button=await call('waitForElement',{...otherTarget,role:'Button',name:'Count'})
     assert.equal(button.verified,true,button.message)
     const failed=await call('invoke',{...otherTarget,locator:{role:'Button',name:'Count'},
@@ -1297,6 +1298,22 @@ test('paired native background input delivers exact positions, holds and split e
     }
     assert.equal((await call('getWindows')).windows.find(w=>w.windowId===windowId).foreground,false)
     assert.equal(await probe('report'),'True,True,True,True,True,False')
+    // This fixture consumes WM_KEYDOWN without editing. Check both receipts
+    // against the real native provider without requesting foreground access.
+    const confirmation=await nativeWindow({appId,windowId,method:'confirmActivation'},signal)
+    assert.equal(confirmation.reason,'activation_unconfirmed',confirmation.message)
+    assert.ok(confirmation.activation.checks>1)
+    const preflight=await nativeWindow({appId,windowId,method:'inspectMessageTarget',useSystemInput:true},signal)
+    assert.equal(preflight.reason,'foreground_required',preflight.message)
+    assert.equal(preflight.executed,false)
+    for (const key of ['ctrl+a','ctrl+end']) {
+      const result=await call('pressKey',{key})
+      assert.equal(result.dispatched,true,result.message)
+      assert.equal(result.keyEffect.verified,false)
+      assert.equal(result.authorization.systemInput,'not_required')
+      assert.equal(result.verified,false)
+    }
+    assert.equal((await call('getWindows')).windows.find(w=>w.windowId===windowId).foreground,false)
     const advanced=async(method,args)=>{
       const result=await call(method,args)
       assert.equal(result.dispatched,true,method+' '+(result.message||''))

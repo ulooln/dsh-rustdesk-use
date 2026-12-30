@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { sha256 } from './wire.mjs'
-import { waitMethods, windowWaitMethods, transitionMethods, verificationCondition, verifiableMethods, locatorMethods, nativeGesture, mouseButtons, pointerModifiers, actionQuery, coordinateFrames, observationStore, observationLimit, elementPointer, treeRequest, validActions, validActionSchema, validHover,
+import { desktopFailure, waitMethods, windowWaitMethods, transitionMethods, verificationCondition, verifiableMethods, locatorMethods, nativeGesture, mouseButtons, pointerModifiers, actionQuery, coordinateFrames, observationStore, observationLimit, elementPointer, treeRequest, validActions, validActionSchema, validHover,
   nativeInputMethods, eventMethods, holdTimeoutMs, maxClickHoldMs, computerMethods, legacyComputerMethods, appMethods, discoveryMethods, accessibilityMethods, elementMethods,
   inputGap, recentActivityWindowMs, maxTreeBytes, treeLifetime, inputMethods, pointerMethods, windowMessageMethods, inputBlock } from './desktop-channel.mjs'
 
@@ -292,11 +292,22 @@ function desktopTimings(source) {
   return times
 }
 
+function boundedStats(row,keys) {
+  const stats={}
+  for (const key of keys) {
+    const n=row?.[key]
+    if (!Number.isSafeInteger(n) || n<0 || n>3600000) throw Error('无法核对窗口诊断回执，请先观察窗口。')
+    stats[key]=n
+  }
+  return stats
+}
+
 function waitStats(row,verified) {
   if (row?.verified!==verified || !Number.isSafeInteger(row.polls) || row.polls<(verified?1:0) ||
       !Number.isSafeInteger(row.elapsedMs) || row.elapsedMs<0)
     throw Error('无法确认等待或验证回执，请先观察窗口，勿重复操作。')
   return {verified,polls:row.polls,elapsedMs:row.elapsedMs,
+    ...(row.idle && {idle:boundedStats(row.idle,['samples','changes','incomplete','lateSamples','maxReadMs','stableForMs'])}),
     ...(!verified && typeof row.reason==='string' && {reason:row.reason})}
 }
 
@@ -460,6 +471,12 @@ export function createComputerUse(ctx) {
           throw Error('等待返回的窗口与标题、归属或可见状态不匹配。')
         return {window:w}
       }
+      if (method==='activate' && meta.activation) {
+        const {stage}=meta.activation
+        if (!['target','request','confirm','confirmed'].includes(stage) || (stage==='confirmed')!==(meta.state==='ok'))
+          throw Error('无法核对激活回执，请检查前台窗口。')
+        notices.activation={stage,...boundedStats(meta.activation,['checks','elapsedMs'])}
+      }
       if (action.locator && (meta.state==='ok' || meta.location || meta.dispatched===true)) {
         const located=meta.state==='ok' || meta.dispatched===true || meta.location?.verified===true
         notices.location=waitStats(meta.location,located)
@@ -486,8 +503,8 @@ export function createComputerUse(ctx) {
         view.tree=null
         view.frames.forgetTree()
       }
-      if (meta.state!=='ok') return {state:meta.state,message:meta.message,authorization,...notices,
-        ...(meta.reason && {reason:meta.reason}),...(meta.executed===false && {executed:false})}
+      if (meta.state!=='ok') return {...desktopFailure(meta),authorization,...notices,
+        ...(typeof meta.dispatched==='boolean' && {dispatched:meta.dispatched}),...(meta.executed===false && {executed:false})}
       if (waiting) {
         if (meta.method!==method || meta.appId!==appId || meta.windowId!==windowId)
           throw Error('等待响应与目标窗口不匹配。')
@@ -679,6 +696,18 @@ export function createComputerUse(ctx) {
         if (meta.inputDelivery!=='window-message' || meta.method!==method || meta.appId!==appId ||
             meta.windowId!==windowId || typeof meta.dispatched!=='boolean')
           throw new Error('后台输入回执与目标不匹配，请先核对窗口结果，勿直接重试。')
+        if (method==='pressKey' && !action.verify && meta.keyEffect) {
+          const {expected,status,verified}=meta.keyEffect
+          const goal=action.key==='ctrl+a'?'selectAll':action.key==='ctrl+end'?'caretAtEnd':null
+          if (!goal || expected!==goal || !meta.dispatched ||
+              !['satisfied','not_observed','unavailable','ambiguous','interrupted'].includes(status) ||
+              verified!==(status==='satisfied')) throw Error('无法核对后台按键效果，请先观察窗口，勿重复操作。')
+          const stats=boundedStats(meta.keyEffect,['polls','elapsedMs'])
+          if (stats.polls>2 || (verified && !stats.polls)) throw Error('按键效果采样次数异常，请核对窗口。')
+          notices.keyEffect={expected,status,verified,...stats}
+          notices.verified=verified
+          if (!verified) notices.reminder='按键已派发，未确认目标选区。请先读树核对，勿自动重发或切换系统输入。'
+        }
         return {state:'ok',method,appId,windowId,authorization,...notices,...hover,inputDelivery:'window-message',
           provider:method==='pressKey'?'win32-window-message':'dsh-cua-windows',
           dispatched:meta.dispatched,foregroundChanged:typeof meta.foregroundChanged==='boolean'?meta.foregroundChanged:null}

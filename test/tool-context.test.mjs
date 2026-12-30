@@ -16,6 +16,16 @@ const signal=new AbortController().signal
 const entry=process.env.DSH_TOOLS_ENTRY
 const ask={policy:'ask',sandbox:'workspace-write',preset:'workspace-write'}
 const full={policy:'never',sandbox:'danger-full-access',preset:'danger-full-access'}
+
+test('single-action output removes undefined diagnostics and preserves DSH attachment identity',async()=>{
+  const attachment={id:'from-dsh'}
+  const vm={tool:async()=>({state:'ok',attachment,optional:undefined,timings:{sample:10,extra:undefined}})}
+  const tool=createModelTools({},vm,row=>row).get('vm_computer_use')
+  const result=await tool.execute({method:'screenshot'},{signal})
+  assert.equal(result.attachment,attachment)
+  assert.deepEqual(result,{state:'ok',attachment,timings:{sample:10}})
+})
+
 async function lab(t,{high=false}={}) {
   const home=await mkdtemp(join(resolve(process.env.VM_TEST_DIR||tmpdir()),'tool-profile-'))
   const sessions=new Map(['main','side','other'].map(id=>[id,{id,header:{}}]))

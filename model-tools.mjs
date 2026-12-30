@@ -111,11 +111,15 @@ export function createModelTools(ctx,vm,defineTool,legacy=false) {
             return await cuaHelp(args.help)
           }
           const value = await vm.tool(op, args, exec, ctx.approval)
+          if (op==='computer_use') {
+            const {attachment,...receipt}=value
+            return {...JSON.parse(JSON.stringify(receipt)),...(attachment && {attachment})}
+          }
           return output ? value : JSON.stringify(value)
         }
         catch (err) {
           exec.signal.throwIfAborted()
-          const value = { state: 'error', message: err.message }
+          const value = { state: 'error', message: err?.message || '工具调用失败。' }
           return output ? value : JSON.stringify(value)
         }
       }

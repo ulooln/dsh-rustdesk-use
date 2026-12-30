@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
-import { windowLoader, messageParams, inputSession, scalePosition, activitySession, gapBlock } from '../desktop-helper.mjs'
+import { windowLoader, messageParams, inputSession, scalePosition, activitySession, gapBlock, activateNativeWindow, checkBackgroundKey } from '../desktop-helper.mjs'
 import { computerAction } from '../desktop-channel.mjs'
 import { sha256 } from '../wire.mjs'
 import { EventEmitter } from 'node:events'
@@ -70,6 +70,105 @@ function localWait(method,params,samples) {
       return {state:'ok',...row}
     }})
 }
+
+test('idle polling accounts for AX cost and distinguishes late, insufficient and changing samples',async()=>{
+  const run=async(cost,row,timeoutMs=2000)=>{
+    let time=0,count=0
+    const args=computerAction({...target,method:'waitForIdle',timeoutMs,stableMs:200})
+    return waitForDesktop(args,{signal:new AbortController().signal,now:()=>time,sleep:async ms=>{time+=ms},
+      read:async()=>{time+=cost;return {state:'ok',treeData:Buffer.from(row(++count))}}})
+  }
+  const steady=i=>'- ['+i+'] Document focused = "notes" selection=['+i+',0]'
+  const slow=await run(980,steady)
+  assert.equal(slow.verified,true)
+  assert.equal(slow.polls,2)
+  assert.deepEqual(slow.idle,{samples:2,changes:0,incomplete:0,lateSamples:0,maxReadMs:980,stableForMs:980})
+  const late=await run(1100,steady)
+  assert.equal(late.reason,'wait_sample_timeout')
+  assert.equal(late.idle.samples,1)
+  assert.equal(late.idle.lateSamples,1)
+  const single=await run(2000,steady)
+  assert.equal(single.reason,'wait_insufficient_samples')
+  assert.equal(single.idle.stableForMs,0)
+  const changing=await run(100,i=>'- [1] Document = "literal selection=['+i+',0]"')
+  assert.equal(changing.reason,'wait_unstable')
+  assert.ok(changing.idle.changes>0)
+  assert.doesNotMatch(JSON.stringify(changing),/literal/)
+  const selected='- [1] Document = "abc" selection=[0,3] selectedText="abc"'
+  const caret='- [2] Document = "abc" selection=[3,0]'
+  assert.equal((await localWait('waitForChange',{},[selected,caret])).verified,true)
+  assert.equal((await localWait('waitForIdle',{stableMs:100},[selected,caret])).polls,2)
+})
+
+test('background chord checks distinguish dispatched keys from observed selection and never inject input',async()=>{
+  const receipt={state:'ok',inputDelivery:'window-message',dispatched:true}
+  const action={...target,method:'pressKey',key:'ctrl+a'}
+  const row=(sel,id=1)=>'- ['+id+'] Document focused = "A🙂" selection=['+sel+']'
+  const run=async(rows,extra={},response=receipt)=>{
+    let polls=0
+    const result=await checkBackgroundKey({...action,...extra},response,{
+      signal:new AbortController().signal,sleep:async()=>{},read:async()=>{
+        const sample=rows[polls++]
+        return typeof sample==='string'?{state:'ok',treeData:Buffer.from(sample)}:sample
+      }})
+    assert.ok(polls<=rows.length)
+    assert.doesNotMatch(JSON.stringify(result),/A🙂/)
+    return result.keyEffect
+  }
+  const ignored=await run([row('3,0'),row('3,0')])
+  assert.equal(ignored.status,'not_observed')
+  assert.equal(ignored.verified,false)
+  const completed=await run([row('3,0'),row('0,3')])
+  assert.equal(completed.verified,true)
+  assert.equal(completed.polls,2)
+  assert.equal((await run([row('3,0')],{key:'ctrl+end'})).verified,true)
+  assert.equal((await run([row('0,3')+'\n'+row('0,3',2)])).status,'ambiguous')
+  const other='- [2] Edit = "unrelated" selection=unavailable'
+  assert.equal((await run([row('0,3').replace(' focused','')+'\n'+other])).status,'ambiguous')
+  assert.equal((await run([row('0,3')+'\n'+other])).status,'satisfied')
+  const interrupted=await checkBackgroundKey(action,receipt,{signal:new AbortController().signal,
+    read:async()=>({state:'blocked',reason:'window_activity',recentActivity:'external-input'})})
+  assert.equal(interrupted.recentActivity,'external-input')
+  assert.equal(interrupted.keyEffect.status,'interrupted')
+  assert.equal(interrupted.dispatched,true)
+  assert.equal((await run(['- [2] Document selection=unavailable'])).status,'unavailable')
+  assert.equal((await run([{state:'ok',treeData:Buffer.from(row('0,3')),truncated:true}])).status,'unavailable')
+  assert.equal((await run([{state:'blocked'}])).status,'interrupted')
+  for (const change of [{key:'enter'},{useSystemInput:true},{verify:{changed:true}}])
+    assert.equal(await run([],change),undefined)
+  assert.equal(await run([],{}, {...receipt,dispatched:false}),undefined)
+})
+
+test('native activation separates target checks, Windows denial, receipt mismatch and final focus checks',async()=>{
+  const signal=new AbortController().signal
+  for (const outcome of ['missing','denied','timeout','wrong','unconfirmed','confirmed']) {
+    let sent=0,checks=0
+    const call=async method=>{
+      if(method==='getApp')return {running:true,appHandle:'h'}
+      if(method==='listWindows')return outcome==='missing'?[]:[{windowId:'789'}]
+      assert.equal(method,'activate')
+      sent++
+      if(outcome==='denied')throw Error('FOREGROUND_DENIED')
+      if(outcome==='timeout')throw Error('TIMEOUT')
+      return {windowId:outcome==='wrong'?'987':'789',dispatched:true,foregroundChanged:true}
+    }
+    const inspect=async action=>{
+      if (action.method==='inspectTreeTarget') return {state:'ok',path:app.path}
+      assert.equal(action.method,'confirmActivation')
+      checks++
+      return outcome==='confirmed'?{state:'ok',activation:{stage:'confirmed',checks:3,elapsedMs:100}}:
+        {state:'error',reason:'activation_unconfirmed',activation:{stage:'confirm',checks:11,elapsedMs:500}}
+    }
+    const res=await activateNativeWindow({...target,method:'activate'},signal,call,inspect)
+    assert.equal(sent,outcome==='missing'?0:1)
+    assert.equal(checks,['confirmed','unconfirmed'].includes(outcome)?1:0)
+    assert.equal(res.reason,({missing:'activation_target',denied:'foreground_denied',timeout:'activation_request',
+      wrong:'activation_receipt',unconfirmed:'activation_unconfirmed'})[outcome])
+    if(outcome==='confirmed')assert.equal(res.activation.checks,3)
+    if(outcome==='unconfirmed')assert.equal(res.dispatched,true)
+    if(outcome==='denied')assert.equal(res.dispatched,false)
+  }
+})
 
 test('smart wait conditions are bounded and strictly validated on both sides',()=>{
   const click={method:'click',...target,x:1,y:2,snapshotId:randomUUID()}
@@ -286,6 +385,37 @@ test('transitions gate old helpers and only register a validated window for the 
   assert.equal((await call('waitForWindowClosed',{windowId:child})).closed,true)
   await assert.rejects(call('waitForWindowClosed',{windowId:child}),/getWindows/)
   assert.equal(prompts.length,1)
+})
+
+test('host preserves bounded diagnostics for idle, activation and background input without leaking text',async()=>{
+  const {call,discover,scope}=harness()
+  scope.desktop.machine={computerProtocol:3,observationProtocol:1,performanceProtocol:1,inputProtocol:1,
+    elementProtocol:1,waitProtocol:1,windowMessageProtocol:1}
+  await discover()
+  const idle={samples:1,changes:0,incomplete:0,lateSamples:1,maxReadMs:1200,stableForMs:0}
+  scope.send=async()=>({meta:{state:'error',verified:false,polls:2,elapsedMs:2400,reason:'wait_sample_timeout',
+    idle:{...idle,text:'private'},message:'timeout'}})
+  assert.deepEqual((await call('waitForIdle')).idle,idle)
+  const activation={stage:'request',checks:0,elapsedMs:12}
+  scope.send=async()=>({meta:{state:'error',reason:'foreground_denied',message:'denied',dispatched:false,
+    activation:{...activation,title:'private'}}})
+  const denied=await call('activate')
+  assert.equal(denied.dispatched,false)
+  assert.deepEqual(denied.activation,activation)
+  const effect={expected:'selectAll',status:'not_observed',verified:false,polls:2,elapsedMs:120}
+  scope.send=async()=>({meta:{...target,method:'pressKey',state:'ok',inputDelivery:'window-message',
+    dispatched:true,keyEffect:{...effect,selectedText:'private'}}})
+  const result=await call('pressKey',{key:'ctrl+a'})
+  assert.equal(result.dispatched,true)
+  assert.equal(result.verified,false)
+  assert.deepEqual(result.keyEffect,effect)
+  assert.match(result.reminder,/未确认/)
+  await assert.rejects(call('pressKey',{key:'ctrl+end'}),/效果/)
+  scope.send=async()=>({meta:{state:'error',message:'需要前台',executed:false}})
+  const missing=await call('sendKeyEvent',{key:'right',direction:'down',useSystemInput:true})
+  assert.equal(missing.reason,'desktop_error')
+  assert.equal(missing.message,'需要前台')
+  assert.deepEqual(missing,JSON.parse(JSON.stringify(missing)))
 })
 
 test('smart wait protocol gates dispatch and binds exact window, caller, snapshot, and verification receipts',async()=>{

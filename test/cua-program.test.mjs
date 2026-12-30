@@ -153,6 +153,38 @@ test('a failed postcondition stops the program and retains the previous dispatch
   assert.equal(result.retained,false)
 })
 
+test('key receipts including Win32 errors without a reason survive DSH lossless JSON checks',async()=>{
+  const validator=process.env.DSH_TOOLS_ENTRY && await import(pathToFileURL(
+    createRequire(process.env.DSH_TOOLS_ENTRY).resolve('@deepseek-ai/dsh-util-values')))
+  const key={method:'sendKeyEvent',key:'right',direction:'down',useSystemInput:true,appId,windowId}
+  for (const input of [key,{method:'pressKey',key:'ctrl+a',appId,windowId}]) {
+    const {call}=fixture(async step=>({value:await step(input)}))
+    let calls=0
+    const result=await call({dispatch:async()=>{
+      calls++
+      return {state:'error',message:'目标窗口不在前台',executed:false,timings:{totalMs:1,optional:undefined}}
+    }})
+    assert.equal(calls,1)
+    assert.equal(result.reason,'desktop_error')
+    assert.equal(result.message,'目标窗口不在前台')
+    assert.equal(result.actions[0].executed,false)
+    assert.equal(result.retained,false)
+    assert.deepEqual(result,JSON.parse(JSON.stringify(result)))
+    if (validator) assert.ok(validator.snapshotJsonValue(result))
+    const success=await call({dispatch:async()=>({state:'ok',dispatched:true,foregroundChanged:false,
+      heldInputs:[{control:'right',useSystemInput:true}],releaseWithinMs:14999.9})})
+    assert.equal(success.retained,true)
+    assert.equal(success.actions[0].releaseWithinMs,14999.9)
+    if (validator) assert.ok(validator.snapshotJsonValue(success))
+  }
+  const {call}=fixture(async step=>{await step(key);return {}})
+  const withoutValue=await call()
+  assert.deepEqual(withoutValue,JSON.parse(JSON.stringify(withoutValue)))
+  const refused=await call({dispatch:async()=>({state:'blocked',reason:'user_active'})})
+  assert.equal(refused.reason,'user_active')
+  assert.deepEqual(refused,JSON.parse(JSON.stringify(refused)))
+})
+
 test('programs keep each step timing, including a blocked action',async()=>{
   const {call}=fixture(async step=>{
     await step({method:'getApps'})
@@ -428,4 +460,23 @@ test('real DSH Node REPL keeps variables, objects, AX and screenshot handles acr
     assert.equal(failed.reason,'user_active')
     assert.equal(failed.retained,false)
     assert.equal(actions.length,count+1)
+    // Exercise the actual REPL and validator, with only the OS input
+    // replaced by the missing-reason response from older desktop helpers.
+    const keys=[]
+    base.dispatch=async action=>{
+      if (action.method!=='sendKeyEvent') return reply(action)
+      keys.push(action)
+      return {state:'error',message:'目标窗口不在前台',executed:false}
+    }
+    const denied=await run(`
+      const list = await cua.listApps()
+      const editor = await cua.getApp(list[0].id)
+      const doc = await editor.getWindow((await editor.getWindows())[0].windowId)
+      await doc.sendKeyEvent('right','down',{useSystemInput:true})
+    `)
+    assert.equal(denied.reason,'desktop_error',denied.message)
+    assert.equal(denied.message,'目标窗口不在前台')
+    assert.equal(denied.actions.at(-1).executed,false)
+    assert.deepEqual(keys.map(k=>[k.key,k.direction,k.useSystemInput]),[['right','down',true]])
+    assert.ok((await mod('dsh-util-values')).snapshotJsonValue(denied))
   })

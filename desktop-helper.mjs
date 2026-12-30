@@ -585,7 +585,7 @@ async function startCua({dir,exe,runtimeKey},signal) {
         const code=reply.error.code
         const known=['STALE_SNAPSHOT','WINDOW_NOT_FOUND','ELEMENT_NOT_FOUND','UNSUPPORTED',
           'INVALID_ARGUMENT','INVALID_PARAMS','ACCESS_DENIED','TIMEOUT','ELEMENT_NOT_AVAILABLE','APP_NOT_FOUND','AMBIGUOUS_APP','APP_DISCOVERY_FAILED',
-          'CLIPBOARD_BUSY','CLIPBOARD_UNAVAILABLE','WINDOW_NOT_FOREGROUND','WINDOW_OBSCURED','FOREGROUND_REQUIRED','WINDOW_CHANGED',...Object.keys(gapErrors)]
+          'CLIPBOARD_BUSY','CLIPBOARD_UNAVAILABLE','WINDOW_NOT_FOREGROUND','WINDOW_OBSCURED','FOREGROUND_REQUIRED','FOREGROUND_DENIED','WINDOW_CHANGED',...Object.keys(gapErrors)]
         throw Error(known.includes(code)?code:'CUA_REPLY')
       }
       if (!reply.result) throw Error('CUA_REPLY')
@@ -991,7 +991,7 @@ export function inputSession(signal,locations,log=()=>{},{connect=connectInput,i
         CLIPBOARD_BUSY:'剪贴板正被其他程序使用。',CLIPBOARD_UNAVAILABLE:'无法写入剪贴板。',
         ACCESS_DENIED:'请检查桌面解锁状态和窗口权限。',UNSUPPORTED:'此窗口不支持该输入方式。',
         INVALID_ARGUMENT:'原生 CUA 不支持该输入参数。',INVALID_PARAMS:'原生 CUA 不接受本次参数。',
-        WINDOW_OBSCURED:'鼠标目标被遮挡，请检查窗口。',WINDOW_NOT_FOREGROUND:'请核对前台窗口。'}
+        WINDOW_OBSCURED:'鼠标目标被遮挡，请检查窗口。',WINDOW_NOT_FOREGROUND:'请核对前台窗口。',FOREGROUND_REQUIRED:'目标窗口必须位于前台。'}
       return {state:'error',reason:'native_input',...(!submitted && {executed:false}),
         message:(Object.hasOwn(reasons,error.message)?reasons[error.message]:'无法确认原生输入状态。')+
           (submitted?'请先核对窗口及键鼠状态，勿直接重发。':'未派发输入。')}
@@ -1181,6 +1181,40 @@ async function showApplication(appId,signal,locations) {
   return {...shown,method:'app.show',appId}
 }
 
+export async function activateNativeWindow(action,signal,call,inspect=nativeWindow) {
+  const start=performance.now()
+  let stage='target'
+  const info=()=>({stage,checks:0,elapsedMs:Math.round(performance.now()-start)})
+  try {
+    const before=await inspect({...action,method:'inspectTreeTarget'},signal)
+    if (before.state!=='ok') return {...before,activation:info(),executed:false}
+    const target=await selectWindow(call,before,action.windowId)
+    await action[checkActivity]?.()
+    signal.throwIfAborted()
+    stage='request'
+    const reply=await call('activate',target)
+    if (reply?.windowId!==target.windowId || reply.dispatched!==true)
+      return {state:'error',reason:'activation_receipt',activation:info(),
+        message:'原生激活回执与目标或派发状态不符。请核对前台窗口，勿重复操作。'}
+    stage='confirm'
+    const after=await inspect({...action,method:'confirmActivation'},signal)
+    if (after.state!=='ok') return {...after,activation:after.activation??info(),dispatched:true}
+    return {...after,dispatched:true,foregroundChanged:reply.foregroundChanged??null}
+  } catch(err) {
+    signal.throwIfAborted()
+    const blocked=gapBlock(err)
+    if (blocked) return {...blocked,activation:info()}
+    if (err.message==='FOREGROUND_DENIED') return {state:'error',reason:'foreground_denied',dispatched:false,
+      activation:info(),message:'Windows 拒绝切换前台。请手动切到目标窗口后重新观察。'}
+    if (stage==='target') return {state:'error',reason:'activation_target',activation:info(),
+      executed:false,message:'未能核对应用和目标窗口，未派发激活请求。请重新 getWindows。'}
+    return {state:'error',reason:stage==='confirm'?'activation_unconfirmed':'activation_request',
+      activation:info(),...(stage==='confirm' && {dispatched:true}),
+      message:(stage==='confirm'?'无法复核激活后的窗口状态。':err.message==='TIMEOUT'?'原生激活请求超时。':'未收到有效的原生激活回执。')+
+        '请核对前台窗口，勿重复操作。'}
+  }
+}
+
 export async function desktopComputer(action,signal,locations=cuaLocations,catalog=new Map()) {
   const {method,windowId}=action
   if (method==='app.show') return showApplication(action.appId,signal,locations)
@@ -1203,18 +1237,7 @@ export async function desktopComputer(action,signal,locations=cuaLocations,catal
         if (method==='getCapabilities') return {state:'ok',methods:caps.permissions.accessibility?computerMethods:[...basicComputerMethods,...appMethods,...windowWaitMethods],native:{
           available:true,version:cuaVersion,accessibility:caps.permissions.accessibility,screenRecording:caps.permissions.screenRecording}}
         checking=true
-        if (method==='activate') {
-          const before=await nativeWindow({...action,method:'inspectTreeTarget'},signal)
-          if (before.state!=='ok') return before
-          const target=await selectWindow(call,before,windowId)
-          await action[checkActivity]?.()
-          sent=true
-          const reply=await call('activate',target)
-          if (reply.windowId!==target.windowId) throw Error('CUA_DISPATCH')
-          const confirmed=await nativeWindow({...action,method:'confirmActivation'},signal)
-          if (confirmed.state!=='ok') return confirmed
-          return {...confirmed,dispatched:reply.dispatched,foregroundChanged:reply.foregroundChanged??null}
-        }
+        if (method==='activate') return activateNativeWindow(action,signal,call)
         const before=await nativeWindow({...action,method:'prepareShow'},signal)
         if (before.state!=='ok' || !before.minimized) return before
         const target=await selectWindow(call,before,windowId)
@@ -1234,8 +1257,8 @@ export async function desktopComputer(action,signal,locations=cuaLocations,catal
       if (locked) throw Error('原生组件未能确认桌面已解锁。请检查桌面状态后重试。')
       const blocked=gapBlock(err)
       if (blocked) return blocked
-      if (method==='activate') return {state:'error',reason:'native_activation',...(!sent && {executed:false}),
-        message:sent?'原生窗口激活结果未确认，请先核对前台窗口。':'原生组件无法验证目标窗口，请重新 getWindows。'}
+      if (method==='activate') return {state:'error',reason:'activation_provider',
+        ...(!checking && {executed:false}),message:checking?'原生激活会话意外结束，请核对前台窗口。':'原生组件未就绪，未派发激活请求。'}
       if (sent) throw Error('原生窗口还原结果未确认，未重复执行。请重新 getWindows。')
       if (checking && err.message==='CUA_APP') throw Error(appMismatch+' (CUA_APP)，未执行还原。请重新 getWindows。')
       if (checking) throw Error('原生组件无法验证目标窗口，未执行还原。请重新 getWindows。')
@@ -1665,6 +1688,11 @@ function axRow(line) {
     const t=token.exec(line)
     if (!t) return
     if (t[3]==='disabled') row.enabled=false
+    if (t[3]==='focused') row.focused=true
+    if (t[3]==='selection') {
+      const range=/^ selection=\[(\d+),(\d+)\]$/.exec(t[0])
+      if (range) row.selection=[Number(range[1]),Number(range[2])]
+    }
     if (t[2] && (!t[1] || t[1]==='= ' || t[1]==='automationId=')) {
       const key=!t[1]?'name':t[1]==='= '?'value':'automationId'
       if (Object.hasOwn(row,key)) return
@@ -1707,7 +1735,14 @@ function evaluateWait(action,reply,before) {
   let incomplete=reply.truncated || reply.hasUnreadableElements
   if (method==='waitForIdle' || method==='waitForChange') {
     if (incomplete || !tree.trim()) return {incomplete:true}
-    return {key:sha256(Buffer.from(tree.replace(/^( *)- \[[^\]\r\n]+\] /gm,'$1- ')))}
+    let content=tree.replace(/^( *)- \[[^\]\r\n]+\] /gm,'$1- ')
+    // AX text/values are quoted. Skip entire quoted tokens so literal text
+    // such as 'selection=[1,2]' still counts. Explicit change checks retain
+    // selection metadata, even when the visible value has stayed the same.
+    if (method==='waitForIdle') content=content.replace(
+      /"(?:\\.|[^"\\\r\n])*"| selection=(?:\[\d+,\d+\]|unavailable)| selectedText="(?:\\.|[^"\\\r\n])*"/g,
+      token=>token.startsWith('"')?token:'')
+    return {key:sha256(Buffer.from(content))}
   }
   let found,rows=0
   for (const line of tree.split(/\r?\n/)) {
@@ -1729,19 +1764,77 @@ function evaluateWait(action,reply,before) {
   return found?{key:found,elementId:found,snapshotId:reply.snapshotId}:{}
 }
 
+// Only confirm a postcondition on a single identifiable editor. Neither
+// its text nor its selection range is included in the receipt.
+function selectionEffect(reply,expected) {
+  if (reply.truncated || reply.hasUnreadableElements || !reply.treeData) return 'unavailable'
+  const rows=reply.treeData.toString('utf8').split(/\r?\n/).filter(s=>s.trim()).map(axRow)
+  if (rows.some(row=>!row)) return 'unavailable'
+  const editors=rows.filter(row=>row.enabled && ['Document','Edit'].includes(row.role))
+  const focused=rows.filter(row=>row.focused)
+  // A non-focused window can have multiple editors. Only one of them
+  // exposing a selection is not evidence that it received the chord.
+  const targets=focused.length ? editors.filter(row=>row.focused) : editors
+  if (targets.length>1 || focused.length>1) return 'ambiguous'
+  const target=targets[0]
+  if (!target?.selection || !target.value) return 'unavailable'
+  const [start,length]=target.selection
+  if (start+length>target.value.length) return 'unavailable'
+  const matched=expected==='selectAll' ? start===0 && length===target.value.length :
+    start===target.value.length && length===0
+  return matched?'satisfied':'not_observed'
+}
+
+export async function checkBackgroundKey(action,result,{read,signal,sleep=delay}) {
+  if (action.method!=='pressKey' || action.useSystemInput || action.verify ||
+      result.state!=='ok' || result.dispatched!==true ||
+      result.inputDelivery!=='window-message' || !['ctrl+a','ctrl+end'].includes(action.key)) return result
+  const expected=action.key==='ctrl+a'?'selectAll':'caretAtEnd'
+  const start=performance.now()
+  let polls=0, status='unavailable'
+  if (result.recentActivity || result.activityUnavailable) status='interrupted'
+  else try {
+    // Posted window messages are asynchronous. Allow a single follow-up
+    // observation, never a second key press or a system-input fallback.
+    for (let attempt=0;attempt<2;attempt++) {
+      if (attempt) await sleep(100,undefined,{signal})
+      signal.throwIfAborted()
+      polls++
+      const reply=await read()
+      signal.throwIfAborted()
+      if (reply.recentActivity || reply.activityUnavailable || reply.state==='blocked') {
+        result={...result,...(reply.recentActivity && {recentActivity:reply.recentActivity}),
+          ...((reply.activityUnavailable || reply.reason==='activity_unavailable') && {activityUnavailable:true})}
+        status='interrupted'
+        break
+      }
+      status=reply.state==='ok' ? selectionEffect(reply,expected) : 'unavailable'
+      if (status!=='not_observed' || performance.now()-start>=1000) break
+    }
+  } catch {
+    signal.throwIfAborted()
+    status='unavailable'
+  }
+  return {...result,keyEffect:{expected,status,verified:status==='satisfied',polls,elapsedMs:Math.round(performance.now()-start)}}
+}
+
 // One channel request, many local reads. The polling loop never receives
 // the command that triggered verification, so cannot replay an input.
 export async function waitForDesktop(action,{read,signal,now=()=>performance.now(),sleep=delay,before}) {
   const {method,appId,windowId,timeoutMs,intervalMs,stableMs}=action
   const start=now(), end=start+timeoutMs
   let key,since,baseline=before?.key,polls=0,incomplete=false
-  const stats=()=>({polls,elapsedMs:Math.round(now()-start)})
+  const idle=method==='waitForIdle' ? {samples:0,changes:0,incomplete:0,lateSamples:0,maxReadMs:0,stableForMs:0} : null
+  const stats=()=>({polls,elapsedMs:Math.round(now()-start),...(idle && {idle})})
   const fail=(reason,message)=>({state:'error',reason,message,executed:false,verified:false,...stats()})
   while (now()<end) {
     signal.throwIfAborted()
     polls++
+    const readStart=now()
     const initial=!before && (method==='waitForNewWindow' || method==='waitForTitleChange')
     const reply=await read(initial)
+    const readMs=now()-readStart
+    if (idle) idle.maxReadMs=Math.max(idle.maxReadMs,Math.ceil(readMs))
     signal.throwIfAborted()
     if (reply.state!=='ok') return {...reply,verified:false,...stats()}
     if (reply.recentActivity || reply.activityUnavailable)
@@ -1751,11 +1844,22 @@ export async function waitForDesktop(action,{read,signal,now=()=>performance.now
       if (!before) return fail('baseline_unavailable','无法取得完整的初始窗口状态，请重新检查窗口。')
     }
     const match=evaluateWait(action,reply,before)
-    if (now()>end) break
+    if (now()>end) {
+      if (idle) idle.lateSamples++
+      break
+    }
     if (match.ambiguous) return fail('wait_ambiguous','有多个匹配项，请指定更精确的窗口标题或控件属性。')
     incomplete=!!match.incomplete
+    if (idle) {
+      if (incomplete) idle.incomplete++
+      else {
+        idle.samples++
+        if (key && key!==match.key) idle.changes++
+      }
+    }
     if (method==='waitForChange') baseline??=match.key
     if (match.key!==key) { key=match.key; since=now() }
+    if (idle) idle.stableForMs=key ? Math.floor(now()-since) : 0
     if (key && key!==baseline && now()-since>=stableMs) {
       return {state:'ok',method,appId,windowId,verified:true,...stats(),
         ...(match.window && {window:match.window}),
@@ -1764,7 +1868,19 @@ export async function waitForDesktop(action,{read,signal,now=()=>performance.now
     }
     const remaining=end-now()
     if (remaining<=0) break
-    await sleep(Math.min(remaining,intervalMs),undefined,{signal})
+    // A slow AX read already consumes the polling interval. Never credit
+    // the first read as stable time or accept a sample after the deadline.
+    let gap=intervalMs
+    if (idle) {
+      gap=Math.max(0,intervalMs-readMs)
+      if (key) gap=Math.min(gap,Math.max(0,stableMs-(now()-since)))
+    }
+    if (gap>0) await sleep(Math.min(remaining,gap),undefined,{signal})
+  }
+  if (idle && !incomplete) {
+    if (idle.changes) return fail('wait_unstable','辅助功能树在采样间发生变化，未确认窗口持续稳定。')
+    if (idle.lateSamples) return fail('wait_sample_timeout','读取辅助功能树超出等待时限，未能确认稳定。可增大 timeoutMs。')
+    return fail('wait_insufficient_samples','时限内没有取得覆盖 stableMs 的连续有效样本。可增大 timeoutMs 或缩短 intervalMs。')
   }
   return incomplete ? fail('wait_incomplete','窗口列表或辅助功能树不完整，无法确认条件。') :
     fail('wait_timeout','等待条件超时，请重新观察窗口。')
@@ -1854,7 +1970,8 @@ function windowSession(computer,signal,animation,locations,inputs,activity,check
         const trackWindows=initial && ['waitForNewWindow','waitForDialog'].includes(condition.method)
         return computer({method:'getWindows',appId,...(windowId && {windowId}),...(trackWindows && {trackWindows})},signal,locations,catalog)
       }
-      const read={method:'getAccessibilityTree',appId,windowId,polling:true}
+      const read={method:'getAccessibilityTree',appId,windowId,polling:true,
+        ...(condition.method==='keySelection' && {details:false})}
       return activity.run(read,client,()=>reader.run(read,client))
     }
     const wait=(condition,before)=>waitForDesktop({...condition,appId,windowId},{
@@ -1926,8 +2043,10 @@ function windowSession(computer,signal,animation,locations,inputs,activity,check
         (accessibility ? await trees.run(action,treeOwner) : await computer(action,signal,locations,catalog)),verify?.windowClosed)
       if (verify) {
         result=await verifyDesktopResult(result,verify,c=>wait(c,before),signal)
+      } else if (multi && method==='pressKey' && !action.useSystemInput) {
+        result=await checkBackgroundKey(action,result,{signal,read:()=>sample({method:'keySelection'})})
       }
-      if (verify || locator) await trees.clear()
+      if (verify || locator || result.keyEffect) await trees.clear()
     }
     if (location) result={...result,location}
     signal.throwIfAborted()
@@ -1961,6 +2080,7 @@ function windowSession(computer,signal,animation,locations,inputs,activity,check
     }
     if (waiting || result.verification) return desktopReply(signal,result)
     if (result.state!=='ok') return desktopReply(signal,{...notices,state:result.state==='blocked'?'blocked':'error',
+      ...(result.activation && {activation:result.activation}),...(typeof result.dispatched==='boolean' && {dispatched:result.dispatched}),
       ...(result.reason && {reason:result.reason}),...(result.executed===false && {executed:false}),
       message:result.message || '无法完成窗口操作。'})
     if (method!=='screenshot') return desktopReply(signal,result)

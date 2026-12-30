@@ -131,6 +131,17 @@ function versionParts(version) {
   return match && [+match[1],+match[2],+match[3],match[4]===undefined ? Infinity : +match[4]]
 }
 
+// Older Win32 adapters report a message with no reason. DSH rejects
+// undefined properties even in the log of a failed program step.
+export function desktopFailure(reply) {
+  const state=reply.state==='blocked'?'blocked':'error'
+  const reason=typeof reply.reason==='string' && reply.reason ? reply.reason :
+    state==='blocked'?'desktop_blocked':'desktop_error'
+  const message=typeof reply.message==='string' && reply.message ? reply.message :
+    state==='blocked'?'桌面操作受阻。':'桌面操作失败，请先核对目标窗口。'
+  return {state,reason,message}
+}
+
 export function newerHelper(candidate, current) {
   const a = versionParts(candidate), b = versionParts(current)
   if (!a || !b) return false
