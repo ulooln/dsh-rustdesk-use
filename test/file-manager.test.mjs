@@ -440,6 +440,45 @@ test('ZIP keeps pack work cancellable, removes temporary files and rejects move 
   assert.deepEqual(await readdir(dirs[1]), [])
 })
 
+test('Windows worker wire format carries both the old prefix and exact resume block hashes', async () => {
+  const { dirs } = await folders()
+  const source = path.join(dirs[0], 'test-source')
+  const stride = 512 * 1024
+  const data = randomBytes(3 * stride + 147)
+  await writeFile(source, data)
+  const runner = { path: 'C:\\DshVM\\runtime', tokenStamp: 'S-1-5-21-1234-5678-9999-1001 0 8192 0' }
+  const execute = async (target, command, input, signal, timeout, limit, observe) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-'], { signal, windowsHide: true })
+    const chunks = []
+    child.stdout.on('data', (chunk) => {
+      chunks.push(chunk)
+      observe(chunk)
+    })
+    const exit = new Promise((resolve, reject) => child.once('error', reject).once('close', resolve))
+    child.stdin.end(input)
+    assert.equal(await exit, 0)
+    return { stdout: Buffer.concat(chunks) }
+  }
+  const run = windowsZip(host, runner, localFiles, new AbortController().signal, execute)
+  const result = await run(
+    {
+      op: 'proof',
+      source,
+      output: temporary(localFiles, dirs[1]),
+      segmentSize: stride,
+      compareBytes: stride + 37,
+      prefix: 2 * stride,
+    },
+    () => {},
+    {},
+  )
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex')
+  assert.equal(result.hash, sha(data))
+  assert.equal(result.prefix, sha(data.subarray(0, 2 * stride)))
+  assert.deepEqual(result.segments, [sha(data.subarray(0, stride)), sha(data.subarray(stride, stride + 37))])
+  assert.deepEqual(await readdir(dirs[1]), [])
+})
+
 test('a silent Windows ZIP worker times out, releases its marker and leaves the source intact', async () => {
   const { dirs } = await folders()
   const task = { op: 'pack', source: path.join(dirs[0], 'data'), output: temporary(localFiles, dirs[1]) }

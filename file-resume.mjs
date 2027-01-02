@@ -61,6 +61,7 @@ const fields = [
   'packedBytes',
   'kit',
   'cursor',
+  'resumeLog',
   'entries',
   'processed',
   'hasData',
@@ -110,6 +111,12 @@ function restore(data, stores) {
         digest(cursor.key) &&
         count(cursor.offset) &&
         (digest(cursor.prefix) || digest(cursor.full)),
+    )
+  if (j.resumeLog !== undefined)
+    check(
+      Array.isArray(j.resumeLog) &&
+        j.resumeLog.length <= 12 &&
+        j.resumeLog.every((line) => typeof line === 'string' && line.length <= 180),
     )
   return { ...j, state: 'waiting', paused: true, restored: true }
 }

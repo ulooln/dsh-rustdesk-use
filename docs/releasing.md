@@ -33,8 +33,8 @@ Get-Content -LiteralPath .\dist\SHA256SUMS | ForEach-Object {
 
 | 文件 | 用途 |
 | --- | --- |
-| `dsh-rustdesk-use-0.2.4-beta.10.tgz` | 安装在 DSH 服务端。内容由 `package.json` 的 `files` 字段决定，归档前缀是 `package/` |
-| `dsh-rustdesk-use-windows-0.2.4-beta.10.zip` | 需要交互桌面时可在目标机手动安装。内含助手、运行器脚本、安装和移除入口、清单与离线说明 |
+| `dsh-rustdesk-use-0.2.4-beta.11.tgz` | 安装在 DSH 服务端。内容由 `package.json` 的 `files` 字段决定，归档前缀是 `package/` |
+| `dsh-rustdesk-use-windows-0.2.4-beta.11.zip` | 需要交互桌面时可在目标机手动安装。内含助手、运行器脚本、安装和移除入口、清单与离线说明 |
 | `SHA256SUMS` | 校验同批构建的两个文件。请从可信来源取得校验清单 |
 
 可以把输出目录作为第一个参数，例如 `python3 -B scripts/package.py ./dist-local`。脚本回读安装包并核对文件和版本。ZIP 与面板使用同一份 Windows 组件清单。安装脚本可以在解压后的目录运行 `.\desktop-setup.ps1 -VerifyOnly` 做只读检查。

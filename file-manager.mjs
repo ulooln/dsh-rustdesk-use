@@ -38,45 +38,124 @@ async function batch(items, fn) {
   return replies.map((x) => x.value)
 }
 const emptyDigest = () => createHash('sha256').digest('hex')
-const inconsistent = () => reject('续传校验不一致。请取消此任务，核对源文件后重新传输。')
+// Keep only short, operator-facing facts, never paths, hashes or raw process output.
+function logResume(j, text) {
+  const lines = (j.resumeLog ??= [])
+  lines.push((new Date().toTimeString().slice(0, 8) + ' ' + text).slice(0, 180))
+  if (lines.length > 12) lines.shift()
+}
+function mismatch(j, stage, reason) {
+  const message = '续传校验失败 · ' + stage + '。' + reason
+  logResume(j, message)
+  reject(message)
+}
+const machine = (side) => (side === 0 ? '本机' : '目标机')
 const retryable = (e) =>
   e?.retryable ||
   ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'ENETDOWN', 'ENETUNREACH', 'EHOSTUNREACH'].includes(e?.code)
 
-// Both endpoints hash locally. The transport carries only digests and the
-// remaining bytes, including when the Windows machine is the source.
-async function proof(store, source, j, checkpoint, staged = false, prefix) {
+// The source and staging hosts each scan once. Only SHA-256 summaries
+// cross SSH, including when the Windows machine is the source.
+async function proof(store, source, j, checkpoint, staged = false, options = {}) {
   return archiveStep(
     store,
-    { op: 'proof', source, staged, prefix, output: temporary(store, store.archiveDir || store.paths.dirname(source)) },
+    {
+      op: 'proof',
+      source,
+      staged,
+      ...options,
+      output: temporary(store, store.archiveDir || store.paths.dirname(source)),
+    },
     j,
     checkpoint,
   )
 }
 
-async function resumeOffset(src, p, n, dst, tmp, existing, key, j, checkpoint, fromSaved = false) {
+async function resumeOffset(src, p, n, dst, tmp, existing, key, j, checkpoint, stamp) {
   const c = j.cursor?.key === key ? j.cursor : null
-  if (existing.dir || existing.size > n || (c && c.offset > existing.size)) inconsistent()
-  // Parallel writes can leave a hole in the final, unacknowledged window.
-  // Replay that window only after validating all preceding bytes.
-  let offset = existing.size
-  if (c && (fromSaved || offset - c.offset <= WINDOW * CHUNK)) offset = c.offset
-  const a = await proof(src, p, j, checkpoint, !!j.archive, offset)
-  const b = await proof(dst, tmp, j, checkpoint, true, offset)
-  // A process crash can leave several windows beyond the last durable
-  // checkpoint. If the speculative tail is torn, verify the checkpoint itself.
-  if (c && offset > c.offset && a.prefix !== b.prefix)
-    return resumeOffset(src, p, n, dst, tmp, existing, key, j, checkpoint, true)
-  if (
-    a.bytes !== n ||
-    b.bytes !== existing.size ||
-    a.prefix !== b.prefix ||
-    (c?.full && a.hash !== c.full) ||
-    (c?.prefix && c.offset === offset && a.prefix !== c.prefix) ||
-    (j.archive && j.kit.zipHash !== a.hash)
-  )
-    inconsistent()
-  return { offset, full: a.hash }
+  const from = machine(j.from),
+    to = machine(j.to)
+  const size = existing.size
+  logResume(j, from + ' → ' + to + ' · 文件 ' + n + ' 字节，记录断点 ' + (c?.offset ?? '未知') + '，暂存 ' + size)
+  if (existing.dir) mismatch(j, to, '暂存文件已变成目录，未覆盖。')
+  if (size > n) mismatch(j, to, '暂存长度 ' + size + ' 超过源文件 ' + n + '，未截断。')
+  if (c && c.stamp !== stamp) mismatch(j, from, '源文件标识或修改时间已变化，已停止续传。')
+  if (c && c.offset > n) mismatch(j, '断点记录', '记录位置 ' + c.offset + ' 超过源文件长度 ' + n + '。')
+  if (!c && j.cursor && (j.archive || !j.item.dir)) mismatch(j, '断点记录', '记录与当前文件不匹配。')
+
+  const unit = CHUNK * WINDOW
+  const segmentSize = unit * Math.max(1, Math.ceil(size / (8192 * unit)))
+  const count = Math.ceil(size / segmentSize)
+  const range = { compareBytes: size, segmentSize }
+  const digest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+  const verify = (row, bytes, side) => {
+    if (!digest(row?.hash) || !Number.isSafeInteger(row.bytes))
+      mismatch(j, side, '完整 SHA-256 或长度回执缺失，未写入。')
+    if (row.bytes !== bytes || row.entries !== 1)
+      mismatch(j, side, '校验时长度或类型变化，预期 ' + bytes + ' 字节，实际 ' + row.bytes + '。')
+    if (!Array.isArray(row.segments) || row.segments.length !== count || !row.segments.every(digest))
+      mismatch(j, side, '分块摘要不完整，预期 ' + count + ' 块。未写入。')
+  }
+  // Authorize repairs only after checking the source against the original
+  // journal (including legacy single-prefix records) or the sealed ZIP.
+  const a = await proof(src, p, j, checkpoint, !!j.archive, { ...range, prefix: c?.prefix ? c.offset : undefined })
+  verify(a, n, from)
+  if (j.archive && j.kit.zipHash !== a.hash)
+    mismatch(j, from, '源端 ZIP 的 SHA-256 与打包记录不符，不能复用这个压缩包。')
+  if (c?.full && c.full !== a.hash) mismatch(j, from, '源文件完整 SHA-256 与上次续传记录不符。')
+  if (c?.prefix && c.prefix !== a.prefix)
+    mismatch(j, from, '源文件前 ' + c.offset + ' 字节与已确认记录不符，未改写暂存文件。')
+  const anchor = j.archive ? '打包摘要' : c?.full ? '完整摘要' : c?.prefix ? '断点前缀' : '当前文件'
+  logResume(j, from + ' · 已核对' + anchor + '，比对 ' + count + ' 块，每块最多 ' + segmentSize + ' 字节。')
+  const b = await proof(dst, tmp, j, checkpoint, true, range)
+  verify(b, size, to)
+
+  const ranges = []
+  function add(start, end) {
+    if (end <= start) return
+    const last = ranges.at(-1)
+    if (last?.end === start) last.end = end
+    else ranges.push({ start, end })
+  }
+  let damaged = 0
+  for (let i = 0; i < count; i++) {
+    if (a.segments[i] === b.segments[i]) continue
+    const start = i * segmentSize,
+      end = Math.min(size, start + segmentSize)
+    add(start, end)
+    damaged += end - start
+  }
+  const reused = size - damaged
+  if (size === n && (a.hash === b.hash) !== (damaged === 0))
+    mismatch(j, '分块复核', '完整 SHA-256 和分块比对结果相互矛盾，未写入。')
+  if (damaged) {
+    const offsets = ranges
+      .slice(0, 3)
+      .map(({ start, end }) => start + '–' + (end - 1))
+      .join('、')
+    logResume(
+      j,
+      to +
+        ' · 分块 SHA-256 不符，共 ' +
+        ranges.length +
+        ' 段 / ' +
+        damaged +
+        ' 字节，偏移 ' +
+        offsets +
+        (ranges.length > 3 ? '…' : '。'),
+    )
+    if (!c && !j.archive) mismatch(j, to, '缺少此文件的源端断点记录，无法确认差异来自哪一端。')
+    if (!reused && c?.offset && !c.full && !j.archive)
+      mismatch(j, to, '暂存内容没有可复用的块，且缺少完整源摘要，已保留原件和暂存文件。')
+  }
+  const offset = ranges[0]?.start ?? size
+  if (damaged || (c && size < c.offset)) {
+    logResume(j, '回退到字节 ' + offset + '，复用 ' + reused + '，修复 ' + damaged + '，补传缺失 ' + (n - size) + '。')
+  } else {
+    logResume(j, '已验证并复用 ' + reused + ' 字节，剩余 ' + (n - size) + ' 字节。')
+  }
+  add(size, n)
+  return { offset, full: a.hash, ranges, reused, damaged }
 }
 
 const fileKey = (j) =>
@@ -86,10 +165,15 @@ const fileKey = (j) =>
 async function stream(src, p, n, j, checkpoint, dst, tmp, existing, stamp) {
   const hash = createHash('sha256')
   const key = fileKey(j)
-  if (existing && j.cursor?.key === key && j.cursor.stamp !== stamp) inconsistent()
-  const resumed = existing ? await resumeOffset(src, p, n, dst, tmp, existing, key, j, checkpoint) : null
-  const start = resumed?.offset || 0
+  const resumed = existing ? await resumeOffset(src, p, n, dst, tmp, existing, key, j, checkpoint, stamp) : null
+  const ranges = resumed?.ranges ?? [{ start: 0, end: n }]
   await checkpoint()
+  if (resumed && !ranges.length) {
+    j.bytes += n
+    j.reused += n
+    j.cursor = { key, stamp, offset: n, full: resumed.full }
+    return resumed.full
+  }
   const input = await src.io.open(p, false)
   let output
   try {
@@ -97,27 +181,37 @@ async function stream(src, p, n, j, checkpoint, dst, tmp, existing, stamp) {
       output = await dst.io.open(tmp, existing ? 'resume' : true)
       const first = !j.hasData
       j.hasData = true
-      j.cursor = { key, stamp, offset: start, ...(resumed ? { full: resumed.full } : { prefix: emptyDigest() }) }
-      j.bytes += start
-      j.reused += start
+      j.cursor = {
+        key,
+        stamp,
+        offset: resumed?.offset ?? 0,
+        ...(resumed ? { full: resumed.full } : { prefix: emptyDigest() }),
+      }
+      j.bytes += resumed?.reused ?? 0
+      j.reused += resumed?.reused ?? 0
       j.state = 'running'
-      if (first) await j.save()
+      if (first || resumed) await j.save()
     }
-    for (let at = start; at < n; at += WINDOW * CHUNK) {
-      await checkpoint()
-      const offsets = []
-      for (let k = 0; k < WINDOW && at + CHUNK * k < n; k++) offsets.push(at + CHUNK * k)
-      const data = await batch(offsets, (offset) => input.read(offset, Math.min(n - offset, CHUNK)))
-      if (!resumed) for (const bytes of data) hash.update(bytes)
-      if (output) {
-        await batch(data, (bytes, k) => output.write(offsets[k], bytes))
-        const end = Math.min(n, at + WINDOW * CHUNK)
-        j.bytes += end - at
-        j.cursor.offset = end
-        if (!resumed) j.cursor.prefix = hash.copy().digest('hex')
-        await j.save(false)
+    // Verified islands are already counted. Never extend a write window
+    // across one of them, even if a previous transfer ended mid-window.
+    for (const [index, range] of ranges.entries()) {
+      for (let at = range.start; at < range.end; at += WINDOW * CHUNK) {
+        await checkpoint()
+        const end = Math.min(range.end, at + WINDOW * CHUNK)
+        const offsets = []
+        for (let pos = at; pos < end; pos += CHUNK) offsets.push(pos)
+        const data = await batch(offsets, (offset) => input.read(offset, Math.min(end - offset, CHUNK)))
+        if (!resumed) for (const bytes of data) hash.update(bytes)
+        if (output) {
+          await batch(data, (bytes, k) => output.write(offsets[k], bytes))
+          j.bytes += end - at
+          j.cursor.offset = end === range.end ? (ranges[index + 1]?.start ?? n) : end
+          if (!resumed) j.cursor.prefix = hash.copy().digest('hex')
+          await j.save(false)
+        }
       }
     }
+    if (resumed?.damaged) j.repaired += resumed.damaged
     return resumed?.full || hash.digest('hex')
   } finally {
     try {
@@ -187,13 +281,15 @@ async function compressed(j, stores, source, final, checkpoint) {
   const restore = j.archive === 'unpack'
   let result = j.kit
   j.current = j.item.name
+  if (j.hasData && !result) mismatch(j, '打包记录', '缺少原始 ZIP 摘要，暂存文件未改动。')
   if (result) {
+    logResume(j, machine(j.from) + ' · 核对原始内容及缓存 ZIP，预期压缩包 ' + result.size + ' 字节。')
     const snapshot = await proof(src, source.p, j, checkpoint)
     if (snapshot.hash !== result.sourceHash || snapshot.bytes !== result.bytes)
-      reject('压缩后源文件或目录内容已变化，请取消并重新传输。')
+      mismatch(j, machine(j.from), '压缩后源文件或目录内容已变化，已停止使用旧压缩包。')
     if (here || !j.hasData) {
       const file = await proof(src, packed, j, checkpoint, true)
-      if (file.hash !== result.zipHash) inconsistent()
+      if (file.hash !== result.zipHash) mismatch(j, machine(j.from), '源端 ZIP 的 SHA-256 与打包记录不符。')
     }
     j.reusedZip = true
   } else {
@@ -215,7 +311,8 @@ async function compressed(j, stores, source, final, checkpoint) {
   await j.save()
   await checkpoint()
   const file = await src.stat(packed)
-  if (file.dir || file.size !== result.size) inconsistent()
+  if (file.dir || file.size !== result.size)
+    mismatch(j, machine(j.from), '源端 ZIP 类型或长度变化，预期 ' + result.size + ' 字节，实际 ' + file.size + '。')
   await src.selected(j.parent, j.item)
   if (here) {
     await checkpoint()
@@ -225,9 +322,11 @@ async function compressed(j, stores, source, final, checkpoint) {
   } else {
     const existing = j.hasData ? await dst.stat(receive) : null
     const digest = await stream(src, packed, result.size, j, checkpoint, dst, receive, existing)
-    if (digest !== result.zipHash) inconsistent()
+    if (digest !== result.zipHash) mismatch(j, machine(j.from), '传输读取的 ZIP 与打包时的 SHA-256 不符。')
     await checkpoint()
-    if ((await dst.stat(receive)).size !== result.size) inconsistent()
+    const received = await dst.stat(receive)
+    if (received.size !== result.size)
+      mismatch(j, machine(j.to), '接收 ZIP 长度异常，预期 ' + result.size + ' 字节，实际 ' + received.size + '。')
     await dst.free(final)
     // An earlier interrupted extraction is never merged into a new result.
     if (j.hasExtract) {
@@ -256,6 +355,7 @@ async function compressed(j, stores, source, final, checkpoint) {
       checkpoint,
     )
     j.hasExtract = restore
+    if (existing) logResume(j, machine(j.to) + ' · ZIP 完整 SHA-256 校验通过。')
     await checkpoint()
     await dst.directory(j.dst)
     await dst.move(restore ? extract : receive, final, restore && source.dir)
@@ -351,7 +451,7 @@ async function run(j, stores, signal) {
     await check(f)
     const tmp = f.relative ? dst.paths.join(staging, f.relative) : staging
     const previous = resuming ? await dst.lookup(tmp) : null
-    if (previous && previous.dir !== f.dir) inconsistent()
+    if (previous && previous.dir !== f.dir) mismatch(j, machine(j.to), '暂存项目类型与源端不一致。')
     if (f.dir) {
       if (!previous) {
         await dst.io.mkdir(tmp)
@@ -361,8 +461,8 @@ async function run(j, stores, signal) {
         }
       }
     } else {
-      const unfinished = previous && j.cursor?.key === fileKey(j) && j.cursor.offset < f.size
-      if (source.dir && previous?.size === f.size && !unfinished) {
+      const tracked = previous && j.cursor?.key === fileKey(j)
+      if (source.dir && previous?.size === f.size && !tracked) {
         // Validate all completed children in one endpoint pass before
         // publishing. Never start a new SSH process for each small file.
         j.bytes += f.size
@@ -383,13 +483,16 @@ async function run(j, stores, signal) {
         ? { hash: j.cursor.full, bytes: source.size, entries: 1 }
         : await proof(src, source.p, j, checkpoint)
     const b = await proof(dst, staging, j, checkpoint, true)
-    if (
-      a.hash !== b.hash ||
-      a.bytes !== j.total ||
-      a.entries !== j.entries ||
-      (j.cursor?.full && !source.dir && a.hash !== j.cursor.full)
-    )
-      inconsistent()
+    if (a.bytes !== j.total || a.entries !== j.entries || (j.cursor?.full && !source.dir && a.hash !== j.cursor.full))
+      mismatch(j, machine(j.from), '最终复核发现源端内容、长度或项目数量变化。')
+    if (b.bytes !== a.bytes || b.entries !== a.entries)
+      mismatch(
+        j,
+        machine(j.to),
+        '最终复核预期 ' + a.entries + ' 项 / ' + a.bytes + ' 字节，实际 ' + b.entries + ' 项 / ' + b.bytes + ' 字节。',
+      )
+    if (a.hash !== b.hash) mismatch(j, machine(j.to), '最终回读 SHA-256 与源端不符，暂存内容未发布。')
+    logResume(j, machine(j.to) + ' · 最终 SHA-256 校验通过，' + a.entries + ' 项 / ' + a.bytes + ' 字节。')
     await check(source)
   } else if (j.move) {
     j.state = 'verifying'
@@ -439,6 +542,8 @@ export function fileQueue(stores, signal, guard = () => {}, { journal, retryDela
       move: j.move,
       bytes: j.bytes,
       reused: j.reused,
+      repaired: j.repaired,
+      resumeLog: j.resumeLog?.slice(),
       reusedZip: j.reusedZip,
       retry: j.retry,
       notice: j.notice,
@@ -490,6 +595,7 @@ export function fileQueue(stores, signal, guard = () => {}, { journal, retryDela
         Object.assign(j, {
           bytes: 0,
           reused: 0,
+          repaired: 0,
           processed: 0,
           entries: 0,
           total: 0,
@@ -505,6 +611,24 @@ export function fileQueue(stores, signal, guard = () => {}, { journal, retryDela
         if (j.partial) j.error = '目标已完成，未能清理暂存路径 ' + j.partial
       } catch (e) {
         const transient = retryable(e)
+        if (
+          recovering &&
+          !signal.aborted &&
+          !j.cancel &&
+          !j.discard &&
+          !j.published &&
+          !e.message?.startsWith('续传校验失败 · ')
+        ) {
+          const stage =
+            { resuming: '分块校验', checking: '完整回读校验', extracting: '解压', running: '数据传输' }[j.state] ||
+            '源端和暂存路径检查'
+          const reason = transient
+            ? '连接中断'
+            : e.message === '源项目已变化，请刷新后重新选择。'
+              ? machine(j.from) + '源项目已变化'
+              : '未完成'
+          logResume(j, e.resumeDetail || stage + ' · ' + reason + '。当前进度 ' + j.bytes + ' 字节。')
+        }
         const pending =
           !j.published &&
           !j.cancel &&

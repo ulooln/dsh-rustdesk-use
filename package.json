@@ -1,6 +1,6 @@
 {
   "name": "dsh-rustdesk-use",
-  "version": "0.2.4-beta.10",
+  "version": "0.2.4-beta.11",
   "description": "Build and test on Windows from DeepSeek Harness with RustDesk tunnels, SSH, interactive desktop automation and resumable SFTP transfers.",
   "author": "ulooln",
   "license": "MIT",

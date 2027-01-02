@@ -171,6 +171,21 @@ function member(hash, relative, dir, size) {
 // prefix back through the tunnel. A staged file must have a single link.
 async function proof(job, step) {
   const sum = createHash('sha256')
+  // Compare the exact same extent on both machines. Bound the result even
+  // for very large files. No file data or per-block SSH calls are needed.
+  const { compareBytes, segmentSize } = job
+  const segments = compareBytes == null ? undefined : []
+  if (segments)
+    requireZip(
+      Number.isSafeInteger(compareBytes) &&
+        compareBytes >= 0 &&
+        Number.isSafeInteger(segmentSize) &&
+        segmentSize >= block &&
+        segmentSize % block === 0 &&
+        Math.ceil(compareBytes / segmentSize) <= 8192,
+      'LIMIT',
+    )
+  let segment
   let bytes = 0,
     entries = 0,
     prefix
@@ -178,6 +193,7 @@ async function proof(job, step) {
     requireZip(depth <= 512, 'LIMIT')
     const before = await regular(p)
     const dir = before.isDirectory()
+    if (segments) requireZip(!dir && compareBytes <= before.size, 'CHANGED')
     if (job.staged && !dir) requireZip(before.nlink === 1, 'LINK')
     member(sum, relative, dir, dir ? 0 : before.size)
     await step(entries, bytes, bytes, 'resuming')
@@ -189,6 +205,15 @@ async function proof(job, step) {
         changed(before, await input.stat())
         for (let at = 0; at < before.size; ) {
           const data = await read(input, at, Math.min(block, before.size - at))
+          if (segments && at < compareBytes) {
+            segment ??= createHash('sha256')
+            segment.update(data.subarray(0, Math.min(data.length, compareBytes - at)))
+            const end = at + data.length
+            if (end >= compareBytes || end % segmentSize === 0) {
+              segments.push(segment.digest('hex'))
+              segment = undefined
+            }
+          }
           if (!relative && job.prefix != null && job.prefix >= at && job.prefix <= at + data.length)
             prefix = sum
               .copy()
@@ -209,7 +234,7 @@ async function proof(job, step) {
   }
   await visit(job.source, '', 0)
   if (job.prefix === 0) prefix = createHash('sha256').digest('hex')
-  return { entries, bytes, hash: sum.digest('hex'), prefix }
+  return { entries, bytes, hash: sum.digest('hex'), prefix, ...(segments && { segments }) }
 }
 
 async function pack(job, step) {

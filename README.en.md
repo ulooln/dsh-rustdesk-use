@@ -4,7 +4,7 @@
 
 [中文](README.md) · [Setup and troubleshooting](docs/setup.md) · [Windows helper](docs/windows.md) · [Computer Use](docs/computer-use.md) · [File transfers](docs/files.md) · [Changes](CHANGELOG.md)
 
-**0.2.4-beta.10 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4-beta.11 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
 
 Use DeepSeek Harness Web on Linux, Windows or macOS to build and test software on a Windows PC or VM. RustDesk supplies the TCP tunnel. OpenSSH authenticates the host and login account. Pair an optional helper for tests that require an interactive desktop.
 
@@ -34,8 +34,8 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ```
 
 - For a linked checkout, run `git pull --ff-only` on `dev` in the original installation directory. Keep the directory in place.
-- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.10.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
-- Confirm the version prints `0.2.4-beta.10`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
+- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.11.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
+- Confirm the version prints `0.2.4-beta.11`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
 - In the DSH GitHub installer, use `github:ulooln/dsh-rustdesk-use#dev` to opt into development builds. The default branch `main` tracks stable releases.
 - In an installed helper, use **D** to disconnect, then **C** to switch channels. Confirm the target version on Windows. A beta can roll back to the current stable build on `main`. **U** only checks the current channel. On `0.2.4-beta.1`, use **U** first. On `0.2.3` or earlier, including `0.2.3-beta.18`, **U** only checks main. Copy the installer path from the dev plugin, quit the helper with **Q**, then use **Win + R** to open the installer. Switching the helper leaves the DSH plugin source unchanged.
 - If workspace sandbox initialization fails, check the stage and reason in the Windows helper. Press **D** to disconnect, **R** to retry and **P** to pair again after verification.
@@ -87,7 +87,7 @@ Select **RustDesk 连接 → 文件传输**. The left pane shows the DSH service
 
 - Send or retrieve files directly. Drag between panes to copy, or hold Shift to move. Use the address bar, multi-select, rename and clipboard shortcuts as in a file manager.
 - For many small files, select the folder and choose **压缩 → 压缩传输，完成后自动解压**. Each top-level item becomes a separate ZIP. Allow space for both the archive and extracted data.
-- After a disconnect, reconnect the same workspace, host and SSH account. Open **待续传** and click **▶**. The helper verifies saved progress for ordinary files, directories and ZIP transfers.
+- After a disconnect, reconnect the same workspace, host and SSH account. Click **▶** on the pending transfer. The plugin compares SHA-256 hashes, resends only damaged blocks and missing data, then verifies the complete file, directory or ZIP before publishing it. Click **续传详情** to see the repair offsets and bytes reused.
 - Restore deleted items in the source pane. Linux uses the desktop trash format. Windows and macOS use `.dsh-file-trash` under the respective account’s home directory. Cross-machine moves verify the destination before recycling the source.
 
 ## Permissions and tools

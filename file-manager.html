@@ -846,6 +846,19 @@
         color: var(--sec);
         line-height: 1.7;
       }
+      .resume-log {
+        display: block;
+        margin-top: 8px;
+        padding: 10px 12px;
+        max-height: 36vh;
+        overflow: auto;
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+      .resume-log span { display: block; }
+      .resume-log span + span { margin-top: 6px; }
       dialog .zipMode {
         display: flex;
         align-items: center;
@@ -2190,7 +2203,7 @@
                 const progress = waiting
                   ? '<button class="plainBlue" data-act="reason">' +
                     ico('info', 15) +
-                    (j.discard ? '待清理' : j.notice ? '续传详情' : '待续传') +
+                    (j.discard ? '待清理' : j.notice || j.resumeLog?.length ? '续传详情' : '待续传') +
                     '</button>'
                   : j.error || j.partial
                     ? '<button data-act="reason" class="warning" style="color:var(--red);justify-self:start">' +
@@ -2198,7 +2211,9 @@
                       (j.state === 'done' ? '完成 · 有残留' : captions[j.state]) +
                       '</button>'
                     : j.state === 'done'
-                      ? '<span class="flex green">' + ico('done', 16) + '已完成</span>'
+                      ? j.resumeLog?.length
+                        ? '<button class="plainBlue" data-act="reason">' + ico('done', 16) + '已完成 · 详情</button>'
+                        : '<span class="flex green">' + ico('done', 16) + '已完成</span>'
                       : j.paused
                         ? '<span class="sub">已暂停 · ' + (phase || '传输') + '</span>'
                         : unknown
@@ -2241,6 +2256,7 @@
                   esc(title + (j.reusedZip ? ' · 已复用 ZIP' : '') + (j.reused ? ' · 已复用 ' + sizes(j.reused) : '')) +
                   '"><span class="fn">' +
                   fileIcon(j) +
+                  (!j.done && !waiting && j.resumeLog?.length ? btn('reason', 'info', '查看续传校验日志') : '') +
                   '<span class="trunc">' +
                   esc(j.name) +
                   (unknown ? '<small class="compactRate trunc">' + detail + '</small>' : '') +
@@ -2324,13 +2340,19 @@
               '传输详情',
               esc(job.name) +
                 '<br>' +
-                esc(job.error || job.notice || '点击右侧继续按钮，校验已有内容后续传。') +
+                esc(job.error || job.notice || (job.state === 'waiting' ? '点击右侧继续按钮，校验已有内容后续传。' :
+                  job.state === 'done' ? '传输已完成。' : '正在核对或传输数据。')) +
                 (job.state === 'waiting'
                   ? '<br>' +
                     esc(names[job.from] + ' · ' + job.parent + ' → ' + names[job.to] + ' · ' + job.dst) +
                     '<br>已传 ' +
                     sizes(job.bytes) +
                     (job.move ? '。这是移动任务，校验通过后原件将移入回收站。' : '')
+                  : '') +
+                (job.resumeLog?.length
+                  ? (job.reused || job.repaired ? '<br>本次复用 ' + sizes(job.reused || 0) + ' · 已修复 ' + sizes(job.repaired || 0) : '') +
+                    '<br><strong>续传校验日志</strong><span class="resume-log">' +
+                    job.resumeLog.map(line => '<span>' + esc(line) + '</span>').join('') + '</span>'
                   : ''),
               '知道了',
               null,

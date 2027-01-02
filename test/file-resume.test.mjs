@@ -36,14 +36,14 @@ const done = (queue) => until(queue, (j) => j?.done)
 const waiting = (queue) => until(queue, (j) => j?.state === 'waiting')
 const act = (queue, command) => queue.request({ op: 'control', command, job: 'all' })
 
-async function scenario(t, { archive = null, dir = false, side = 0, move = false, remote = false } = {}) {
+async function scenario(t, { archive = null, dir = false, side = 0, move = false, remote = false, blocks = 4 } = {}) {
   const home = await mkdtemp(path.join(base, 'resume-'))
   const dirs = ['本地', 'remote'].map((d) => path.join(home, d))
   for (const d of dirs) await mkdir(d)
   const name = dir ? '数据集' : 'example.bin'
   const root = path.join(dirs[side], name)
   const source = dir ? path.join(root, '大文件.jpg') : root
-  const payload = randomBytes(4 * stride + 101)
+  const payload = randomBytes(blocks * stride + 101)
   if (dir) {
     await mkdir(root)
     await writeFile(path.join(root, 'first.txt'), 'text')
@@ -58,7 +58,7 @@ async function scenario(t, { archive = null, dir = false, side = 0, move = false
   const journalFile = path.join(home, 'file-transfers', scope + '.json')
   const events = { packed: 0, writes: [], resumes: 0 }
   let current
-  async function connect({ failure = '', retryDelays = [] } = {}) {
+  async function connect({ failure = '', retryDelays = [], failAt = stride } = {}) {
     current?.abort()
     const stop = (current = new AbortController())
     let server
@@ -79,13 +79,13 @@ async function scenario(t, { archive = null, dir = false, side = 0, move = false
               if (mode === 'resume') events.resumes++
               const original = handle.write
               handle.write = async (offset, bytes) => {
-                if (failure === 'kill' && offset >= stride) {
+                if (failure === 'kill' && offset >= failAt) {
                   failure = ''
                   server.kill()
                 }
-                if (failure && offset >= stride) {
+                if (failure && offset >= failAt) {
                   if (failure === 'disconnect') stop.abort()
-                  if (failure === 'once' && offset === stride) failure = ''
+                  if (failure === 'once' && offset === failAt) failure = ''
                   throw Object.assign(new Error('network interrupted'), { code: 'ECONNRESET' })
                 }
                 await original(offset, bytes)
@@ -187,6 +187,194 @@ for (const [label, opts] of [
     },
   )
 }
+
+async function flip(file, ...positions) {
+  const h = await open(file, 'r+')
+  try {
+    const byte = Buffer.alloc(1)
+    for (const pos of positions) {
+      assert.equal((await h.read(byte, 0, 1, pos)).bytesRead, 1)
+      byte[0] ^= 1
+      await h.write(byte, 0, 1, pos)
+    }
+  } finally {
+    await h.close()
+  }
+}
+
+async function broken(t, opts, at = 5 * stride) {
+  const c = await scenario(t, { blocks: 6, ...opts })
+  const one = await c.connect({ failure: 'always', failAt: at })
+  await one.start()
+  assert.equal((await waiting(one.queue)).bytes, at)
+  const job = one.journal.jobs[0] ?? JSON.parse(await readFile(c.journalFile, 'utf8')).jobs[0]
+  const parts = partPaths(job, one.stores)
+  c.events.writes = []
+  return { c, parts }
+}
+
+for (const [label, opts] of [
+  ['regular upload', {}],
+  ['move after verification', { side: 1, move: true }],
+  ['ZIP and extract', { archive: 'unpack', dir: true }],
+  ['ZIP download from OpenSSH', { archive: 'zip', dir: true, side: 1, remote: true }],
+  ['ordinary OpenSSH upload', { remote: true }],
+])
+  test(
+    'sparse repair skips every verified island: ' + label,
+    { skip: !!opts.remote && (!process.env.VM_TEST_SFTP || process.platform !== 'win32') },
+    async (t) => {
+      const { c, parts } = await broken(t, opts)
+      const original = opts.archive === 'zip' ? await readFile(parts.packed) : c.payload
+      await flip(parts.receive, stride + 41, 3 * stride + 17)
+      const { queue } = await c.connect()
+      await act(queue, 'resume')
+      const final = await until(queue, (j) => j.done || j.state === 'waiting')
+      assert.equal(final.state, 'done', final.notice || final.error)
+      assert.equal(final.repaired, 2 * stride)
+      assert.equal(final.reused, 3 * stride)
+      assert.equal(final.bytes, final.total)
+      assert.ok(final.resumeLog.some((x) => x.includes('回退到字节 ' + stride)))
+      assert.ok(final.resumeLog.some((x) => x.includes('偏移 524288–1048575、1572864–2097151')))
+      assert.ok(final.resumeLog.some((x) => x.includes('SHA-256 校验通过')))
+      assert.ok(!JSON.stringify(final.resumeLog).includes(c.home))
+      const expected = []
+      for (let at = 0; at < final.total; at += 32768)
+        if ([1, 3].includes(Math.floor(at / stride)) || at >= 5 * stride) expected.push(at)
+      assert.deepEqual(
+        c.events.writes.sort((a, b) => a - b),
+        expected,
+      )
+      assert.deepEqual(await readFile(opts.archive === 'unpack' ? path.join(c.dest, '大文件.jpg') : c.dest), original)
+      if (opts.archive) assert.equal(c.events.packed, 1)
+    },
+  )
+
+test('a full-length tracked directory child can recover after an interrupted final proof', async (t) => {
+  const c = await scenario(t, { dir: true })
+  await rm(path.join(c.root, 'first.txt'))
+  const one = await c.connect({ failure: 'always', failAt: 3 * stride })
+  await one.start()
+  await waiting(one.queue)
+  const two = await c.connect()
+  const parts = partPaths(two.journal.jobs[0], two.stores)
+  const child = path.join(parts.receive, '大文件.jpg')
+  const provider = two.stores[1].archive
+  two.stores[1].archive = async (task, ...args) => {
+    if (task.source === parts.receive && task.op === 'proof') await flip(child, stride + 23)
+    return provider(task, ...args)
+  }
+  await act(two.queue, 'resume')
+  assert.match((await waiting(two.queue)).notice, /最终回读 SHA-256/)
+  c.events.writes = []
+  const three = await c.connect()
+  await act(three.queue, 'resume')
+  const result = await until(three.queue, (j) => j.done || j.state === 'waiting')
+  assert.equal(result.state, 'done', result.notice)
+  assert.equal(result.repaired, stride)
+  assert.equal(c.events.writes.length, stride / 32768)
+  assert.ok(c.events.writes.every((at) => at >= stride && at < 2 * stride))
+  assert.deepEqual(await readFile(path.join(c.dest, '大文件.jpg')), c.payload)
+})
+
+test('a shorter .part resumes at the exact matching byte, including an unaligned tail', async (t) => {
+  const { c, parts } = await broken(t, { archive: 'zip', side: 1 })
+  const length = 2 * stride + 743
+  const h = await open(parts.receive, 'r+')
+  await h.truncate(length)
+  await h.close()
+  const source = await readFile(parts.packed)
+  const { queue } = await c.connect()
+  await act(queue, 'resume')
+  const result = await done(queue)
+  assert.equal(result.reused, length)
+  assert.equal(Math.min(...c.events.writes), length)
+  assert.deepEqual(await readFile(c.dest), source)
+})
+
+test('another disconnect mid-repair only retries the unrepaired interval and remaining tail', async (t) => {
+  const { c, parts } = await broken(t, { archive: 'unpack', side: 1 })
+  await flip(parts.receive, stride + 1, 3 * stride + 7)
+  const two = await c.connect({ failure: 'always', failAt: 3 * stride })
+  await act(two.queue, 'resume')
+  const stopped = await waiting(two.queue)
+  assert.ok(stopped.resumeLog.some((s) => s.includes('回退到字节')))
+  const three = await c.connect()
+  const restored = await waiting(three.queue)
+  assert.deepEqual(restored.resumeLog, stopped.resumeLog)
+  c.events.writes = []
+  await act(three.queue, 'resume')
+  const result = await done(three.queue)
+  assert.equal(result.reused, 4 * stride)
+  assert.ok(c.events.writes.every((n) => n >= 3 * stride && (n < 4 * stride || n >= 5 * stride)))
+  assert.deepEqual(await readFile(c.dest), c.payload)
+})
+
+test('wrong saved source proof, missing block receipts and excess data block writes and publication', async (t) => {
+  const { c, parts } = await broken(t, { side: 1 })
+  const { queue, journal, stores } = await c.connect()
+  const cursor = journal.jobs[0].cursor
+  const original = cursor.prefix
+  cursor.prefix = '0'.repeat(64)
+  await act(queue, 'resume')
+  assert.match((await waiting(queue)).notice, /目标机.*源文件前.*已确认记录/)
+  cursor.prefix = original
+  const provider = stores[1].archive
+  stores[1].archive = async (...args) => ({ ...(await provider(...args)), segments: [] })
+  await act(queue, 'resume')
+  assert.match((await waiting(queue)).notice, /目标机.*分块摘要不完整/)
+  stores[1].archive = async (...args) => ({ ...(await provider(...args)), hash: null })
+  await act(queue, 'resume')
+  assert.match((await waiting(queue)).notice, /目标机.*完整 SHA-256 或长度回执缺失/)
+  stores[1].archive = provider
+  const h = await open(parts.receive, 'r+')
+  await h.truncate(c.payload.length + 1)
+  await h.close()
+  await act(queue, 'resume')
+  assert.match((await waiting(queue)).notice, /本机.*超过源文件/)
+  assert.deepEqual(c.events.writes, [])
+  await assert.rejects(readFile(c.dest), { code: 'ENOENT' })
+  assert.deepEqual(await readFile(c.source), c.payload)
+})
+
+test('ZIP changed after repair is not published and can be repaired again after reconnect', async (t) => {
+  const { c, parts } = await broken(t, { archive: 'unpack', side: 1 })
+  await flip(parts.receive, stride)
+  const { queue, stores } = await c.connect()
+  const provider = stores[0].archive
+  stores[0].archive = async (task, ...args) => {
+    if (task.op === 'unpack') await flip(parts.receive, 3 * stride + 19)
+    return provider(task, ...args)
+  }
+  await act(queue, 'resume')
+  const result = await waiting(queue)
+  assert.match(result.notice, /本机.*ZIP 长度或完整 SHA-256/)
+  assert.ok(result.resumeLog.at(-1).includes(result.notice))
+  await assert.rejects(readFile(c.dest), { code: 'ENOENT' })
+  const again = await c.connect()
+  c.events.writes = []
+  await act(again.queue, 'resume')
+  assert.equal((await done(again.queue)).repaired, stride)
+  assert.ok(c.events.writes.every((at) => at >= 3 * stride && at < 4 * stride))
+  assert.deepEqual(await readFile(c.dest), c.payload)
+})
+
+test('corruption introduced after repair fails final proof and never recycles a move source', async (t) => {
+  const { c, parts } = await broken(t, { move: true })
+  await flip(parts.receive, 2 * stride)
+  const { queue, stores } = await c.connect()
+  const provider = stores[1].archive
+  stores[1].archive = async (task, ...args) => {
+    if (task.op === 'proof' && task.compareBytes === undefined) await flip(parts.receive, 17)
+    return provider(task, ...args)
+  }
+  await act(queue, 'resume')
+  const result = await waiting(queue)
+  assert.match(result.notice, /目标机.*最终回读 SHA-256/)
+  assert.deepEqual(await readFile(c.source), c.payload)
+  await assert.rejects(readFile(c.dest), { code: 'ENOENT' })
+  assert.ok((await readFile(parts.receive)).length > 0)
+})
 
 test('transient SFTP failure retries only the tail, including a partially acknowledged window', async (t) => {
   const c = await scenario(t)

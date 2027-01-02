@@ -168,18 +168,22 @@ export async function archiveStep(store, task, j, checkpoint) {
     }
     return await zipWorker(task, step)
   } catch (e) {
-    const reason = reasons[e.code] || reasons[e.message] || (!e.code && e.message) || '请核对运行器和目录权限。'
-    throw Object.assign(
-      new Error(
-        ({ packing: '压缩', checking: '回读校验', extracting: '解压', resuming: '续传校验' }[j.state] || 'ZIP') +
-          '失败，' +
-          reason,
-      ),
-      {
-        interrupted: e.interrupted || e.sshInterrupted,
-        retryable:
-          e.retryable || (e.sshInterrupted && e.sshSession) || ['ECONNRESET', 'ETIMEDOUT', 'EPIPE'].includes(e.code),
-      },
-    )
+    const reason = (!e.code && e.message) || '请核对运行器和目录权限。'
+    const remote = task.op === 'unpack' ? j.to === 1 : store.archive
+    const side = remote ? '目标机' : '本机'
+    const stage = { packing: '压缩', checking: '回读校验', extracting: '解压', resuming: '续传校验' }[j.state] || 'ZIP'
+    const detail =
+      e.message === 'CHECKSUM' && task.op === 'unpack'
+        ? j.state === 'extracting'
+          ? 'ZIP 内容长度或 CRC 不符。'
+          : 'ZIP 长度或完整 SHA-256 与打包记录不符。'
+        : reasons[e.code] || reasons[e.message]
+    const diagnostic = side + ' · ' + stage + '失败，'
+    throw Object.assign(new Error(diagnostic + (detail || reason)), {
+      resumeDetail: detail ? diagnostic + detail : undefined,
+      interrupted: e.interrupted || e.sshInterrupted,
+      retryable:
+        e.retryable || (e.sshInterrupted && e.sshSession) || ['ECONNRESET', 'ETIMEDOUT', 'EPIPE'].includes(e.code),
+    })
   }
 }

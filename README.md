@@ -4,7 +4,7 @@
 
 [English](README.en.md) · [部署与排错](docs/setup.md) · [Windows 助手](docs/windows.md) · [Computer Use](docs/computer-use.md) · [文件传输](docs/files.md) · [更新记录](CHANGELOG.md)
 
-**0.2.4-beta.10 测试版 · dev**　[稳定版 main](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [最新正式版下载](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4-beta.11 测试版 · dev**　[稳定版 main](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [最新正式版下载](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
 
 在 Linux、Windows 或 macOS 上运行 DeepSeek Harness Web，连接 Windows 主机或虚拟机，构建软件、运行测试、操作窗口并取回结果。RustDesk 提供 TCP 隧道，OpenSSH 核验主机与账户。需要界面测试时，再配对桌面助手。
 
@@ -32,8 +32,8 @@ dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').
 ```
 
 - **从源码升级**。进入原安装目录，在 `dev` 分支执行 `git pull --ff-only`。运行上面的命令核对版本。Windows 首次登录组件已随插件提供，无需批准 `ssh2` 和 `cpu-features` 的安装脚本。保留源码目录。
-- **从本地 TGZ 安装**。在包所在目录运行 `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.10.tgz"`。[构建和核验安装包](docs/releasing.md)
-- **确认已加载**。本版应显示 `0.2.4-beta.10`。重启对应的 DSH Web 服务并强制刷新网页，在左侧栏 **自动化任务** 下打开 **RustDesk 连接**。[找不到入口](docs/setup.md#检查侧栏入口)
+- **从本地 TGZ 安装**。在包所在目录运行 `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.11.tgz"`。[构建和核验安装包](docs/releasing.md)
+- **确认已加载**。本版应显示 `0.2.4-beta.11`。重启对应的 DSH Web 服务并强制刷新网页，在左侧栏 **自动化任务** 下打开 **RustDesk 连接**。[找不到入口](docs/setup.md#检查侧栏入口)
 
 通过 DSH 的 GitHub 安装入口使用测试版时，填写 `github:ulooln/dsh-rustdesk-use#dev`。默认分支 `main` 只发布稳定版。已安装的插件不会因创建分支而自动切换。
 
@@ -96,7 +96,7 @@ inspect(result.verification)
 | 中途断线 | 回到原工作区，用原主机配置和 SSH 账户重连，在 **待续传** 点击 **▶** |
 | 误删或移动 | 在源端栏打开 **回收站**。Windows、macOS 使用插件专用的 `.dsh-file-trash`，Linux 使用系统废纸篓格式 |
 
-普通和压缩传输都支持校验后续传。模型工具 `vm_transfer` 的 64 MiB 单文件限制只适用于工具。[文件管理、空间需求和恢复](docs/files.md)
+普通和压缩传输都支持续传。插件按块比对 SHA-256，只补传异常块和缺失的尾部，发布前再做完整校验。点 **续传详情** 查看回退位置和复用量。模型工具 `vm_transfer` 的 64 MiB 单文件限制只适用于工具。[文件管理、空间需求和恢复](docs/files.md)
 
 ## 权限和工具
 
