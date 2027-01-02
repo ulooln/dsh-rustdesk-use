@@ -1,7 +1,7 @@
 {
   "name": "dsh-rustdesk-use",
-  "version": "0.2.4-beta.11",
-  "description": "Build and test on Windows from DeepSeek Harness with RustDesk tunnels, SSH, interactive desktop automation and resumable SFTP transfers.",
+  "version": "0.2.4",
+  "description": "Connect DeepSeek Harness on Linux, Windows or macOS to a Windows test machine via RustDesk and SSH. Run builds, automate desktop apps and resume SFTP transfers.",
   "author": "ulooln",
   "license": "MIT",
   "homepage": "https://github.com/ulooln/dsh-rustdesk-use#readme",
@@ -88,6 +88,7 @@
     "docs/computer-use.md",
     "docs/files.md",
     "docs/releases/v0.2.3.md",
+    "docs/releases/v0.2.4.md",
     "docs/windows.md",
     "docs/testing.md",
     "docs/releasing.md",

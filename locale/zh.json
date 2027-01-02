@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "RustDesk 连接",
-    "description": "同一 dsh 工作区的对话共享 Windows 测试机连接，可传输文件、运行 PowerShell 构建与测试并取回结果。"
+    "description": "通过 RustDesk 和 SSH 连接 Windows 测试机，在同一 DSH 工作区执行构建与测试、操作桌面应用、断点续传文件。"
   }
 }

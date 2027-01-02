@@ -7,7 +7,7 @@
 下面用 `win11` 作为主机别名，以 `dshtest` 普通用户登录。建议先用获准的测试虚拟机。选择一个独立目录，避免将主目录、密钥目录或含有凭据的整个项目作为交换目录。
 
 ```text
-DeepSeek Harness Web                               Windows · 测试机
+DeepSeek Harness · 主控端                         Windows · 测试机
 vm_* → OpenSSH → 127.0.0.1:22011 ── RustDesk TCP ──→ 127.0.0.1:22
                                                      sshd → Node.js 运行器 → PowerShell
 ```
@@ -38,7 +38,7 @@ ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -E sha256
 
 ## 2. 准备主控端
 
-在运行 DSH Web 服务的机器上准备 Node.js 22 或更高版本、OpenSSH 客户端和文件交换目录。主控端由 DSH 服务进程决定。例如从 Windows 浏览器访问 Linux 上的 DSH 时，仍填写 Linux 路径。下列平台均支持 x64 和 ARM64 自动隧道，远端测试机仍需 Windows。
+在运行 DSH 桌面版或 Web 服务的机器上准备 Node.js 22 或更高版本、OpenSSH 客户端和文件交换目录。主控端由 DSH 服务进程决定。例如从 Windows 浏览器访问 Linux 上的 DSH 时，仍填写 Linux 路径。下列平台均支持 x64 和 ARM64 自动隧道，远端测试机仍需 Windows。
 
 | 主控端 | 首次配置 SSH 密钥 | 交换目录示例 |
 | --- | --- | --- |
@@ -63,14 +63,14 @@ mkdir -p "$HOME/vm-exchange"
 
 ## 3. 安装插件
 
-在运行 Web 服务的账户、容器及 `DSH_HOME` 下操作。使用自定义 profile 时，请把下文的 `web` 换成启动时的名称。选一种方法安装。
+桌面版在插件管理中使用 GitHub 安装入口。Web 版请在运行服务的账户、容器及 `DSH_HOME` 下操作。使用自定义 profile 时，请把下文的 `web` 换成启动时的名称。选一种方法安装。
 
 - 从 GitHub 安装时，稳定版使用 `github:ulooln/dsh-rustdesk-use`，测试版使用 `github:ulooln/dsh-rustdesk-use#dev`。在 GitHub 发布页看到的 Latest 指正式版。
 - 源码目录安装时，先确认分支。稳定版用 `main`，测试版用 `dev`。进入包含 `package.json` 的目录，运行 `dsh plugin --profile web add "$PWD"`。保留此目录。Windows 首次用密码配置密钥时加载插件内置的 [ssh2](https://github.com/mscdex/ssh2)，无需本机编译工具或安装脚本授权。使用已有密钥时仍走系统 OpenSSH。
 - 本地安装包可运行下面的命令。建议使用绝对路径，并保留 TGZ 便于重装。使用带校验文件的发布包时，先把两个附件与 `SHA256SUMS` 放在同一个目录，运行 `sha256sum -c SHA256SUMS`。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.11.tgz"
+dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4.tgz"
 ```
 
 ### 检查侧栏入口
@@ -80,17 +80,17 @@ dsh plugin --profile web list --depth 0 | grep -i rustdesk
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-第一条命令应列出 `dsh-rustdesk-use`，测试版的第二条应输出 `0.2.4-beta.11`。如果缺少包或版本不符，请核对 Web 服务实际使用的账户、容器、`DSH_HOME` 和 profile。
+第一条命令应列出 `dsh-rustdesk-use`，安装本正式版后第二条应输出 `0.2.4`。如果缺少包或版本不符，请核对 Web 服务实际使用的账户、容器、`DSH_HOME` 和 profile。
 
-重启对应 Web 服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
+桌面版请完全退出并重新打开 DSH。Web 版请重启对应服务，强制刷新页面。展开侧栏，在 **自动化任务** 下方点击 **RustDesk 连接**。如果装有 **上下文洞察**，RustDesk 入口应在两者之间。支持布局服务时会在对话上打开弹窗，缺少该服务时在主区域打开。
 
 若版本正确但没有入口，可在浏览器开发者工具的网络面板筛选 `rustdesk-use` 并刷新，检查客户端脚本是否成功加载。提供反馈时只需版本号、请求状态和脱敏的报错，切勿发送完整地址、认证信息或密码。
 
 ### 从旧版升级
 
 1. 先结束正在执行的桌面操作，记录远端任务 ID。等传输完成，或在文件面板暂停、确认已出现待续传任务。
-2. 源码链接安装时，在原目录的对应分支运行 `git pull --ff-only`。若使用 TGZ，重新安装 `dsh-rustdesk-use-0.2.4-beta.11.tgz`。核对实际加载的版本，重启对应 Web 服务并刷新网页。
-3. 重新连接原主机。只用 SSH 时无需安装桌面助手。使用桌面时请按[更新通道说明](windows.md#更新通道)更新实际登录桌面的账户 B，重新配对并检查 `desktop.helperVersion`。仅刷新浏览器不会更新 Windows。
+2. GitHub 安装请重新安装 `github:ulooln/dsh-rustdesk-use`，从测试版切换时去掉 `#dev`。源码链接安装时，在原目录检查本地改动，切到 `main` 后运行 `git pull --ff-only`。使用本地包时，安装 `dsh-rustdesk-use-0.2.4.tgz`。确认当前版本为 `0.2.4`，重启桌面版或对应的 Web 服务。
+3. 重新连接原主机。只用 SSH 时无需安装桌面助手。使用桌面时请按[更新通道说明](windows.md#更新通道)更新实际登录桌面的账户 B，重新配对并检查 `desktop.helperVersion`。从 `0.2.3` 稳定版升级用 **D → U**，从带通道切换功能的测试版转到稳定版用 **D → C**。仅刷新浏览器不会更新 Windows。
 4. 重新检查各通道的账户、目录和授权。有未完成的文件任务时回到原工作区及原 SSH 账户，在[待续传队列](files.md#断点续传)确认后继续。
 
 若此前使用内部 `0.2.0` 包，请先停用旧插件，或使用独立的测试 profile。两个包都会注册相同的 `vm_*` 工具。新包使用独立的 `rustdesk-use` 配置目录，不会自动导入旧主机清单。可在侧栏重新添加主机，核对 Windows 运行器目录和 SSH 主机别名。

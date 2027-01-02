@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "RustDesk Connections",
-    "description": "Share a RustDesk connection within a DSH workspace. Transfer files, run PowerShell and retrieve test results."
+    "description": "Connect a DSH workspace to a Windows test machine via RustDesk and SSH. Run builds and tests, automate desktop apps and resume file transfers."
   }
 }

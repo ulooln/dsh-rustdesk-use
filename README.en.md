@@ -4,9 +4,9 @@
 
 [中文](README.md) · [Setup and troubleshooting](docs/setup.md) · [Windows helper](docs/windows.md) · [Computer Use](docs/computer-use.md) · [File transfers](docs/files.md) · [Changes](CHANGELOG.md)
 
-**0.2.4-beta.11 · dev** · [Stable branch](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [Latest stable downloads](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4 stable · main** · [Release notes](docs/releases/v0.2.4.md) · [Packages and checksums](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.4) · [Development branch](https://github.com/ulooln/dsh-rustdesk-use/tree/dev)
 
-Use DeepSeek Harness Web on Linux, Windows or macOS to build and test software on a Windows PC or VM. RustDesk supplies the TCP tunnel. OpenSSH authenticates the host and login account. Pair an optional helper for tests that require an interactive desktop.
+Use DeepSeek Harness (DSH) on Linux, Windows or macOS to build and test software on a Windows PC or VM. RustDesk supplies the TCP tunnel. OpenSSH authenticates the host and login account. Pair an optional helper for tests that require an interactive desktop.
 
 Chats in the same DSH workspace share a connection. You can send a build from the main chat, run tests in a tool-enabled side chat, then retrieve the exit code and logs in either chat.
 
@@ -22,22 +22,24 @@ All three start with an SSH connection. A and B may be the same user or differen
 
 ## Install or upgrade on the DSH host
 
-The plugin requires DSH Web, Node.js 22 or later (24 recommended) and the OpenSSH client including `ssh-keygen` and `ssh-keyscan`. Automatic tunneling supports x64 and ARM64 on Linux, Windows and macOS. Use the same service account, container, `DSH_HOME` and profile as your Web service. Replace `web` as needed.
+In the DSH desktop or Web plugin installer, enter `github:ulooln/dsh-rustdesk-use` to install the stable version. Switching from a beta requires changing the plugin source.
+
+The host needs Node.js 22 or later (24 recommended) and the OpenSSH client including `ssh-keygen` and `ssh-keyscan`. Automatic tunneling supports x64 and ARM64 on Linux, Windows and macOS. For a source install, the example below uses the Web profile. Use the same service account, container, `DSH_HOME` and profile as your Web service. Replace `web` as needed.
 
 On Windows, use PowerShell and the Windows OpenSSH Client optional feature. The plugin bundles `ssh2` for Windows password enrollment. No dependency build approvals are required. Linux and macOS use OpenSSH for enrollment. See the [host setup guide](docs/setup.md#2-准备主控端).
 
 ```sh
-git clone --branch dev https://github.com/ulooln/dsh-rustdesk-use.git
+git clone --branch main https://github.com/ulooln/dsh-rustdesk-use.git
 cd dsh-rustdesk-use
 dsh plugin --profile web add "$PWD"
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-- For a linked checkout, run `git pull --ff-only` on `dev` in the original installation directory. Keep the directory in place.
-- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.11.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
-- Confirm the version prints `0.2.4-beta.11`. Restart the corresponding DSH Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
+- For a linked checkout, run `git pull --ff-only` on `main` in the original installation directory. Keep the directory in place.
+- For a local archive, run `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4.tgz"` from the directory containing the TGZ. See the [build guide](docs/releasing.md).
+- Confirm the version prints `0.2.4`. Restart the desktop app, or restart the Web service and hard-refresh your browser. Open **RustDesk 连接** below **自动化任务** in the sidebar.
 - In the DSH GitHub installer, use `github:ulooln/dsh-rustdesk-use#dev` to opt into development builds. The default branch `main` tracks stable releases.
-- In an installed helper, use **D** to disconnect, then **C** to switch channels. Confirm the target version on Windows. A beta can roll back to the current stable build on `main`. **U** only checks the current channel. On `0.2.4-beta.1`, use **U** first. On `0.2.3` or earlier, including `0.2.3-beta.18`, **U** only checks main. Copy the installer path from the dev plugin, quit the helper with **Q**, then use **Win + R** to open the installer. Switching the helper leaves the DSH plugin source unchanged.
+- SSH and the file panel work without the desktop helper. To upgrade the helper, disconnect with **D**. On stable `0.2.3`, press **U**. On `0.2.4-beta.2` through `beta.11`, press **C** to switch to `main`. On `beta.1`, update with **U** first. Confirm `0.2.4` on Windows and pair again with **P**. The plugin and helper have separate update channels.
 - If workspace sandbox initialization fails, check the stage and reason in the Windows helper. Press **D** to disconnect, **R** to retry and **P** to pair again after verification.
 
 ## First connection
@@ -108,6 +110,6 @@ Tool availability follows each workspace's connection, channels and caller permi
 
 Windows workspaces are under `%USERPROFILE%\DshVM\work\<project>`. Different user directories do not sync automatically. Dual-mode file tools accept `channel: "ssh"`. The plugin never retries a failed command on the other channel.
 
-[0.2.3 release notes](docs/releases/v0.2.3.md) · [Testing](docs/testing.md) · [Security](SECURITY.md) · [Dependencies](THIRD_PARTY.md) · [Issues](https://github.com/ulooln/dsh-rustdesk-use/issues)
+[0.2.4 release notes](docs/releases/v0.2.4.md) · [Testing](docs/testing.md) · [Security](SECURITY.md) · [Dependencies](THIRD_PARTY.md) · [Issues](https://github.com/ulooln/dsh-rustdesk-use/issues)
 
 An independent community plugin, distributed under the [MIT license](LICENSE). Report sensitive issues privately and redact identifiers, account names, paths and credentials.

@@ -1,4 +1,4 @@
-# DSH RustDesk Use 0.2.4-beta.11 · Windows 测试端
+# DSH RustDesk Use 0.2.4 · Windows 测试端
 
 DSH Web 主控端支持 Windows、macOS 和 Linux。新版插件能引导旧助手升级。要使用桌面状态检测重试和 **R** 键，请同时更新 Windows 桌面账户的助手。
 
@@ -40,8 +40,10 @@ B 可以和 A 相同，也可以使用独立的普通测试账户。每个桌面
 
 | 已安装版本 | 按 U 检查的分支 | 本地更新目录名 |
 | --- | --- | --- |
-| 稳定版，如 `0.2.3` | `main` | `desktop-<摘要>` |
+| 稳定版，如 `0.2.4` | `main` | `desktop-<摘要>` |
 | 测试版，如 `0.2.4-beta.11` | `dev` | `desktop-beta-<摘要>` |
+
+**升级到 0.2.4 正式版**。在 Windows 桌面助手中按 **D** 断开配对。`0.2.3` 稳定版按 **U** 检查更新。`0.2.4-beta.2` 至 `0.2.4-beta.11` 按 **C** 切换到 `main`。`0.2.4-beta.1` 先用 **U** 更新到带 **C** 的版本。核对版本和目录后确认，重启并按 **P** 重新配对。无法在线更新时，使用正式版连接面板准备的安装入口或同版本 ZIP。
 
 **从 0.2.3 或更早的版本切到测试版**。这些助手的 **U** 只查询 `main`，包括 `0.2.3-beta.18`。不用先升级到 0.2.3，也不用卸载旧助手。
 
@@ -52,9 +54,9 @@ B 可以和 A 相同，也可以使用独立的普通测试账户。每个桌面
 **手动切换通道或回退**（从 `0.2.4-beta.2` 开始）
 
 1. 在已安装的 Windows 助手中按 **D** 断开，保持桌面解锁。若还在 `0.2.4-beta.1`，先按 **U** 升级到带 **C** 的版本。
-2. 按 **C** 并回车。助手通过 HTTPS 查询另一条通道的当前清单并校验安装包。测试版可以退回 `main` 当前稳定版，例如从 `0.2.4-beta.2` 回到 `0.2.3`。稳定版切到 `dev` 要求目标测试版更新。无法联网时不会用历史缓存代替目标版本。
+2. 按 **C** 并回车。助手通过 HTTPS 查询另一条通道的当前清单并校验安装包。测试版可以切回 `main` 当前稳定版。稳定版只接受版本更新的测试版。例如，`0.2.4` 无法切换到较旧的 `0.2.4-beta.11`。无法联网时不会用历史缓存代替目标版本。
 3. 在 Windows 弹窗核对原通道、目标通道、版本和安装目录。确认后重启助手，取消则保留当前版本。切换只影响该 Windows 账户的助手。工作目录与本地更新目录保留，DSH 插件的安装来源不变。
-4. 若要让两端版本保持一致，请将 DSH 插件也切换到相应分支。重新连接，按 **P** 配对。回到 `0.2.3` 后，旧助手没有 **C**，要返回测试版请使用上面的安装入口。
+4. 若要让两端版本保持一致，请将 DSH 插件也切换到相应分支。重新连接，按 **P** 配对。切换助手不会替你切换 DSH 端插件。
 
 **U**、定时检查和普通安装仍禁止降级。切换通道不会从任意版本列表中选择历史包。如果要同时保留两条通道，可使用不同 Windows 桌面账户分别安装。
 
@@ -109,7 +111,7 @@ B 可以和 A 相同，也可以使用独立的普通测试账户。每个桌面
 
 助手为同一对话和窗口分别保留一份树快照和一份截图坐标映射，各自最多两分钟，每次配对最多四组。锁屏或重新配对后需重新观察。系统鼠标、后台输入和可定位的控件操作共用 Agent 箭头。蓝框、箭头和状态框允许点击穿透，助手保留系统光标，请避免和模型同时操作。
 
-[应用授权、智能等待、截图与输入说明](https://github.com/ulooln/dsh-rustdesk-use/blob/dev/docs/computer-use.md)
+[应用授权、智能等待、截图与输入说明](https://github.com/ulooln/dsh-rustdesk-use/blob/v0.2.4/docs/computer-use.md)
 
 ## 交互桌面通道下的工作区写入沙箱
 
@@ -124,7 +126,7 @@ B 可以和 A 相同，也可以使用独立的普通测试账户。每个桌面
 离线环境或手动运行方式下，请退出助手，在 `%LOCALAPPDATA%\DshDesktop`（手动运行时为 `desktop-helper.mjs` 所在目录）检查下列文件。
 
 - 安装器从 ZIP 中复制的 `windows-acl-ed8a775ed6f36afb.mjs`。
-- [依赖说明](https://github.com/ulooln/dsh-rustdesk-use/blob/dev/THIRD_PARTY.md)中列出的 Koffi 3.1.1 原生文件，按对应 Node.js 架构命名为 `koffi-3.1.1-x64.node` 或 `koffi-3.1.1-arm64.node`。请核对 SHA-256。离线说明也收录在 ZIP 的 `THIRD_PARTY.md` 中。
+- [依赖说明](https://github.com/ulooln/dsh-rustdesk-use/blob/v0.2.4/THIRD_PARTY.md)中列出的 Koffi 3.1.1 原生文件，按对应 Node.js 架构命名为 `koffi-3.1.1-x64.node` 或 `koffi-3.1.1-arm64.node`。请核对 SHA-256。离线说明也收录在 ZIP 的 `THIRD_PARTY.md` 中。
 
 重新启动并配对。助手在配对和每次受限执行前复核组件。沙箱限制写入，不隔离读取或联网。需要操作窗口时请显式选择交互测试并按区外操作授权。
 
@@ -134,6 +136,6 @@ B 可以和 A 相同，也可以使用独立的普通测试账户。每个桌面
 
 工作区文件、SSH 密钥授权与登录启动项分别管理。停用时请在 DSH 断开主机，确认测试进程已经退出，并按需保留测试结果。
 
-[完整部署指南](https://github.com/ulooln/dsh-rustdesk-use/blob/dev/docs/setup.md) · [安全说明](https://github.com/ulooln/dsh-rustdesk-use/blob/dev/SECURITY.md)
+[完整部署指南](https://github.com/ulooln/dsh-rustdesk-use/blob/v0.2.4/docs/setup.md) · [安全说明](https://github.com/ulooln/dsh-rustdesk-use/blob/v0.2.4/SECURITY.md)
 
 MIT · ulooln

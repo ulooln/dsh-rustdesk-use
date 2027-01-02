@@ -1,6 +1,6 @@
 # 验证与回归测试
 
-[部署指南](setup.md) · [正式版说明](releases/v0.2.3.md) · [构建指南](releasing.md) · [报告问题](https://github.com/ulooln/dsh-rustdesk-use/issues)
+[部署指南](setup.md) · [正式版说明](releases/v0.2.4.md) · [构建指南](releasing.md) · [报告问题](https://github.com/ulooln/dsh-rustdesk-use/issues)
 
 ## 选择测试范围
 

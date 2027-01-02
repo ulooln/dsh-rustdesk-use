@@ -4,9 +4,9 @@
 
 [English](README.en.md) · [部署与排错](docs/setup.md) · [Windows 助手](docs/windows.md) · [Computer Use](docs/computer-use.md) · [文件传输](docs/files.md) · [更新记录](CHANGELOG.md)
 
-**0.2.4-beta.11 测试版 · dev**　[稳定版 main](https://github.com/ulooln/dsh-rustdesk-use/tree/main) · [最新正式版下载](https://github.com/ulooln/dsh-rustdesk-use/releases/latest)
+**0.2.4 正式版 · main**　[本版变化](docs/releases/v0.2.4.md) · [下载安装包和校验文件](https://github.com/ulooln/dsh-rustdesk-use/releases/tag/v0.2.4) · [测试分支 dev](https://github.com/ulooln/dsh-rustdesk-use/tree/dev)
 
-在 Linux、Windows 或 macOS 上运行 DeepSeek Harness Web，连接 Windows 主机或虚拟机，构建软件、运行测试、操作窗口并取回结果。RustDesk 提供 TCP 隧道，OpenSSH 核验主机与账户。需要界面测试时，再配对桌面助手。
+用 DeepSeek Harness（DSH）连接 Windows 测试机或虚拟机，构建软件、运行测试、操作桌面应用并取回结果。主控端支持 Linux、Windows 和 macOS。RustDesk 提供 TCP 隧道，OpenSSH 核验主机与账户。需要界面测试时，再配对桌面助手。
 
 同一 DSH 工作区的主聊和侧聊共享连接。你可以在主聊发送构建产物，在侧聊跑测试，再回到主聊查看退出码和日志。文件面板也能独立使用。
 
@@ -22,22 +22,26 @@
 
 ## 在主控端安装或更新
 
-需要 DSH Web、Node.js 22 或更高版本（建议 24）和 OpenSSH 客户端。自动隧道支持三个系统的 x64、ARM64 架构。主控端指运行 DSH 服务的机器。请使用对应的账户、容器和 `DSH_HOME`，将命令里的 `web` 换成实际 profile。[按系统准备依赖](docs/setup.md#2-准备主控端)
+在 DSH 桌面版或 Web 版的 GitHub 插件安装入口填写 `github:ulooln/dsh-rustdesk-use`，即可安装稳定版。使用 `#dev` 的用户需要主动切换安装来源。
+
+主控端是运行 DSH 的机器。请准备 Node.js 22 或更高版本（建议 24）和 OpenSSH 客户端。自动隧道支持三个系统的 x64、ARM64 架构。[按系统准备依赖](docs/setup.md#2-准备主控端)
+
+从源码安装时，以下命令以 Web 服务为例。请使用对应的账户、容器和 `DSH_HOME`，将 `web` 换成实际 profile。
 
 ```sh
-git clone --branch dev https://github.com/ulooln/dsh-rustdesk-use.git
+git clone --branch main https://github.com/ulooln/dsh-rustdesk-use.git
 cd dsh-rustdesk-use
 dsh plugin --profile web add "$PWD"
 dsh plugin --profile web exec node -p "require('dsh-rustdesk-use/package.json').version"
 ```
 
-- **从源码升级**。进入原安装目录，在 `dev` 分支执行 `git pull --ff-only`。运行上面的命令核对版本。Windows 首次登录组件已随插件提供，无需批准 `ssh2` 和 `cpu-features` 的安装脚本。保留源码目录。
-- **从本地 TGZ 安装**。在包所在目录运行 `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4-beta.11.tgz"`。[构建和核验安装包](docs/releasing.md)
-- **确认已加载**。本版应显示 `0.2.4-beta.11`。重启对应的 DSH Web 服务并强制刷新网页，在左侧栏 **自动化任务** 下打开 **RustDesk 连接**。[找不到入口](docs/setup.md#检查侧栏入口)
+- **从源码升级**。进入原安装目录，在 `main` 分支执行 `git pull --ff-only`。运行上面的命令核对版本。Windows 首次登录组件已随插件提供，无需批准 `ssh2` 和 `cpu-features` 的安装脚本。保留源码目录。
+- **从本地 TGZ 安装**。在包所在目录运行 `dsh plugin --profile web add "$PWD/dsh-rustdesk-use-0.2.4.tgz"`。[构建和核验安装包](docs/releasing.md)
+- **确认已加载**。本版应显示 `0.2.4`。桌面版请完全退出后重新打开 DSH，Web 版请重启服务并强制刷新网页，在左侧栏 **自动化任务** 下打开 **RustDesk 连接**。[找不到入口](docs/setup.md#检查侧栏入口)
 
-通过 DSH 的 GitHub 安装入口使用测试版时，填写 `github:ulooln/dsh-rustdesk-use#dev`。默认分支 `main` 只发布稳定版。已安装的插件不会因创建分支而自动切换。
+**从测试版切回正式版**。将 GitHub 安装来源从 `github:ulooln/dsh-rustdesk-use#dev` 改为 `github:ulooln/dsh-rustdesk-use`。链接源码的用户请切换到 `main`。保留原工作区和 SSH 账户，未完成的文件任务可在重新连接后继续。
 
-**Windows 助手切换通道**。在已安装的助手按 **D** 断开、按 **C** 切换，核对弹窗后可从测试版退回当前稳定版。**U** 仍只检查同通道更新。若当前是 `0.2.4-beta.1`，先按 **U** 升级。`0.2.3` 及更早的版本（包括 `0.2.3-beta.18`）只查 `main`，请按面板指引复制安装入口，按 **Q** 退出旧助手，在桌面按 **Win + R** 粘贴运行。切换助手不会改变 DSH 插件来源。[操作步骤](docs/windows.md#更新通道)
+**升级 Windows 助手**。只用 SSH 或文件面板可跳过。在已安装的助手按 **D** 断开配对。`0.2.3` 稳定版按 **U** 更新，`0.2.4-beta.2` 至 `beta.11` 按 **C** 切到 `main`，`beta.1` 先按 **U** 更新。核对目标版本 `0.2.4` 后确认，重启助手并按 **P** 重新配对。插件和助手分别选择更新通道。[操作步骤](docs/windows.md#更新通道)
 
 **重试写入沙箱**。新版助手显示失败阶段和原因。排查后按 **D** 断开配对，按 **R** 重试，校验通过后按 **P** 重新配对。
 
@@ -120,6 +124,6 @@ inspect(result.verification)
 
 ## 支持与维护
 
-[0.2.3 版本说明](docs/releases/v0.2.3.md) · [测试清单](docs/testing.md) · [构建指南](docs/releasing.md) · [第三方组件与离线校验](THIRD_PARTY.md) · [反馈问题](https://github.com/ulooln/dsh-rustdesk-use/issues)
+[0.2.4 版本说明](docs/releases/v0.2.4.md) · [测试清单](docs/testing.md) · [构建指南](docs/releasing.md) · [第三方组件与离线校验](THIRD_PARTY.md) · [反馈问题](https://github.com/ulooln/dsh-rustdesk-use/issues)
 
 本项目是独立社区插件，采用 [MIT 许可](LICENSE)。反馈问题前请移除 ID、用户名、地址和凭据。安全问题请按[安全说明](SECURITY.md#报告安全问题)私下报告。
